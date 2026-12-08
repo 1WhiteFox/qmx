@@ -708,7 +708,7 @@ def _gpt2_bytes_to_unicode():
     return {chr(c): b for b, c in zip(bs, cs)}
 
 
-def serialize_qmx_tokenizer(vocab_pieces: list, merges_tuples: list, bos_id: int, eos_id: int, eot_id: int, is_byte_level: bool) -> bytes:
+def serialize_qmx_tokenizer(vocab_pieces: list, merges_tuples: list, bos_id: int, eos_id: int, eot_id: int, is_byte_level: bool, split_digits: bool = False) -> bytes:
     vocab_size = len(vocab_pieces)
     offsets = bytearray()
     pool = bytearray()
@@ -728,7 +728,7 @@ def serialize_qmx_tokenizer(vocab_pieces: list, merges_tuples: list, bos_id: int
     for left_id, right_id, target_id, rank in merges_sorted:
         merges_buf.extend(struct.pack("<IIII", left_id, right_id, target_id, rank))
 
-    flags = 1 if is_byte_level else 0
+    flags = (1 if is_byte_level else 0) | (2 if split_digits else 0)
     hdr = struct.pack(
         "<IIIIiiiI",
         QMX_TOKENIZER_MAGIC,
@@ -818,8 +818,12 @@ def build_tokenizer_from_hf_json(tok_json_path: str, vocab_size: int, cfg_bos=No
 
     model_obj = data.get("model", {})
     vocab_raw = model_obj.get("vocab", {})
-    dec_str = json.dumps(data.get("decoder", {})) + json.dumps(data.get("pre_tokenizer", {}))
+    pre_str = json.dumps(data.get("pre_tokenizer", {}))
+    dec_str = json.dumps(data.get("decoder", {})) + pre_str
     is_byte_level = ("ByteLevel" in dec_str) or (len(vocab_raw) >= 49000)
+    has_individual_digits = ('"individual_digits": true' in pre_str)
+    has_single_pn = (r"\\p{N}" in pre_str) and (r"\\p{N}{1,3}" not in pre_str) and (r"\\p{N}{1,2}" not in pre_str)
+    split_digits = is_byte_level and (has_individual_digits or has_single_pn)
     u2b = _gpt2_bytes_to_unicode() if is_byte_level else None
 
     def piece_to_bytes(piece_str: str) -> bytes:
@@ -916,7 +920,7 @@ def build_tokenizer_from_hf_json(tok_json_path: str, vocab_size: int, cfg_bos=No
                 seen_pairs.add(pair_key)
                 merges_tuples.append((id1, id2, idt, rank))
 
-    return serialize_qmx_tokenizer(vocab_pieces, merges_tuples, bos_id, eos_id, eot_id, is_byte_level)
+    return serialize_qmx_tokenizer(vocab_pieces, merges_tuples, bos_id, eos_id, eot_id, is_byte_level, split_digits=split_digits)
 
 
 def build_tokenizer_from_karpathy_bin(bin_path: str, vocab_size: int) -> bytes:
@@ -1409,6 +1413,8 @@ def build_tokenizer_from_gguf(meta: dict, vocab_size: int) -> bytes:
         return None
     tok_model = str(meta.get("tokenizer.ggml.model", "")).lower()
     is_byte_level = (tok_model == "gpt2")
+    tok_pre = str(meta.get("tokenizer.ggml.pre", "")).lower()
+    split_digits = is_byte_level and ("qwen" in tok_pre or "deepseek" in tok_pre or "command-r" in tok_pre)
     u2b = _gpt2_bytes_to_unicode() if is_byte_level else None
     tok_types = meta.get("tokenizer.ggml.token_type")
     if tok_types is not None:
@@ -1508,7 +1514,7 @@ def build_tokenizer_from_gguf(meta: dict, vocab_size: int) -> bytes:
                     seen_pairs.add(pk)
                     merges_tuples.append((lid, rid, tid, rank))
 
-    return serialize_qmx_tokenizer(vocab_pieces[:vocab_size], merges_tuples, bos_id, eos_id, eot_id, is_byte_level)
+    return serialize_qmx_tokenizer(vocab_pieces[:vocab_size], merges_tuples, bos_id, eos_id, eot_id, is_byte_level, split_digits=split_digits)
 
 
 def load_gguf(gguf_path: str, max_seq_override: int = 0):

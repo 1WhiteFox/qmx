@@ -166,6 +166,60 @@ static void test_bpe_tokenizer(const char *dummy_qmx_path) {
     }
 }
 
+static void test_bpe_split_digits(void) {
+    const char *vocab[] = { "<unk>", "<s>", "</s>", "0", "1", "2", "01", "012" };
+    uint32_t vocab_size = (uint32_t)(sizeof(vocab) / sizeof(vocab[0]));
+    uint32_t offsets[8];
+    uint8_t pool[64];
+    uint32_t pool_pos = 0u;
+    for (uint32_t i = 0; i < vocab_size; i++) {
+        offsets[i] = pool_pos;
+        size_t sl = strlen(vocab[i]);
+        memcpy(pool + pool_pos, vocab[i], sl + 1u);
+        pool_pos += (uint32_t)(sl + 1u);
+    }
+    while ((pool_pos & 3u) != 0u) pool[pool_pos++] = 0u;
+
+    QmxBpeMergeEntry merges[2] = {
+        { 3u, 4u, 6u, 0u },
+        { 6u, 5u, 7u, 1u }
+    };
+
+    uint32_t test_flags[2] = {
+        QMX_TOK_FLAG_BYTE_LEVEL,
+        QMX_TOK_FLAG_BYTE_LEVEL | QMX_TOK_FLAG_SPLIT_DIGITS
+    };
+    for (int mode = 0; mode < 2; mode++) {
+        QmxTokenizerHeader th = { QMX_TOKENIZER_MAGIC, vocab_size, 2u, 4u, 1, 2, -1, test_flags[mode] };
+        QMX_ALIGNED(16) uint8_t buf[256];
+        size_t pos = 0;
+        memcpy(buf + pos, &th, sizeof(th)); pos += sizeof(th);
+        memcpy(buf + pos, offsets, sizeof(offsets)); pos += sizeof(offsets);
+        memcpy(buf + pos, &pool_pos, sizeof(pool_pos)); pos += sizeof(pool_pos);
+        memcpy(buf + pos, pool, pool_pos); pos += pool_pos;
+        memcpy(buf + pos, merges, sizeof(merges)); pos += sizeof(merges);
+
+        QmxTokenizer tok;
+        if (qmx_tokenizer_load_from_memory(&tok, buf, pos) != 0) {
+            fprintf(stderr, "[FAIL] split_digits tokenizer load failed (mode=%d)\n", mode);
+            g_failures++;
+            continue;
+        }
+        int ids[16];
+        int n = 0;
+        qmx_tokenizer_encode(&tok, "012", ids, &n, 16, 0);
+        if (mode == 0 && !(n == 1 && ids[0] == 7)) {
+            fprintf(stderr, "[FAIL] Llama-3 digit merge mode failed (n=%d, ids[0]=%d)\n", n, n > 0 ? ids[0] : -1);
+            g_failures++;
+        }
+        if (mode == 1 && !(n == 3 && ids[0] == 3 && ids[1] == 4 && ids[2] == 5)) {
+            fprintf(stderr, "[FAIL] Qwen split_digits mode failed (n=%d)\n", n);
+            g_failures++;
+        }
+        qmx_tokenizer_free(&tok);
+    }
+}
+
 static void test_sampler_and_stop(void) {
     float logits[8] = { -1.0f, 0.5f, 4.0f, 2.0f, -2.0f, 0.1f, 3.5f, 0.0f };
     if (qmx_sample_argmax(logits, 8) != 2) {
@@ -232,6 +286,7 @@ static void test_sampler_and_stop(void) {
 int main(int argc, char **argv) {
     const char *dummy_qmx = (argc > 1) ? argv[1] : "dummy.qmx";
     test_bpe_tokenizer(dummy_qmx);
+    test_bpe_split_digits();
     test_sampler_and_stop();
 
     if (g_failures == 0) {

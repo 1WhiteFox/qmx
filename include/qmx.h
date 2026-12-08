@@ -54,6 +54,9 @@ extern "C" {
 #define QMX_FLAG_COMPACT_ALIGN      (1u << 6)
 #define QMX_FLAG_ATTN_SOFTCAP       (1u << 7)
 
+#define QMX_TOK_FLAG_BYTE_LEVEL     (1u << 0)
+#define QMX_TOK_FLAG_SPLIT_DIGITS   (1u << 1)
+
 typedef enum {
     QMX_KV_FP32 = 0,
     QMX_KV_Q8   = 1,

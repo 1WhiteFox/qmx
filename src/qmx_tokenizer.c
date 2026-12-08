@@ -67,7 +67,7 @@ static int is_contraction_tail(const char *s, size_t len) {
     return 0;
 }
 
-static int can_bpe_merge_bytelevel(const char *s1, const char *s2) {
+static int can_bpe_merge_bytelevel(const char *s1, const char *s2, int split_digits) {
     size_t l1 = strlen(s1);
     size_t l2 = strlen(s2);
     if (l1 == 0 || l2 == 0) return 0;
@@ -97,7 +97,7 @@ static int can_bpe_merge_bytelevel(const char *s1, const char *s2) {
         int c_second = byte_category((unsigned char)s1[1]);
         return (c_second == c_f2 && c_f2 != 3);
     }
-    if (c_e1 == 3 && c_f2 == 3) return (l1 + l2 <= 3u);
+    if (c_e1 == 3 && c_f2 == 3) return split_digits ? 0 : (l1 + l2 <= 3u);
     return (c_e1 == c_f2);
 }
 
@@ -534,7 +534,7 @@ const char *qmx_tokenizer_piece(const QmxTokenizer *tok, int token) {
 const char *qmx_tokenizer_decode(const QmxTokenizer *tok, int prev_token, int token) {
     const char *piece = qmx_tokenizer_piece(tok, token);
     if (!piece || piece[0] == '\0') return "";
-    int is_byte_level = (tok->header.flags & 1u) != 0;
+    int is_byte_level = (tok->header.flags & QMX_TOK_FLAG_BYTE_LEVEL) != 0u;
     if (!is_byte_level && tok->header.vocab_size < 100000u &&
         prev_token == tok->header.bos_id && piece[0] == ' ') {
         piece++;
@@ -575,7 +575,8 @@ static void eval_bpe_pair(const QmxTokenizer *tok, int is_byte_level,
     if (is_byte_level) {
         const char *s1 = qmx_tokenizer_piece(tok, l_id);
         const char *s2 = qmx_tokenizer_piece(tok, r_id);
-        if (!can_bpe_merge_bytelevel(s1, s2)) return;
+        int split_digits = (tok->header.flags & QMX_TOK_FLAG_SPLIT_DIGITS) != 0u;
+        if (!can_bpe_merge_bytelevel(s1, s2, split_digits)) return;
     }
     const QmxBpeMergeEntry *m = qmx_bpe_find_merge(tok, (uint32_t)l_id, (uint32_t)r_id);
     if (m != NULL) {
@@ -765,7 +766,7 @@ void qmx_tokenizer_encode(const QmxTokenizer *tok, const char *text,
     }
 
     int merge_start = count;
-    int is_byte_level = (tok->header.flags & 1u) != 0;
+    int is_byte_level = (tok->header.flags & QMX_TOK_FLAG_BYTE_LEVEL) != 0u;
 
     if (!is_byte_level && !add_bos && tok->header.vocab_size >= 32000u &&
         text[0] != ' ' && text[0] != '\n' &&
