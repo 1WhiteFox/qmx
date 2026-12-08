@@ -139,7 +139,7 @@ struct QmxBackendOps {
 extern QMX_ALIGNED(32) const int8_t   qmx_lut_ternary_s8[256][4];
 extern QMX_ALIGNED(32) const uint32_t qmx_lut_ternary_u32[256][2];
 #endif
-#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT) || defined(QMX_ENABLE_BACKEND_P54C) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32) || defined(QMX_ENABLE_BACKEND_CORTEX_M3) || defined(QMX_ENABLE_BACKEND_CORTEX_M0) || defined(QMX_ENABLE_BACKEND_CORTEX_M4)
+#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT) || defined(QMX_ENABLE_BACKEND_P54C) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32)
 extern QMX_ALIGNED(32) const int8_t   qmx_lut_binary_s8[16][4];
 extern QMX_ALIGNED(32) const uint32_t qmx_lut_binary_u32[16][2];
 #endif

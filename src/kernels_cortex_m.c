@@ -46,9 +46,10 @@ static void cm_prepare_act_q8_q16(const float * QMX_RESTRICT x,
 static int32_t cm0_dot_row32(const uint8_t * QMX_RESTRICT rp,
                              const int8_t  * QMX_RESTRICT xp,
                              uint8_t qtype) {
+    (void)rp; (void)xp; (void)qtype;
     int32_t acc = 0;
     if (0) { (void)0; }
-#if QMX_HAS_QUANT(QMX_QID_Q8_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
     else if (qtype == QMX_QUANT_Q8_SYM) {
         const int8_t *wp = (const int8_t *)rp;
         for (uint32_t i = 0; i < 32u; i += 4u) {
@@ -59,7 +60,7 @@ static int32_t cm0_dot_row32(const uint8_t * QMX_RESTRICT rp,
         }
     }
 #endif
-#if QMX_HAS_QUANT(QMX_QID_Q4_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
     else if (qtype == QMX_QUANT_Q4_SYM) {
         for (uint32_t b = 0; b < 16u; b += 2u) {
             uint32_t p0 = rp[b + 0u];
@@ -81,7 +82,8 @@ static int32_t cm0_dot_row32(const uint8_t * QMX_RESTRICT rp,
         }
     }
 #endif
-    else {
+#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT)
+    else if (qtype == QMX_QUANT_BINARY_1BIT) {
         for (uint32_t b = 0; b < 4u; b++) {
             uint8_t p = rp[b];
             const int8_t *l0 = qmx_lut_binary_s8[p & 0x0Fu];
@@ -93,6 +95,7 @@ static int32_t cm0_dot_row32(const uint8_t * QMX_RESTRICT rp,
                  + (int32_t)l1[2] * x[6] + (int32_t)l1[3] * x[7];
         }
     }
+#endif
     return acc;
 }
 
@@ -181,9 +184,10 @@ static void cm3_dot_2rows_32(const uint8_t * QMX_RESTRICT r0,
                              uint8_t qtype,
                              int32_t * QMX_RESTRICT out0,
                              int32_t * QMX_RESTRICT out1) {
+    (void)r0; (void)r1; (void)xp; (void)qtype;
     int32_t a0 = 0, a1 = 0;
     if (0) { (void)0; }
-#if QMX_HAS_QUANT(QMX_QID_Q8_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
     else if (qtype == QMX_QUANT_Q8_SYM) {
         const int8_t *w0 = (const int8_t *)r0;
         const int8_t *w1 = (const int8_t *)r1;
@@ -196,7 +200,7 @@ static void cm3_dot_2rows_32(const uint8_t * QMX_RESTRICT r0,
         }
     }
 #endif
-#if QMX_HAS_QUANT(QMX_QID_Q4_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
     else if (qtype == QMX_QUANT_Q4_SYM) {
         for (uint32_t b = 0; b < 16u; b += 4u) {
             uint32_t w0_32 = 0, w1_32 = 0;
@@ -236,7 +240,8 @@ static void cm3_dot_2rows_32(const uint8_t * QMX_RESTRICT r0,
         }
     }
 #endif
-    else {
+#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT)
+    else if (qtype == QMX_QUANT_BINARY_1BIT) {
         for (uint32_t b = 0; b < 4u; b++) {
             uint8_t p0 = r0[b], p1 = r1[b];
             const int8_t *l0a = qmx_lut_binary_s8[p0 & 0x0Fu], *l0b = qmx_lut_binary_s8[p0 >> 4u];
@@ -250,6 +255,7 @@ static void cm3_dot_2rows_32(const uint8_t * QMX_RESTRICT r0,
             }
         }
     }
+#endif
     *out0 = a0;
     *out1 = a1;
 }
@@ -341,9 +347,10 @@ static inline uint32_t cm4_sxtb16(uint32_t v) {
 static int32_t cm4_dot_row32(const uint8_t  * QMX_RESTRICT rp,
                              const uint32_t * QMX_RESTRICT xp_pairs,
                              uint8_t qtype) {
+    (void)rp; (void)xp_pairs; (void)qtype;
     int32_t acc = 0;
     if (0) { (void)0; }
-#if QMX_HAS_QUANT(QMX_QID_Q8_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
     else if (qtype == QMX_QUANT_Q8_SYM) {
         for (uint32_t i = 0; i < 8u; i++) {
             uint32_t w4 = 0;
@@ -358,7 +365,7 @@ static int32_t cm4_dot_row32(const uint8_t  * QMX_RESTRICT rp,
         }
     }
 #endif
-#if QMX_HAS_QUANT(QMX_QID_Q4_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
     else if (qtype == QMX_QUANT_Q4_SYM) {
         for (uint32_t b = 0; b < 16u; b++) {
             uint8_t p = rp[b];
@@ -377,7 +384,8 @@ static int32_t cm4_dot_row32(const uint8_t  * QMX_RESTRICT rp,
         }
     }
 #endif
-    else {
+#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT)
+    else if (qtype == QMX_QUANT_BINARY_1BIT) {
         for (uint32_t b = 0; b < 4u; b++) {
             uint8_t p = rp[b];
             const uint32_t *l0 = qmx_lut_binary_u32[p & 0x0Fu];
@@ -388,6 +396,7 @@ static int32_t cm4_dot_row32(const uint8_t  * QMX_RESTRICT rp,
             acc = cm4_smlad(acc, l1[1], xp_pairs[b * 4u + 3u]);
         }
     }
+#endif
     return acc;
 }
 
@@ -525,13 +534,13 @@ static void cm55_matmul_tiled(float         * QMX_RESTRICT out,
                 int32_t dot = 0;
                 const uint8_t *rp = tile_ptr + (size_t)lr * row_bytes;
                 if (0) { (void)0; }
-#if QMX_HAS_QUANT(QMX_QID_Q8_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
                 else if (base_qtype == QMX_QUANT_Q8_SYM) {
                     dot = vmladavq_s8(vldrbq_s8((const int8_t *)rp), x0);
                     dot = vmladavaq_s8(dot, vldrbq_s8((const int8_t *)rp + 16u), x1);
                 }
 #endif
-#if QMX_HAS_QUANT(QMX_QID_Q4_SYM)
+#if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
                 else if (base_qtype == QMX_QUANT_Q4_SYM) {
                     int8_t wtmp[32];
                     for (uint32_t b = 0; b < 16u; b++) {
