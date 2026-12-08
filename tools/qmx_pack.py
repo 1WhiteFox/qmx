@@ -750,17 +750,52 @@ def serialize_qmx_tokenizer(vocab_pieces: list, merges_tuples: list, bos_id: int
     return bytes(out)
 
 
+class _CallbackGuard:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if callable(self._fn):
+            self._fn()
+        return False
+
+
 class NativeSafeTensors:
     def __init__(self, path: str):
         self.fp = open(path, "rb")
-        hdr_len = struct.unpack("<Q", self.fp.read(8))[0]
-        self.header = json.loads(self.fp.read(hdr_len).decode("utf-8"))
-        self.data_base = 8 + hdr_len
+        try:
+            hdr_len = struct.unpack("<Q", self.fp.read(8))[0]
+            self.header = json.loads(self.fp.read(hdr_len).decode("utf-8"))
+            self.data_base = 8 + hdr_len
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        fp = getattr(self, "fp", None)
+        if fp is not None and not fp.closed:
+            fp.close()
+        self.fp = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        self.close()
 
     def keys(self):
         return [k for k in self.header.keys() if k != "__metadata__"]
 
     def get_tensor(self, name: str) -> np.ndarray:
+        if self.fp is None or self.fp.closed:
+            raise ValueError("SafeTensors file handle is closed")
         meta = self.header[name]
         dtype = meta["dtype"]
         shape = tuple(meta["shape"])
@@ -1161,6 +1196,7 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
         "activation": activation,
         "is_bitnet": is_bitnet,
         "tokenizer_bytes": tok_bytes,
+        "_cleanup": lambda hs=handles: [h.close() for h in hs],
     }
     return config, specs
 
@@ -1865,7 +1901,7 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
     imatrix_hits = 0
     matrix_2d_count = 0
 
-    with open(output_path, "w+b") as f:
+    with _CallbackGuard(config.get("_cleanup")), open(output_path, "w+b") as f:
         # 1. Placeholder header (128 bytes)
         f.write(b"\x00" * 128)
 

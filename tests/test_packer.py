@@ -321,10 +321,34 @@ def test_gguf_import_all_types_and_e2e():
             assert "step0_checksum=" in res.stderr
 
 
+def test_safetensors_fd_cleanup():
+    with tempfile.TemporaryDirectory() as td:
+        st_path = os.path.join(td, "mini.safetensors")
+        arr = np.arange(8, dtype=np.float32).reshape(2, 4)
+        raw = arr.tobytes()
+        hdr_b = json.dumps({"w": {"dtype": "F32", "shape": [2, 4], "data_offsets": [0, len(raw)]}}).encode("utf-8")
+        with open(st_path, "wb") as f:
+            f.write(struct.pack("<Q", len(hdr_b)))
+            f.write(hdr_b)
+            f.write(raw)
+
+        with pack.NativeSafeTensors(st_path) as st:
+            got = st.get_tensor("w")
+            assert np.allclose(got, arr)
+            assert st.fp is not None and not st.fp.closed
+        assert st.fp is None
+        try:
+            st.get_tensor("w")
+            raise AssertionError("Expected ValueError on closed NativeSafeTensors")
+        except ValueError:
+            pass
+
+
 def main():
     test_imatrix_weighted_error_reduction()
     test_imatrix_formats_and_aliases()
     test_gguf_import_all_types_and_e2e()
+    test_safetensors_fd_cleanup()
     print("[PASS] Packer imatrix + GGUF (F32/F16/BF16/Q8_0/Q4_0, imatrix.gguf, e2e CRC) tests passed!")
 
 
