@@ -268,7 +268,6 @@ typedef struct {
     float    *rope_inv_freq;
     float    *rope_cos;
     float    *rope_sin;
-    float    *att;
     float    *logits;
     float    *key_cache;
     float    *value_cache;
@@ -341,8 +340,6 @@ typedef struct {
     QmxThreadPool       *pool;
     uint8_t             *batch_ws;
     size_t               batch_ws_cap;
-    float               *mt_att_buf;
-    size_t               mt_att_cap;
 } QmxModel;
 
 #ifndef QMX_NO_STDIO

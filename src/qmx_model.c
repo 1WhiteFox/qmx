@@ -776,7 +776,6 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
         qmx_add_aligned_u64(&base_arena64, (uint64_t)half_rot * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)half_rot * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)half_rot * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
-        qmx_add_aligned_u64(&base_arena64, (uint64_t)seq_len * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)vocab_size * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0) {
         return -1;
     }
@@ -1139,7 +1138,6 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     uint32_t dim       = h->hidden_dim;
     uint32_t inter_dim = h->intermediate_dim;
     uint32_t half_rot  = model->rotary_dim / 2u;
-    uint32_t seq_len   = h->max_seq_len;
     uint32_t vocab_sz  = h->vocab_size;
 
     QmxRunState *s = &model->state;
@@ -1166,7 +1164,6 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     s->rope_inv_freq = (float *)qmx_arena_alloc(&model->arena, (size_t)half_rot * sizeof(float), QMX_CACHE_ALIGN);
     s->rope_cos      = (float *)qmx_arena_alloc(&model->arena, (size_t)half_rot * sizeof(float), QMX_CACHE_ALIGN);
     s->rope_sin      = (float *)qmx_arena_alloc(&model->arena, (size_t)half_rot * sizeof(float), QMX_CACHE_ALIGN);
-    s->att           = (float *)qmx_arena_alloc(&model->arena, (size_t)seq_len * sizeof(float), QMX_CACHE_ALIGN);
     s->logits        = (float *)qmx_arena_alloc(&model->arena, (size_t)vocab_sz * sizeof(float), QMX_CACHE_ALIGN);
 
     if (model->kv_type == (int)QMX_KV_Q8) {
@@ -1651,11 +1648,6 @@ void qmx_free(QmxModel *model) {
         free(model->batch_ws);
         model->batch_ws = NULL;
         model->batch_ws_cap = 0;
-    }
-    if (model->mt_att_buf) {
-        free(model->mt_att_buf);
-        model->mt_att_buf = NULL;
-        model->mt_att_cap = 0;
     }
 #endif
     qmx_arena_free(&model->arena);

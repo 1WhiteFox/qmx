@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
         float d = fabsf(lf32[i] - lf16[i]);
         if (d > max_diff_flash) max_diff_flash = d;
     }
-    if (isnan(max_diff_flash) || max_diff_flash > 0.02f || m_long_f16.mt_att_buf != NULL) {
+    if (isnan(max_diff_flash) || max_diff_flash > 0.02f) {
         fprintf(stderr, "[FAIL] Multi-block FlashAttention mismatch: diff=%.6f\n", (double)max_diff_flash);
         qmx_free(&m_long_f32);
         qmx_free(&m_long_f16);
