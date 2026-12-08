@@ -157,7 +157,7 @@ static inline int32x4_t neon_dot_row_vec(const uint8_t *tile_ptr, uint32_t lr, u
 }
 
 static inline float32x4_t neon_load_row_scales4(const uint16_t *sc16, float x_sc) {
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     float16x4_t h4 = vld1_f16((const __fp16 *)(const void *)sc16);
     return vmulq_n_f32(vcvt_f32_f16(h4), x_sc);
 #else
@@ -346,7 +346,7 @@ static float neon_dot_f32_f16(const float * QMX_RESTRICT a,
                               uint32_t n) {
     uint32_t i = 0;
     float sum = 0.0f;
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     float32x4_t acc = vdupq_n_f32(0.0f);
     for (; i + 3u < n; i += 4u) {
         float32x4_t vb = vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(b + i)));
@@ -363,7 +363,7 @@ static void neon_saxpy_f32_f16(float * QMX_RESTRICT y,
                                const uint16_t * QMX_RESTRICT x,
                                uint32_t n) {
     uint32_t i = 0;
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     float32x4_t va = vdupq_n_f32(a);
     for (; i + 3u < n; i += 4u) {
         float32x4_t vx = vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(x + i)));
@@ -371,6 +371,26 @@ static void neon_saxpy_f32_f16(float * QMX_RESTRICT y,
     }
 #endif
     for (; i < n; i++) y[i] += a * qmx_fp16_to_fp32(x[i]);
+}
+
+static void neon_f16_to_f32(float * QMX_RESTRICT dst, const uint16_t * QMX_RESTRICT src, uint32_t n) {
+    uint32_t i = 0;
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
+    for (; i + 3u < n; i += 4u) {
+        vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(src + i))));
+    }
+#endif
+    for (; i < n; i++) dst[i] = qmx_fp16_to_fp32(src[i]);
+}
+
+static void neon_f32_to_f16(uint16_t * QMX_RESTRICT dst, const float * QMX_RESTRICT src, uint32_t n) {
+    uint32_t i = 0;
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
+    for (; i + 3u < n; i += 4u) {
+        vst1_f16((__fp16 *)(void *)(dst + i), vcvt_f16_f32(vld1q_f32(src + i)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = qmx_fp32_to_fp16(src[i]);
 }
 
 #if defined(QMX_ENABLE_BACKEND_NEON_DOT) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
@@ -559,26 +579,6 @@ static int32_t neon_dot_dot_q8(const int8_t  * QMX_RESTRICT q8,
     int32_t sum = neon_hsum_s32(acc);
     for (; i < n; i++) sum += (int32_t)q8[i] * (int32_t)k8[i];
     return sum;
-}
-
-static void neon_f16_to_f32(float * QMX_RESTRICT dst, const uint16_t * QMX_RESTRICT src, uint32_t n) {
-    uint32_t i = 0;
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
-    for (; i + 3u < n; i += 4u) {
-        vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(src + i))));
-    }
-#endif
-    for (; i < n; i++) dst[i] = qmx_fp16_to_fp32(src[i]);
-}
-
-static void neon_f32_to_f16(uint16_t * QMX_RESTRICT dst, const float * QMX_RESTRICT src, uint32_t n) {
-    uint32_t i = 0;
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
-    for (; i + 3u < n; i += 4u) {
-        vst1_f16((__fp16 *)(void *)(dst + i), vcvt_f16_f32(vld1q_f32(src + i)));
-    }
-#endif
-    for (; i < n; i++) dst[i] = qmx_fp32_to_fp16(src[i]);
 }
 
 const QmxBackendOps qmx_ops_neon_dot = {

@@ -293,3 +293,13 @@ tui: term
 
 clean:
 > rm -rf build dist dist_retro qmx qmx-term qmx-ppl qmx_p54c qmx_mmx qmx_3dnow qmx*.exe test_*.qmx dummy.qmx test_ops test_vm test_simd test_tokenizer test_security_and_stress build_*.o QMX.CFG
+
+ANDROID_ARM32_CC ?= armv7a-linux-androideabi24-clang
+
+.PHONY: android-armv7
+android-armv7: amalgamate
+> @command -v $(ANDROID_ARM32_CC) >/dev/null 2>&1 || (echo "[SKIP/ERROR] '$(ANDROID_ARM32_CC)' not found." && exit 1)
+> mkdir -p build/android-armv7
+> $(ANDROID_ARM32_CC) -std=c99 -Wall -Wextra -fno-builtin -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=softfp -Idist -Iinclude -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -pthread dist/qmx.c $(CLI_SRCS) -lm -o build/android-armv7/qmx
+> $(ANDROID_ARM32_CC) -std=c99 -Wall -Wextra -fno-builtin -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=softfp -Idist -Iinclude -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -pthread dist/qmx.c $(TERM_SRCS) -lm -o build/android-armv7/qmx-term
+> @echo "[OK] Built Android ARMv7 NEON binaries in build/android-armv7/"

@@ -136,7 +136,9 @@ int qmx_detect_physical_cores(void) {
     if (cores <= 0) {
         long onln = sysconf(_SC_NPROCESSORS_ONLN);
         cores = (onln > 0) ? (int)onln : 1;
+#if defined(__i386__) || defined(__x86_64__)
         if (cores > 2) cores /= 2;
+#endif
     }
 #else
     long onln = sysconf(_SC_NPROCESSORS_ONLN);

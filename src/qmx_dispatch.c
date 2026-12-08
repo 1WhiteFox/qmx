@@ -377,15 +377,17 @@ int qmx_cpu_has_neon(void) {
     if (fd >= 0) {
         uint32_t pair[2];
         int found = 0;
+        int seen_hwcap = 0;
         while (read(fd, pair, sizeof(pair)) == (ssize_t)sizeof(pair)) {
             if (pair[0] == 0u) break;
             if (pair[0] == 16u) {
+                seen_hwcap = 1;
                 found = ((pair[1] & (1u << 12)) != 0u) ? 1 : 0;
                 break;
             }
         }
         close(fd);
-        return found;
+        if (seen_hwcap) return found;
     }
 #endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
