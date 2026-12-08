@@ -8,6 +8,60 @@
 #if defined(QMX_ENABLE_BACKEND_NEON) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__))
 #include <arm_neon.h>
 
+static inline void neon_quant_group32(float32x4_t v0, float32x4_t v1,
+                                      float32x4_t v2, float32x4_t v3,
+                                      float32x4_t v4, float32x4_t v5,
+                                      float32x4_t v6, float32x4_t v7,
+                                      int8_t * QMX_RESTRICT dst,
+                                      float  * QMX_RESTRICT scale_out) {
+    const int8x16_t min_i8 = vdupq_n_s8(-127);
+#if !defined(__aarch64__)
+    const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+    const float32x4_t half_f = vdupq_n_f32(0.5f);
+#endif
+    float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)),
+                               vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+    float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)),
+                               vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+    float32x4_t m4 = vmaxq_f32(m0, m1);
+    float32x2_t m2 = vpmax_f32(vget_low_f32(m4), vget_high_f32(m4));
+    m2 = vpmax_f32(m2, m2);
+    float max_abs = vget_lane_f32(m2, 0);
+
+    *scale_out = max_abs / 127.0f;
+    float inv_scale = (max_abs == 0.0f) ? 0.0f : (127.0f / max_abs);
+    float32x4_t v_inv = vdupq_n_f32(inv_scale);
+
+    v0 = vmulq_f32(v0, v_inv); v1 = vmulq_f32(v1, v_inv);
+    v2 = vmulq_f32(v2, v_inv); v3 = vmulq_f32(v3, v_inv);
+    v4 = vmulq_f32(v4, v_inv); v5 = vmulq_f32(v5, v_inv);
+    v6 = vmulq_f32(v6, v_inv); v7 = vmulq_f32(v7, v_inv);
+#if defined(__aarch64__)
+    int32x4_t i0 = vcvtnq_s32_f32(v0), i1 = vcvtnq_s32_f32(v1);
+    int32x4_t i2 = vcvtnq_s32_f32(v2), i3 = vcvtnq_s32_f32(v3);
+    int32x4_t i4 = vcvtnq_s32_f32(v4), i5 = vcvtnq_s32_f32(v5);
+    int32x4_t i6 = vcvtnq_s32_f32(v6), i7 = vcvtnq_s32_f32(v7);
+#else
+    int32x4_t i0 = vcvtq_s32_f32(vaddq_f32(v0, vbslq_f32(sign_mask, v0, half_f)));
+    int32x4_t i1 = vcvtq_s32_f32(vaddq_f32(v1, vbslq_f32(sign_mask, v1, half_f)));
+    int32x4_t i2 = vcvtq_s32_f32(vaddq_f32(v2, vbslq_f32(sign_mask, v2, half_f)));
+    int32x4_t i3 = vcvtq_s32_f32(vaddq_f32(v3, vbslq_f32(sign_mask, v3, half_f)));
+    int32x4_t i4 = vcvtq_s32_f32(vaddq_f32(v4, vbslq_f32(sign_mask, v4, half_f)));
+    int32x4_t i5 = vcvtq_s32_f32(vaddq_f32(v5, vbslq_f32(sign_mask, v5, half_f)));
+    int32x4_t i6 = vcvtq_s32_f32(vaddq_f32(v6, vbslq_f32(sign_mask, v6, half_f)));
+    int32x4_t i7 = vcvtq_s32_f32(vaddq_f32(v7, vbslq_f32(sign_mask, v7, half_f)));
+#endif
+    int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+    int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+    int16x8_t s2 = vcombine_s16(vqmovn_s32(i4), vqmovn_s32(i5));
+    int16x8_t s3 = vcombine_s16(vqmovn_s32(i6), vqmovn_s32(i7));
+
+    int8x16_t b0 = vmaxq_s8(vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1)), min_i8);
+    int8x16_t b1 = vmaxq_s8(vcombine_s8(vqmovn_s16(s2), vqmovn_s16(s3)), min_i8);
+    vst1q_s8(dst + 0u, b0);
+    vst1q_s8(dst + 16u, b1);
+}
+
 static void neon_prepare_act(const float * QMX_RESTRICT x,
                              int8_t      * QMX_RESTRICT xq,
                              int16_t     * QMX_RESTRICT xq16,
@@ -15,64 +69,14 @@ static void neon_prepare_act(const float * QMX_RESTRICT x,
                              uint32_t cols) {
     (void)xq16;
     uint32_t full_groups = cols / QMX_TILE_COLS;
-    const int8x16_t min_i8 = vdupq_n_s8(-127);
-#if !defined(__aarch64__)
-    const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
-    const float32x4_t half_f = vdupq_n_f32(0.5f);
-#endif
     for (uint32_t g = 0; g < full_groups; g++) {
         const float *xp = x + (size_t)g * QMX_TILE_COLS;
-        float32x4_t v0 = vld1q_f32(xp + 0u);
-        float32x4_t v1 = vld1q_f32(xp + 4u);
-        float32x4_t v2 = vld1q_f32(xp + 8u);
-        float32x4_t v3 = vld1q_f32(xp + 12u);
-        float32x4_t v4 = vld1q_f32(xp + 16u);
-        float32x4_t v5 = vld1q_f32(xp + 20u);
-        float32x4_t v6 = vld1q_f32(xp + 24u);
-        float32x4_t v7 = vld1q_f32(xp + 28u);
-
-        float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)),
-                                   vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
-        float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)),
-                                   vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
-        float32x4_t m4 = vmaxq_f32(m0, m1);
-        float32x2_t m2 = vpmax_f32(vget_low_f32(m4), vget_high_f32(m4));
-        m2 = vpmax_f32(m2, m2);
-        float max_abs = vget_lane_f32(m2, 0);
-
-        x_scales[g] = max_abs / 127.0f;
-        float inv_scale = (max_abs == 0.0f) ? 0.0f : (127.0f / max_abs);
-        float32x4_t v_inv = vdupq_n_f32(inv_scale);
-
-        v0 = vmulq_f32(v0, v_inv); v1 = vmulq_f32(v1, v_inv);
-        v2 = vmulq_f32(v2, v_inv); v3 = vmulq_f32(v3, v_inv);
-        v4 = vmulq_f32(v4, v_inv); v5 = vmulq_f32(v5, v_inv);
-        v6 = vmulq_f32(v6, v_inv); v7 = vmulq_f32(v7, v_inv);
-#if defined(__aarch64__)
-        int32x4_t i0 = vcvtnq_s32_f32(v0), i1 = vcvtnq_s32_f32(v1);
-        int32x4_t i2 = vcvtnq_s32_f32(v2), i3 = vcvtnq_s32_f32(v3);
-        int32x4_t i4 = vcvtnq_s32_f32(v4), i5 = vcvtnq_s32_f32(v5);
-        int32x4_t i6 = vcvtnq_s32_f32(v6), i7 = vcvtnq_s32_f32(v7);
-#else
-        int32x4_t i0 = vcvtq_s32_f32(vaddq_f32(v0, vbslq_f32(sign_mask, v0, half_f)));
-        int32x4_t i1 = vcvtq_s32_f32(vaddq_f32(v1, vbslq_f32(sign_mask, v1, half_f)));
-        int32x4_t i2 = vcvtq_s32_f32(vaddq_f32(v2, vbslq_f32(sign_mask, v2, half_f)));
-        int32x4_t i3 = vcvtq_s32_f32(vaddq_f32(v3, vbslq_f32(sign_mask, v3, half_f)));
-        int32x4_t i4 = vcvtq_s32_f32(vaddq_f32(v4, vbslq_f32(sign_mask, v4, half_f)));
-        int32x4_t i5 = vcvtq_s32_f32(vaddq_f32(v5, vbslq_f32(sign_mask, v5, half_f)));
-        int32x4_t i6 = vcvtq_s32_f32(vaddq_f32(v6, vbslq_f32(sign_mask, v6, half_f)));
-        int32x4_t i7 = vcvtq_s32_f32(vaddq_f32(v7, vbslq_f32(sign_mask, v7, half_f)));
-#endif
-        int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
-        int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
-        int16x8_t s2 = vcombine_s16(vqmovn_s32(i4), vqmovn_s32(i5));
-        int16x8_t s3 = vcombine_s16(vqmovn_s32(i6), vqmovn_s32(i7));
-
-        int8x16_t b0 = vmaxq_s8(vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1)), min_i8);
-        int8x16_t b1 = vmaxq_s8(vcombine_s8(vqmovn_s16(s2), vqmovn_s16(s3)), min_i8);
-        int8_t *dst = xq + (size_t)g * QMX_TILE_COLS;
-        vst1q_s8(dst + 0u, b0);
-        vst1q_s8(dst + 16u, b1);
+        neon_quant_group32(
+            vld1q_f32(xp + 0u),  vld1q_f32(xp + 4u),
+            vld1q_f32(xp + 8u),  vld1q_f32(xp + 12u),
+            vld1q_f32(xp + 16u), vld1q_f32(xp + 20u),
+            vld1q_f32(xp + 24u), vld1q_f32(xp + 28u),
+            xq + (size_t)g * QMX_TILE_COLS, &x_scales[g]);
     }
     uint32_t tail_base = full_groups * QMX_TILE_COLS;
     if (tail_base < cols) {
@@ -290,6 +294,116 @@ static void neon_rmsnorm(float       * QMX_RESTRICT out,
         vst1q_f32(out + i, vmulq_f32(vmulq_f32(vx, v_inv), vw));
     }
     for (; i < size; i++) out[i] = weight[i] * (inv_rms * x[i]);
+}
+
+static inline float32x4_t neon_expf_f32(float32x4_t x) {
+    const float32x4_t hi = vdupq_n_f32(88.0f);
+    const float32x4_t lo = vdupq_n_f32(-87.3f);
+    uint32x4_t under = vcltq_f32(x, lo);
+    x = vminq_f32(vmaxq_f32(x, lo), hi);
+    float32x4_t z = vmulq_f32(x, vdupq_n_f32(1.4426950408889634f));
+#if defined(__aarch64__)
+    int32x4_t ki = vcvtnq_s32_f32(z);
+#else
+    const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+    int32x4_t ki = vcvtq_s32_f32(vaddq_f32(z, vbslq_f32(sign_mask, z, vdupq_n_f32(0.5f))));
+#endif
+    float32x4_t kf = vcvtq_f32_s32(ki);
+    float32x4_t r = vmlsq_f32(x, kf, vdupq_n_f32(0.693145751953125f));
+    r = vmlsq_f32(r, kf, vdupq_n_f32(1.428606765330187e-6f));
+    float32x4_t p = vdupq_n_f32(1.38888889e-3f);
+    p = vmlaq_f32(vdupq_n_f32(8.33333333e-3f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(4.16666667e-2f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(1.66666667e-1f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(5.0e-1f), p, r);
+    p = vmlaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), p, vmulq_f32(r, r));
+    int32x4_t res_i = vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(ki, 23));
+    return vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_s32(res_i), under));
+}
+
+static inline float32x4_t neon_silu_f32(float32x4_t g) {
+    float32x4_t d = vaddq_f32(vdupq_n_f32(1.0f), neon_expf_f32(vnegq_f32(g)));
+    float32x4_t r = vrecpeq_f32(d);
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    return vmulq_f32(g, r);
+}
+
+static void neon_rmsnorm_quant(const float * QMX_RESTRICT x,
+                               const float * QMX_RESTRICT weight,
+                               int8_t      * QMX_RESTRICT xq,
+                               int16_t     * QMX_RESTRICT xq16,
+                               float       * QMX_RESTRICT x_scales,
+                               uint32_t size,
+                               float eps) {
+    (void)xq16;
+    float32x4_t sum4 = vdupq_n_f32(0.0f);
+    uint32_t i = 0;
+    for (; i + 3u < size; i += 4u) {
+        float32x4_t v = vld1q_f32(x + i);
+        sum4 = vmlaq_f32(sum4, v, v);
+    }
+    float ss = neon_hsum_f32(sum4);
+    for (; i < size; i++) ss += x[i] * x[i];
+    float inv_rms = 1.0f / qmx_sqrtf(ss / (float)size + eps);
+    float32x4_t v_inv = vdupq_n_f32(inv_rms);
+
+    uint32_t full_groups = size / QMX_TILE_COLS;
+    for (uint32_t g = 0; g < full_groups; g++) {
+        uint32_t base = g * QMX_TILE_COLS;
+        float32x4_t v0 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 0u),  v_inv), vld1q_f32(weight + base + 0u));
+        float32x4_t v1 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 4u),  v_inv), vld1q_f32(weight + base + 4u));
+        float32x4_t v2 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 8u),  v_inv), vld1q_f32(weight + base + 8u));
+        float32x4_t v3 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 12u), v_inv), vld1q_f32(weight + base + 12u));
+        float32x4_t v4 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 16u), v_inv), vld1q_f32(weight + base + 16u));
+        float32x4_t v5 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 20u), v_inv), vld1q_f32(weight + base + 20u));
+        float32x4_t v6 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 24u), v_inv), vld1q_f32(weight + base + 24u));
+        float32x4_t v7 = vmulq_f32(vmulq_f32(vld1q_f32(x + base + 28u), v_inv), vld1q_f32(weight + base + 28u));
+        neon_quant_group32(v0, v1, v2, v3, v4, v5, v6, v7, xq + base, &x_scales[g]);
+    }
+
+    uint32_t tail_base = full_groups * QMX_TILE_COLS;
+    if (tail_base < size) {
+        uint32_t rem = size - tail_base;
+        float tmp[QMX_TILE_COLS];
+        for (uint32_t t = 0; t < rem; t++) {
+            tmp[t] = weight[tail_base + t] * (inv_rms * x[tail_base + t]);
+        }
+        qmx_quantize_activations_q8(tmp, xq + tail_base, x_scales + full_groups, rem);
+    }
+}
+
+static void neon_swiglu_quant(const float * QMX_RESTRICT gate,
+                              const float * QMX_RESTRICT up,
+                              int8_t      * QMX_RESTRICT xq,
+                              int16_t     * QMX_RESTRICT xq16,
+                              float       * QMX_RESTRICT x_scales,
+                              uint32_t size) {
+    (void)xq16;
+    uint32_t full_groups = size / QMX_TILE_COLS;
+    for (uint32_t g = 0; g < full_groups; g++) {
+        uint32_t base = g * QMX_TILE_COLS;
+        float32x4_t v0 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 0u)),  vld1q_f32(up + base + 0u));
+        float32x4_t v1 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 4u)),  vld1q_f32(up + base + 4u));
+        float32x4_t v2 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 8u)),  vld1q_f32(up + base + 8u));
+        float32x4_t v3 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 12u)), vld1q_f32(up + base + 12u));
+        float32x4_t v4 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 16u)), vld1q_f32(up + base + 16u));
+        float32x4_t v5 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 20u)), vld1q_f32(up + base + 20u));
+        float32x4_t v6 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 24u)), vld1q_f32(up + base + 24u));
+        float32x4_t v7 = vmulq_f32(neon_silu_f32(vld1q_f32(gate + base + 28u)), vld1q_f32(up + base + 28u));
+        neon_quant_group32(v0, v1, v2, v3, v4, v5, v6, v7, xq + base, &x_scales[g]);
+    }
+
+    uint32_t tail_base = full_groups * QMX_TILE_COLS;
+    if (tail_base < size) {
+        uint32_t rem = size - tail_base;
+        float tmp[QMX_TILE_COLS];
+        for (uint32_t t = 0; t < rem; t++) {
+            float gv = gate[tail_base + t];
+            tmp[t] = gv * (1.0f / (1.0f + qmx_expf(-gv))) * up[tail_base + t];
+        }
+        qmx_quantize_activations_q8(tmp, xq + tail_base, x_scales + full_groups, rem);
+    }
 }
 
 static float neon_dot_f32(const float * QMX_RESTRICT a,
@@ -589,8 +703,8 @@ const QmxBackendOps qmx_ops_neon_dot = {
     neon_dot_f32,
     neon_saxpy_f32,
     neon_dot_dot_q8,
-    NULL,
-    qmx_swiglu_quant_scalar,
+    neon_rmsnorm_quant,
+    neon_swiglu_quant,
     neon_f16_to_f32,
     neon_f32_to_f16,
     NULL,
@@ -609,8 +723,8 @@ const QmxBackendOps qmx_ops_neon = {
     neon_dot_f32,
     neon_saxpy_f32,
     neon_dot_q8,
-    NULL,
-    qmx_swiglu_quant_scalar,
+    neon_rmsnorm_quant,
+    neon_swiglu_quant,
     neon_f16_to_f32,
     neon_f32_to_f16,
     NULL,

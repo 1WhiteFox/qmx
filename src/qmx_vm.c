@@ -84,7 +84,7 @@ static void run_matmul_tr_range(const QmxBackendOps *ops,
     if (tr_start >= tr_end) return;
 
     if (batch_size >= 2 && ops->matmul_tiled_batch != NULL &&
-        xq_eo_batch != NULL && xsums_batch != NULL) {
+        (ops->prepare_act_eo == NULL || (xq_eo_batch != NULL && xsums_batch != NULL))) {
         uint32_t r_base = tr_start * QMX_TILE_ROWS;
         uint32_t max_rows = (tr_end - tr_start) * QMX_TILE_ROWS;
         uint32_t sub_rows = w->rows - r_base;
@@ -490,7 +490,8 @@ static void dispatch_matmul_batch_parallel(QmxModel *model,
         }
     }
 
-    if (batch_size >= 2 && ops->matmul_tiled_batch != NULL && xq_eo_batch != NULL && xsums_batch != NULL) {
+    if (batch_size >= 2 && ops->matmul_tiled_batch != NULL &&
+        (ops->prepare_act_eo == NULL || (xq_eo_batch != NULL && xsums_batch != NULL))) {
         ops->matmul_tiled_batch(dst_batch, xq_batch, xq_eo_batch, xsums_batch, xscales_batch,
                                 batch_size, w, accumulate);
         return;

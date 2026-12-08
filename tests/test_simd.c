@@ -312,7 +312,7 @@ static void verify_backend_ops(QmxBackend backend, const QmxBackendOps *ops, con
             }
         }
 
-        if (ops->prepare_act_eo && ops->matmul_tiled_batch) {
+        if (ops->matmul_tiled_batch) {
             enum { TB = 13 };
             QMX_ALIGNED(64) int8_t  bxq[TB][64];
             QMX_ALIGNED(64) int16_t bxq16[TB][64];
@@ -334,11 +334,13 @@ static void verify_backend_ops(QmxBackend backend, const QmxBackendOps *ops, con
                     xb[i] = ((float)((int32_t)(seed >> 8) - 8388608)) / 8388608.0f;
                 }
                 ops->prepare_act(xb, bxq[b], bxq16[b], bxs[b], cols);
-                ops->prepare_act_eo(bxq[b], bxq_eo[b], bxsums[b], cols);
+                if (ops->prepare_act_eo) {
+                    ops->prepare_act_eo(bxq[b], bxq_eo[b], bxsums[b], cols);
+                }
                 dst_p[b] = bout_got[b];
                 xq_p[b]  = bxq[b];
-                eo_p[b]  = bxq_eo[b];
-                sum_p[b] = bxsums[b];
+                eo_p[b]  = ops->prepare_act_eo ? bxq_eo[b] : NULL;
+                sum_p[b] = ops->prepare_act_eo ? bxsums[b] : NULL;
                 xs_p[b]  = bxs[b];
             }
 
@@ -354,7 +356,10 @@ static void verify_backend_ops(QmxBackend backend, const QmxBackendOps *ops, con
                         }
                         qmx_ops_scalar.matmul_tiled(bout_ref[b], bxq[b], bxq16[b], bxs[b], &w, acc_m);
                     }
-                    ops->matmul_tiled_batch(dst_p, xq_p, eo_p, sum_p, xs_p, B, &w, acc_m);
+                    ops->matmul_tiled_batch(dst_p, xq_p,
+                                            ops->prepare_act_eo ? eo_p : NULL,
+                                            ops->prepare_act_eo ? sum_p : NULL,
+                                            xs_p, B, &w, acc_m);
                     for (int b = 0; b < B; b++) {
                         for (uint32_t r = 0; r < rows; r++) {
                             check_near(ops->name, bout_got[b][r], bout_ref[b][r], 1e-4f);
