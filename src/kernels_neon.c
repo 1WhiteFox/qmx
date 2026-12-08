@@ -272,6 +272,162 @@ static void neon_matmul_tiled(float         * QMX_RESTRICT out,
     }
 }
 
+static void neon_matmul_q4_q8_batch4(float * const *dst_batch,
+                                     int8_t * const *xq_batch,
+                                     float * const *xscales_batch,
+                                     const QmxTensor *w,
+                                     int accumulate,
+                                     int is_q8,
+                                     int is_row_scaled) {
+    uint32_t orig_rows = w->rows;
+    uint32_t n_tr = (uint32_t)qmx_align_up(orig_rows, QMX_TILE_ROWS) / QMX_TILE_ROWS;
+    uint32_t n_tc = (uint32_t)qmx_align_up(w->cols, QMX_TILE_COLS) / QMX_TILE_COLS;
+    size_t tile_bytes = is_q8 ? 512u : 256u;
+    const uint8_t *base_data = (const uint8_t *)w->data;
+    const uint16_t *scales_f16 = (const uint16_t *)(const void *)w->scales;
+    const uint8x16_t mask0f = vdupq_n_u8(0x0F);
+    const int8x16_t bias8 = vdupq_n_s8(8);
+
+    for (uint32_t tr = 0; tr < n_tr; tr++) {
+        uint32_t r_base = tr * QMX_TILE_ROWS;
+        uint32_t rem_rows = (r_base < orig_rows) ? (orig_rows - r_base) : 0u;
+        if (rem_rows > QMX_TILE_ROWS) rem_rows = QMX_TILE_ROWS;
+        uint32_t tbase = tr * n_tc;
+
+        for (uint32_t g = 0; g < 4u; g++) {
+            uint32_t lr_base = g * 4u;
+            if (lr_base >= rem_rows) break;
+            uint32_t sub_r = rem_rows - lr_base;
+            if (sub_r > 4u) sub_r = 4u;
+
+            float32x4_t acc0 = vdupq_n_f32(0.0f);
+            float32x4_t acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc2 = vdupq_n_f32(0.0f);
+            float32x4_t acc3 = vdupq_n_f32(0.0f);
+            if (accumulate) {
+                QMX_ALIGNED(16) float init[4];
+                if (sub_r > 0u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 0u]; init[1] = dst_batch[1][r_base + lr_base + 0u];
+                    init[2] = dst_batch[2][r_base + lr_base + 0u]; init[3] = dst_batch[3][r_base + lr_base + 0u];
+                    acc0 = vld1q_f32(init);
+                }
+                if (sub_r > 1u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 1u]; init[1] = dst_batch[1][r_base + lr_base + 1u];
+                    init[2] = dst_batch[2][r_base + lr_base + 1u]; init[3] = dst_batch[3][r_base + lr_base + 1u];
+                    acc1 = vld1q_f32(init);
+                }
+                if (sub_r > 2u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 2u]; init[1] = dst_batch[1][r_base + lr_base + 2u];
+                    init[2] = dst_batch[2][r_base + lr_base + 2u]; init[3] = dst_batch[3][r_base + lr_base + 2u];
+                    acc2 = vld1q_f32(init);
+                }
+                if (sub_r > 3u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 3u]; init[1] = dst_batch[1][r_base + lr_base + 3u];
+                    init[2] = dst_batch[2][r_base + lr_base + 3u]; init[3] = dst_batch[3][r_base + lr_base + 3u];
+                    acc3 = vld1q_f32(init);
+                }
+            }
+
+            for (uint32_t tc = 0; tc < n_tc; tc++) {
+                uint32_t tid = tbase + tc;
+                const uint8_t *tp = base_data + (size_t)tid * tile_bytes;
+                size_t x_off = (size_t)tc * QMX_TILE_COLS;
+                const int8_t *x0p = xq_batch[0] + x_off;
+                const int8_t *x1p = xq_batch[1] + x_off;
+                const int8_t *x2p = xq_batch[2] + x_off;
+                const int8_t *x3p = xq_batch[3] + x_off;
+
+                QMX_ALIGNED(16) float xs_arr[4] = {
+                    xscales_batch[0][tc], xscales_batch[1][tc],
+                    xscales_batch[2][tc], xscales_batch[3][tc]
+                };
+                float32x4_t xs4 = vld1q_f32(xs_arr);
+                float32x4_t w_sc4 = is_row_scaled
+                                  ? neon_load_row_scales4(scales_f16 + (size_t)tid * QMX_TILE_ROWS + lr_base, 1.0f)
+                                  : vdupq_n_f32(w->scales[tid]);
+
+                #define NEON_B4_ROW(R_IDX, ACC_REG) do { \
+                    if (sub_r > (R_IDX)) { \
+                        uint32_t lr = lr_base + (R_IDX); \
+                        int8x16_t w0, w1; \
+                        if (is_q8) { \
+                            const int8_t *rp = (const int8_t *)(tp + lr * 32u); \
+                            w0 = vld1q_s8(rp); \
+                            w1 = vld1q_s8(rp + 16u); \
+                        } else { \
+                            uint8x16_t raw = vld1q_u8(tp + lr * 16u); \
+                            uint8x16x2_t zp = vzipq_u8(vandq_u8(raw, mask0f), vshrq_n_u8(raw, 4)); \
+                            w0 = vsubq_s8(vreinterpretq_s8_u8(zp.val[0]), bias8); \
+                            w1 = vsubq_s8(vreinterpretq_s8_u8(zp.val[1]), bias8); \
+                        } \
+                        int32x4_t d0 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x0p), vld1q_s8(x0p + 16u)); \
+                        int32x4_t d1 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x1p), vld1q_s8(x1p + 16u)); \
+                        int32x4_t d2 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x2p), vld1q_s8(x2p + 16u)); \
+                        int32x4_t d3 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x3p), vld1q_s8(x3p + 16u)); \
+                        float32x4_t sc4 = vmulq_n_f32(xs4, vgetq_lane_f32(w_sc4, (R_IDX))); \
+                        ACC_REG = vmlaq_f32(ACC_REG, vcvtq_f32_s32(neon_hsum4_s32(d0, d1, d2, d3)), sc4); \
+                    } \
+                } while (0)
+
+                NEON_B4_ROW(0, acc0);
+                NEON_B4_ROW(1, acc1);
+                NEON_B4_ROW(2, acc2);
+                NEON_B4_ROW(3, acc3);
+                #undef NEON_B4_ROW
+            }
+
+            QMX_ALIGNED(16) float out4[4];
+            if (sub_r > 0u) {
+                vst1q_f32(out4, acc0);
+                dst_batch[0][r_base + lr_base + 0u] = out4[0]; dst_batch[1][r_base + lr_base + 0u] = out4[1];
+                dst_batch[2][r_base + lr_base + 0u] = out4[2]; dst_batch[3][r_base + lr_base + 0u] = out4[3];
+            }
+            if (sub_r > 1u) {
+                vst1q_f32(out4, acc1);
+                dst_batch[0][r_base + lr_base + 1u] = out4[0]; dst_batch[1][r_base + lr_base + 1u] = out4[1];
+                dst_batch[2][r_base + lr_base + 1u] = out4[2]; dst_batch[3][r_base + lr_base + 1u] = out4[3];
+            }
+            if (sub_r > 2u) {
+                vst1q_f32(out4, acc2);
+                dst_batch[0][r_base + lr_base + 2u] = out4[0]; dst_batch[1][r_base + lr_base + 2u] = out4[1];
+                dst_batch[2][r_base + lr_base + 2u] = out4[2]; dst_batch[3][r_base + lr_base + 2u] = out4[3];
+            }
+            if (sub_r > 3u) {
+                vst1q_f32(out4, acc3);
+                dst_batch[0][r_base + lr_base + 3u] = out4[0]; dst_batch[1][r_base + lr_base + 3u] = out4[1];
+                dst_batch[2][r_base + lr_base + 3u] = out4[2]; dst_batch[3][r_base + lr_base + 3u] = out4[3];
+            }
+        }
+    }
+}
+
+static void neon_matmul_tiled_batch(float   * const *dst_batch,
+                                    int8_t  * const *xq_batch,
+                                    int8_t  * const *xq_eo_batch,
+                                    int32_t * const *xsums_batch,
+                                    float   * const *xscales_batch,
+                                    int batch_size,
+                                    const QmxTensor *w,
+                                    int accumulate) {
+    (void)xq_eo_batch;
+    (void)xsums_batch;
+    uint8_t qt = w->quant_type;
+    int is_q4 = (qt == QMX_QUANT_Q4_SYM || qt == QMX_QUANT_Q4_ROW32);
+    int is_q8 = (qt == QMX_QUANT_Q8_SYM || qt == QMX_QUANT_Q8_ROW32);
+    int is_rs = (qt == QMX_QUANT_Q4_ROW32 || qt == QMX_QUANT_Q8_ROW32);
+    int b = 0;
+    if (is_q4 || is_q8) {
+        while (b + 4 <= batch_size) {
+            neon_matmul_q4_q8_batch4(dst_batch + b, xq_batch + b, xscales_batch + b,
+                                     w, accumulate, is_q8, is_rs);
+            b += 4;
+        }
+    }
+    for (; b < batch_size; b++) {
+        neon_matmul_tiled(dst_batch[b], xq_batch[b], NULL, xscales_batch[b], w, accumulate);
+    }
+}
+
 static void neon_rmsnorm(float       * QMX_RESTRICT out,
                          const float * QMX_RESTRICT x,
                          const float * QMX_RESTRICT weight,
@@ -695,6 +851,164 @@ static int32_t neon_dot_dot_q8(const int8_t  * QMX_RESTRICT q8,
     return sum;
 }
 
+QMX_NEON_DOT_TARGET
+static void neon_dot_matmul_q4_q8_batch4(float * const *dst_batch,
+                                         int8_t * const *xq_batch,
+                                         float * const *xscales_batch,
+                                         const QmxTensor *w,
+                                         int accumulate,
+                                         int is_q8,
+                                         int is_row_scaled) {
+    uint32_t orig_rows = w->rows;
+    uint32_t n_tr = (uint32_t)qmx_align_up(orig_rows, QMX_TILE_ROWS) / QMX_TILE_ROWS;
+    uint32_t n_tc = (uint32_t)qmx_align_up(w->cols, QMX_TILE_COLS) / QMX_TILE_COLS;
+    size_t tile_bytes = is_q8 ? 512u : 256u;
+    const uint8_t *base_data = (const uint8_t *)w->data;
+    const uint16_t *scales_f16 = (const uint16_t *)(const void *)w->scales;
+    const uint8x16_t mask0f = vdupq_n_u8(0x0F);
+    const int8x16_t bias8 = vdupq_n_s8(8);
+
+    for (uint32_t tr = 0; tr < n_tr; tr++) {
+        uint32_t r_base = tr * QMX_TILE_ROWS;
+        uint32_t rem_rows = (r_base < orig_rows) ? (orig_rows - r_base) : 0u;
+        if (rem_rows > QMX_TILE_ROWS) rem_rows = QMX_TILE_ROWS;
+        uint32_t tbase = tr * n_tc;
+
+        for (uint32_t g = 0; g < 4u; g++) {
+            uint32_t lr_base = g * 4u;
+            if (lr_base >= rem_rows) break;
+            uint32_t sub_r = rem_rows - lr_base;
+            if (sub_r > 4u) sub_r = 4u;
+
+            float32x4_t acc0 = vdupq_n_f32(0.0f);
+            float32x4_t acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc2 = vdupq_n_f32(0.0f);
+            float32x4_t acc3 = vdupq_n_f32(0.0f);
+            if (accumulate) {
+                QMX_ALIGNED(16) float init[4];
+                if (sub_r > 0u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 0u]; init[1] = dst_batch[1][r_base + lr_base + 0u];
+                    init[2] = dst_batch[2][r_base + lr_base + 0u]; init[3] = dst_batch[3][r_base + lr_base + 0u];
+                    acc0 = vld1q_f32(init);
+                }
+                if (sub_r > 1u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 1u]; init[1] = dst_batch[1][r_base + lr_base + 1u];
+                    init[2] = dst_batch[2][r_base + lr_base + 1u]; init[3] = dst_batch[3][r_base + lr_base + 1u];
+                    acc1 = vld1q_f32(init);
+                }
+                if (sub_r > 2u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 2u]; init[1] = dst_batch[1][r_base + lr_base + 2u];
+                    init[2] = dst_batch[2][r_base + lr_base + 2u]; init[3] = dst_batch[3][r_base + lr_base + 2u];
+                    acc2 = vld1q_f32(init);
+                }
+                if (sub_r > 3u) {
+                    init[0] = dst_batch[0][r_base + lr_base + 3u]; init[1] = dst_batch[1][r_base + lr_base + 3u];
+                    init[2] = dst_batch[2][r_base + lr_base + 3u]; init[3] = dst_batch[3][r_base + lr_base + 3u];
+                    acc3 = vld1q_f32(init);
+                }
+            }
+
+            for (uint32_t tc = 0; tc < n_tc; tc++) {
+                uint32_t tid = tbase + tc;
+                const uint8_t *tp = base_data + (size_t)tid * tile_bytes;
+                size_t x_off = (size_t)tc * QMX_TILE_COLS;
+                const int8_t *x0p = xq_batch[0] + x_off;
+                const int8_t *x1p = xq_batch[1] + x_off;
+                const int8_t *x2p = xq_batch[2] + x_off;
+                const int8_t *x3p = xq_batch[3] + x_off;
+
+                QMX_ALIGNED(16) float xs_arr[4] = {
+                    xscales_batch[0][tc], xscales_batch[1][tc],
+                    xscales_batch[2][tc], xscales_batch[3][tc]
+                };
+                float32x4_t xs4 = vld1q_f32(xs_arr);
+                float32x4_t w_sc4 = is_row_scaled
+                                  ? neon_load_row_scales4(scales_f16 + (size_t)tid * QMX_TILE_ROWS + lr_base, 1.0f)
+                                  : vdupq_n_f32(w->scales[tid]);
+
+                #define NEON_DOT_B4_ROW(R_IDX, ACC_REG) do { \
+                    if (sub_r > (R_IDX)) { \
+                        uint32_t lr = lr_base + (R_IDX); \
+                        int8x16_t w0, w1; \
+                        if (is_q8) { \
+                            const int8_t *rp = (const int8_t *)(tp + lr * 32u); \
+                            w0 = vld1q_s8(rp); \
+                            w1 = vld1q_s8(rp + 16u); \
+                        } else { \
+                            uint8x16_t raw = vld1q_u8(tp + lr * 16u); \
+                            uint8x16x2_t zp = vzipq_u8(vandq_u8(raw, mask0f), vshrq_n_u8(raw, 4)); \
+                            w0 = vsubq_s8(vreinterpretq_s8_u8(zp.val[0]), bias8); \
+                            w1 = vsubq_s8(vreinterpretq_s8_u8(zp.val[1]), bias8); \
+                        } \
+                        int32x4_t d0 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x0p), vld1q_s8(x0p + 16u)); \
+                        int32x4_t d1 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x1p), vld1q_s8(x1p + 16u)); \
+                        int32x4_t d2 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x2p), vld1q_s8(x2p + 16u)); \
+                        int32x4_t d3 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x3p), vld1q_s8(x3p + 16u)); \
+                        float32x4_t sc4 = vmulq_n_f32(xs4, vgetq_lane_f32(w_sc4, (R_IDX))); \
+                        ACC_REG = vmlaq_f32(ACC_REG, vcvtq_f32_s32(neon_hsum4_s32(d0, d1, d2, d3)), sc4); \
+                    } \
+                } while (0)
+
+                NEON_DOT_B4_ROW(0, acc0);
+                NEON_DOT_B4_ROW(1, acc1);
+                NEON_DOT_B4_ROW(2, acc2);
+                NEON_DOT_B4_ROW(3, acc3);
+                #undef NEON_DOT_B4_ROW
+            }
+
+            QMX_ALIGNED(16) float out4[4];
+            if (sub_r > 0u) {
+                vst1q_f32(out4, acc0);
+                dst_batch[0][r_base + lr_base + 0u] = out4[0]; dst_batch[1][r_base + lr_base + 0u] = out4[1];
+                dst_batch[2][r_base + lr_base + 0u] = out4[2]; dst_batch[3][r_base + lr_base + 0u] = out4[3];
+            }
+            if (sub_r > 1u) {
+                vst1q_f32(out4, acc1);
+                dst_batch[0][r_base + lr_base + 1u] = out4[0]; dst_batch[1][r_base + lr_base + 1u] = out4[1];
+                dst_batch[2][r_base + lr_base + 1u] = out4[2]; dst_batch[3][r_base + lr_base + 1u] = out4[3];
+            }
+            if (sub_r > 2u) {
+                vst1q_f32(out4, acc2);
+                dst_batch[0][r_base + lr_base + 2u] = out4[0]; dst_batch[1][r_base + lr_base + 2u] = out4[1];
+                dst_batch[2][r_base + lr_base + 2u] = out4[2]; dst_batch[3][r_base + lr_base + 2u] = out4[3];
+            }
+            if (sub_r > 3u) {
+                vst1q_f32(out4, acc3);
+                dst_batch[0][r_base + lr_base + 3u] = out4[0]; dst_batch[1][r_base + lr_base + 3u] = out4[1];
+                dst_batch[2][r_base + lr_base + 3u] = out4[2]; dst_batch[3][r_base + lr_base + 3u] = out4[3];
+            }
+        }
+    }
+}
+
+QMX_NEON_DOT_TARGET
+static void neon_dot_matmul_tiled_batch(float   * const *dst_batch,
+                                        int8_t  * const *xq_batch,
+                                        int8_t  * const *xq_eo_batch,
+                                        int32_t * const *xsums_batch,
+                                        float   * const *xscales_batch,
+                                        int batch_size,
+                                        const QmxTensor *w,
+                                        int accumulate) {
+    (void)xq_eo_batch;
+    (void)xsums_batch;
+    uint8_t qt = w->quant_type;
+    int is_q4 = (qt == QMX_QUANT_Q4_SYM || qt == QMX_QUANT_Q4_ROW32);
+    int is_q8 = (qt == QMX_QUANT_Q8_SYM || qt == QMX_QUANT_Q8_ROW32);
+    int is_rs = (qt == QMX_QUANT_Q4_ROW32 || qt == QMX_QUANT_Q8_ROW32);
+    int b = 0;
+    if (is_q4 || is_q8) {
+        while (b + 4 <= batch_size) {
+            neon_dot_matmul_q4_q8_batch4(dst_batch + b, xq_batch + b, xscales_batch + b,
+                                         w, accumulate, is_q8, is_rs);
+            b += 4;
+        }
+    }
+    for (; b < batch_size; b++) {
+        neon_dot_matmul_tiled(dst_batch[b], xq_batch[b], NULL, xscales_batch[b], w, accumulate);
+    }
+}
+
 const QmxBackendOps qmx_ops_neon_dot = {
     "NEON-Dot",
     neon_prepare_act,
@@ -709,7 +1023,7 @@ const QmxBackendOps qmx_ops_neon_dot = {
     neon_f32_to_f16,
     NULL,
     NULL,
-    NULL,
+    neon_dot_matmul_tiled_batch,
     neon_dot_f32_f16,
     neon_saxpy_f32_f16
 };
@@ -729,7 +1043,7 @@ const QmxBackendOps qmx_ops_neon = {
     neon_f32_to_f16,
     NULL,
     NULL,
-    NULL,
+    neon_matmul_tiled_batch,
     neon_dot_f32_f16,
     neon_saxpy_f32_f16
 };
