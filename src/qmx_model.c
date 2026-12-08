@@ -314,7 +314,8 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
     }
 
     if (model->tok_emb_tensor) {
-        if (model->tok_emb_tensor->rows < h->vocab_size || model->tok_emb_tensor->cols != dim) {
+        if (model->tok_emb_tensor->quant_type == QMX_QUANT_FP32 ||
+            model->tok_emb_tensor->rows < h->vocab_size || model->tok_emb_tensor->cols != dim) {
             return -1;
         }
     }
@@ -329,7 +330,8 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
         }
     }
     if (model->cls_tensor) {
-        if (model->cls_tensor->rows < h->vocab_size || model->cls_tensor->cols != dim) {
+        if (model->cls_tensor->quant_type == QMX_QUANT_FP32 ||
+            model->cls_tensor->rows < h->vocab_size || model->cls_tensor->cols != dim) {
             return -1;
         }
     }

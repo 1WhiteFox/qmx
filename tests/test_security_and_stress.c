@@ -126,6 +126,40 @@ static void test_malformed_cartridges(const char *valid_qmx) {
     EXPECT_TRUE(qmx_load(&m, tmp_path, 0, QMX_BACKEND_SCALAR, 0, 0, 0) != 0,
                 "Reject misaligned scales_offset (< 4-byte alignment)");
 
+    /* 7. Запрет FP32 для token_emb / lm_head (исключение NULL-deref при scales == NULL в RAM/XIP) */
+    {
+        const QmxHeader *oh = (const QmxHeader *)orig;
+        size_t fp32_emb_sz = (size_t)oh->vocab_size * (size_t)oh->hidden_dim * sizeof(float);
+        size_t ext_len = len + fp32_emb_sz;
+        uint8_t *mut2 = (uint8_t *)calloc(1, ext_len);
+        if (mut2) {
+            memcpy(mut2, orig, len);
+            QmxHeader *h2 = (QmxHeader *)mut2;
+            h2->payload_size += (uint32_t)fp32_emb_sz;
+            h2->file_crc32 = 0u;
+            QmxTensorDesc *d2 = (QmxTensorDesc *)(mut2 + h2->tensor_dir_offset);
+            for (uint32_t i = 0; i < h2->tensor_count; i++) {
+                if (d2[i].tensor_id == QMX_TID_TOKEN_EMB) {
+                    d2[i].quant_type       = QMX_QUANT_FP32;
+                    d2[i].scales_offset    = 0u;
+                    d2[i].scales_offset_hi = 0u;
+                    d2[i].data_offset      = 0u;
+                    d2[i].data_offset_hi   = 0u;
+                    d2[i].data_size        = (uint32_t)fp32_emb_sz;
+                    break;
+                }
+            }
+            rehash_header_crc(mut2);
+            f = fopen(tmp_path, "wb");
+            if (f) { fwrite(mut2, 1, ext_len, f); fclose(f); }
+            EXPECT_TRUE(qmx_load(&m, tmp_path, 0, QMX_BACKEND_SCALAR, 0, 0, 0) != 0,
+                        "Reject FP32 token_emb / lm_head in RAM mode");
+            EXPECT_TRUE(qmx_load_from_memory(&m, mut2, ext_len, 0, QMX_BACKEND_SCALAR, 0) != 0,
+                        "Reject FP32 token_emb / lm_head in XIP mode");
+            free(mut2);
+        }
+    }
+
     remove(tmp_path);
     free(mut);
     free(orig);

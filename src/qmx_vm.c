@@ -577,6 +577,14 @@ static void qmx_model_matmul_batch(QmxModel *model,
     }
 
     QmxRunState *s = &model->state;
+    if (!model->stream_mode || !s->stream_data_buf) {
+        if (!accumulate) {
+            for (int b = 0; b < batch_size; b++) {
+                memset(dst_batch[b], 0, (size_t)w->rows * sizeof(float));
+            }
+        }
+        return;
+    }
     const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
     model->last_stream_layer = layer_idx;
     uint32_t orig_rows = w->rows;
@@ -851,6 +859,10 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
     }
 
     QmxRunState *s = &model->state;
+    if (!model->stream_mode || !s->emb_cache_tokens || !s->emb_cache_lru || !s->emb_cache_vecs || !s->stream_data_buf) {
+        memset(dst, 0, (size_t)dim * sizeof(float));
+        return;
+    }
     uint32_t emb_cap = s->emb_cache_cap ? s->emb_cache_cap : QMX_EMB_CACHE_SIZE;
     uint32_t victim = 0;
     uint32_t min_lru = 0xFFFFFFFFu;
