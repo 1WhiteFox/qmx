@@ -24,6 +24,26 @@ static double ppl_token_nll(const float *logits, uint32_t vocab_size, int target
     return log_z - (double)logits[target];
 }
 
+typedef struct {
+    const int *chunk_tokens;
+    int        chunk_len;
+    double     total_nll;
+    double     total_nll_sq;
+    uint64_t   scored_tokens;
+} PplEvalCtx;
+
+static int ppl_logits_cb(int token_idx, int pos, const float *logits,
+                         uint32_t vocab_size, void *user_ctx) {
+    PplEvalCtx *ctx = (PplEvalCtx *)user_ctx;
+    (void)pos;
+    if (!ctx || !logits || token_idx < 0 || token_idx + 1 >= ctx->chunk_len) return 0;
+    double nll = ppl_token_nll(logits, vocab_size, ctx->chunk_tokens[token_idx + 1]);
+    ctx->total_nll += nll;
+    ctx->total_nll_sq += nll * nll;
+    ctx->scored_tokens++;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *text_inline = NULL;
     const char *text_file = NULL;
@@ -292,20 +312,16 @@ int main(int argc, char **argv) {
         if (score_from < 0) score_from = 0;
         if (score_from >= chunk_len - 1) break;
 
-        if (score_from > 0) {
-            (void)qmx_forward_batch(&model, all_tokens + start, score_from, 0, NULL);
-            total_eval_forwards += (uint64_t)score_from;
+        int eval_pos = 0;
+        PplEvalCtx ev = { all_tokens + start, chunk_len, 0.0, 0.0, 0u };
+        if (qmx_forward_batch_cb(&model, all_tokens + start, chunk_len - 1,
+                                 &eval_pos, score_from, ppl_logits_cb, &ev, NULL) < 0) {
+            break;
         }
-
-        for (int pos = score_from; pos < chunk_len - 1; pos++) {
-            float *logits = qmx_forward(&model, all_tokens[start + pos], pos);
-            total_eval_forwards++;
-            if (!logits) break;
-            double nll = ppl_token_nll(logits, info.vocab_size, all_tokens[start + pos + 1]);
-            total_nll += nll;
-            total_nll_sq += nll * nll;
-            scored_tokens++;
-        }
+        total_eval_forwards += (uint64_t)eval_pos;
+        total_nll += ev.total_nll;
+        total_nll_sq += ev.total_nll_sq;
+        scored_tokens += ev.scored_tokens;
 
         scored_until = start + chunk_len - 1;
         chunks_done++;

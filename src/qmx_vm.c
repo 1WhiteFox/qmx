@@ -1620,7 +1620,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                         }
                     }
 
-                    if (B == 1 && inst->op == QMX_OP_MATMUL && model->recipe_fuse &&
+                    if (inst->op == QMX_OP_MATMUL && model->recipe_fuse &&
                         model->recipe_fuse[pc] == QMX_FUSE_FFN_GATE_UP_SWIGLU) {
                         const QmxTensor *wg = layer_tensors[pc];
                         const QmxTensor *wu = layer_tensors[pc + 1u];
@@ -1835,9 +1835,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
     qmx_plugin_emit_hook(QMX_HOOK_STEP_END, (uint32_t)(n_layers), B, base_pos, -1);
 }
 
-static void compute_logits_for_hidden(QmxModel *model, const float *x_vec) {
+static void prepare_final_hidden_for_cls(QmxModel *model, const float *x_vec, float *tmp_xb,
+                                         int8_t *xq, int16_t *xq16, int8_t *xq_eo,
+                                         int32_t *x_sums, float *x_scales) {
     QmxHeader *h = &model->header;
-    QmxRunState *s = &model->state;
     const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
     uint32_t dim = h->hidden_dim;
     float eps = (h->rms_norm_eps > 1e-9f && h->rms_norm_eps < 1e-1f) ? h->rms_norm_eps : 1e-5f;
@@ -1846,24 +1847,31 @@ static void compute_logits_for_hidden(QmxModel *model, const float *x_vec) {
     const QmxTensor *b_final = model->rms_final_bias_tensor;
     if (w_final && w_final->data && !(b_final && b_final->data) && ops->rmsnorm_quant) {
         int need16 = qmx_backend_needs_xq16(model->backend);
-        ops->rmsnorm_quant(x_vec, (const float *)w_final->data, s->xq, need16 ? s->xq16 : NULL, s->x_scales, dim, eps);
+        ops->rmsnorm_quant(x_vec, (const float *)w_final->data, xq, need16 ? xq16 : NULL, x_scales, dim, eps);
     } else {
         if (w_final && w_final->data) {
             if (b_final && b_final->data) {
-                qmx_layernorm_scalar(s->slots[QMX_BUF_XB], x_vec, (const float *)w_final->data, dim, eps);
+                qmx_layernorm_scalar(tmp_xb, x_vec, (const float *)w_final->data, dim, eps);
                 const float *bf = (const float *)b_final->data;
-                for (uint32_t i = 0; i < dim; i++) s->slots[QMX_BUF_XB][i] += bf[i];
+                for (uint32_t i = 0; i < dim; i++) tmp_xb[i] += bf[i];
             } else {
-                ops->rmsnorm(s->slots[QMX_BUF_XB], x_vec, (const float *)w_final->data, dim, eps);
+                ops->rmsnorm(tmp_xb, x_vec, (const float *)w_final->data, dim, eps);
             }
         } else {
-            memcpy(s->slots[QMX_BUF_XB], x_vec, (size_t)dim * sizeof(float));
+            memcpy(tmp_xb, x_vec, (size_t)dim * sizeof(float));
         }
-        ops->prepare_act(s->slots[QMX_BUF_XB], s->xq, s->xq16, s->x_scales, dim);
+        ops->prepare_act(tmp_xb, xq, xq16, x_scales, dim);
     }
-    if (ops->prepare_act_eo && s->xq_eo && s->x_sums) {
-        ops->prepare_act_eo(s->xq, s->xq_eo, s->x_sums, dim);
+    if (ops->prepare_act_eo && xq_eo && x_sums) {
+        ops->prepare_act_eo(xq, xq_eo, x_sums, dim);
     }
+}
+
+static void compute_logits_for_hidden(QmxModel *model, const float *x_vec) {
+    QmxHeader *h = &model->header;
+    QmxRunState *s = &model->state;
+    prepare_final_hidden_for_cls(model, x_vec, s->slots[QMX_BUF_XB],
+                                 s->xq, s->xq16, s->xq_eo, s->x_sums, s->x_scales);
     const QmxTensor *w_cls = model->cls_tensor;
     if (w_cls) {
         qmx_model_matmul(model, s->logits, w_cls, (int32_t)h->num_layers, 0);
@@ -1934,9 +1942,12 @@ static int qmx_ensure_pos_capacity(QmxModel *model, int cur_pos, int add_tokens,
     return cur_pos;
 }
 
-float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
-                            int *io_pos, float *step0_chk_out, int *out_shifted) {
+static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_tokens,
+                                     int *io_pos, float *step0_chk_out, int *out_shifted,
+                                     int eval_from, QmxLogitsCallback cb, void *user_ctx,
+                                     int *out_cb_rc) {
     if (out_shifted) *out_shifted = 0;
+    if (out_cb_rc) *out_cb_rc = 0;
     if (!model || !tokens || n_tokens <= 0) return NULL;
     QmxHeader *h = &model->header;
     QmxRunState *s = &model->state;
@@ -1946,11 +1957,17 @@ float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
 
     if (n_tokens == 1) {
         cur_pos = qmx_ensure_pos_capacity(model, cur_pos, 1, out_shifted);
-        float *l = qmx_forward_internal(model, tokens[0], cur_pos, 1);
+        int want_logits = (cb == NULL) || (eval_from <= 0);
+        float *l = qmx_forward_internal(model, tokens[0], cur_pos, want_logits);
+        int tok_pos = cur_pos;
         cur_pos++;
         if (io_pos) *io_pos = cur_pos;
         if (step0_chk_out && l) {
             *step0_chk_out = qmx_calc_step0_checksum(l, h->vocab_size);
+        }
+        if (cb != NULL && eval_from <= 0 && l != NULL) {
+            int rc = cb(0, tok_pos, l, h->vocab_size, user_ctx);
+            if (out_cb_rc) *out_cb_rc = rc;
         }
         return l;
     }
@@ -1963,11 +1980,22 @@ float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
     if (no_batch_ws) {
         for (int i = 0; i < n_tokens; i++) {
             cur_pos = qmx_ensure_pos_capacity(model, cur_pos, 1, out_shifted);
-            int want_logits = (i == n_tokens - 1) || (i == 0 && step0_chk_out != NULL);
+            int want_logits = (cb != NULL)
+                            ? (i >= eval_from)
+                            : ((i == n_tokens - 1) || (i == 0 && step0_chk_out != NULL));
             float *l = qmx_forward_internal(model, tokens[i], cur_pos, want_logits);
+            int tok_pos = cur_pos;
             cur_pos++;
             if (i == 0 && step0_chk_out != NULL && l != NULL) {
                 *step0_chk_out = qmx_calc_step0_checksum(l, h->vocab_size);
+            }
+            if (cb != NULL && i >= eval_from && l != NULL) {
+                int rc = cb(i, tok_pos, l, h->vocab_size, user_ctx);
+                if (rc != 0) {
+                    if (out_cb_rc) *out_cb_rc = rc;
+                    if (io_pos) *io_pos = cur_pos;
+                    return l;
+                }
             }
         }
         if (io_pos) *io_pos = cur_pos;
@@ -2010,11 +2038,22 @@ float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
     if (need_ws == 0u || !model->batch_ws || model->batch_ws_cap < need_ws) {
         for (int i = 0; i < n_tokens; i++) {
             cur_pos = qmx_ensure_pos_capacity(model, cur_pos, 1, out_shifted);
-            int want_logits = (i == n_tokens - 1) || (i == 0 && step0_chk_out != NULL);
+            int want_logits = (cb != NULL)
+                            ? (i >= eval_from)
+                            : ((i == n_tokens - 1) || (i == 0 && step0_chk_out != NULL));
             float *l = qmx_forward_internal(model, tokens[i], cur_pos, want_logits);
+            int tok_pos = cur_pos;
             cur_pos++;
             if (i == 0 && step0_chk_out != NULL && l != NULL) {
                 *step0_chk_out = qmx_calc_step0_checksum(l, h->vocab_size);
+            }
+            if (cb != NULL && i >= eval_from && l != NULL) {
+                int rc = cb(i, tok_pos, l, h->vocab_size, user_ctx);
+                if (rc != 0) {
+                    if (out_cb_rc) *out_cb_rc = rc;
+                    if (io_pos) *io_pos = cur_pos;
+                    return l;
+                }
             }
         }
         if (io_pos) *io_pos = cur_pos;
@@ -2073,6 +2112,24 @@ float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
         ws_off += (size_t)half_rot * sizeof(float);
     }
 
+    int cls_max_b = 1;
+    float *cls_buf = NULL;
+    if (cb != NULL && eval_from < n_tokens && h->vocab_size > 0u) {
+        int want_cb = 8;
+        if (max_b < want_cb) want_cb = max_b;
+        while (want_cb > 1) {
+            uint64_t bytes64 = (uint64_t)want_cb * (uint64_t)h->vocab_size * (uint64_t)sizeof(float);
+            if (bytes64 <= (uint64_t)(16u * 1024u * 1024u)) {
+                cls_buf = (float *)malloc((size_t)bytes64);
+                if (cls_buf) {
+                    cls_max_b = want_cb;
+                    break;
+                }
+            }
+            want_cb /= 2;
+        }
+    }
+
     int chunk_start = 0;
     while (chunk_start < n_tokens) {
         int B = n_tokens - chunk_start;
@@ -2099,22 +2156,82 @@ float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
         qmx_vm_exec_chunk(model, b_slots, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, b_cos, b_sin, B, base_pos);
         cur_pos += B;
 
-        if (chunk_start == 0 && step0_chk_out != NULL) {
-            compute_logits_for_hidden(model, b_slots[0][QMX_BUF_X]);
-            *step0_chk_out = qmx_calc_step0_checksum(s->logits, h->vocab_size);
-        }
-
-        chunk_start += B;
-        if (chunk_start == n_tokens) {
-            if (!(chunk_start == B && B == 1 && step0_chk_out != NULL)) {
-                compute_logits_for_hidden(model, b_slots[B - 1][QMX_BUF_X]);
+        if (cb != NULL) {
+            if (chunk_start + B > eval_from) {
+                int b_start = (eval_from > chunk_start) ? (eval_from - chunk_start) : 0;
+                const QmxTensor *w_cls = model->cls_tensor;
+                for (int b0 = b_start; b0 < B; b0 += cls_max_b) {
+                    int bs = B - b0;
+                    if (bs > cls_max_b) bs = cls_max_b;
+                    float *cls_dst[8];
+                    for (int k = 0; k < bs; k++) {
+                        int b = b0 + k;
+                        prepare_final_hidden_for_cls(model, b_slots[b][QMX_BUF_X], b_slots[b][QMX_BUF_XB],
+                                                     b_xq[b], b_xq16[b], b_xq_eo[b], b_xsums[b], b_xs[b]);
+                        cls_dst[k] = (bs == 1 || !cls_buf) ? s->logits : (cls_buf + (size_t)k * h->vocab_size);
+                    }
+                    if (w_cls) {
+                        qmx_model_matmul_batch(model, cls_dst, b_xq + b0, b_xq16 + b0,
+                                               b_xq_eo + b0, b_xsums + b0, b_xs + b0,
+                                               bs, w_cls, (int32_t)h->num_layers, 0);
+                    } else {
+                        for (int k = 0; k < bs; k++) {
+                            memset(cls_dst[k], 0, (size_t)h->vocab_size * sizeof(float));
+                        }
+                    }
+                    for (int k = 0; k < bs; k++) {
+                        if (model->logit_softcap > 0.0f) {
+                            apply_tanh_softcap(cls_dst[k], h->vocab_size, model->logit_softcap);
+                        }
+                        int rc = cb(chunk_start + b0 + k, base_pos + b0 + k, cls_dst[k], h->vocab_size, user_ctx);
+                        if (rc != 0) {
+                            if (out_cb_rc) *out_cb_rc = rc;
+                            free(cls_buf);
+                            if (io_pos) *io_pos = cur_pos;
+                            return s->logits;
+                        }
+                    }
+                }
+            }
+            chunk_start += B;
+        } else {
+            if (chunk_start == 0 && step0_chk_out != NULL) {
+                compute_logits_for_hidden(model, b_slots[0][QMX_BUF_X]);
+                *step0_chk_out = qmx_calc_step0_checksum(s->logits, h->vocab_size);
+            }
+            chunk_start += B;
+            if (chunk_start == n_tokens) {
+                if (!(chunk_start == B && B == 1 && step0_chk_out != NULL)) {
+                    compute_logits_for_hidden(model, b_slots[B - 1][QMX_BUF_X]);
+                }
             }
         }
     }
+    free(cls_buf);
     if (io_pos) *io_pos = cur_pos;
 #endif
 
     return s->logits;
+}
+
+float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
+                            int *io_pos, float *step0_chk_out, int *out_shifted) {
+    return qmx_forward_batch_impl(model, tokens, n_tokens, io_pos, step0_chk_out, out_shifted,
+                                  n_tokens, NULL, NULL, NULL);
+}
+
+int qmx_forward_batch_cb(QmxModel *model, const int *tokens, int n_tokens,
+                         int *io_pos, int eval_from,
+                         QmxLogitsCallback cb, void *user_ctx,
+                         int *out_shifted) {
+    if (!model || !tokens || n_tokens <= 0) return -1;
+    if (eval_from < 0) eval_from = 0;
+    int cb_rc = 0;
+    if (!qmx_forward_batch_impl(model, tokens, n_tokens, io_pos, NULL, out_shifted,
+                                eval_from, cb, user_ctx, &cb_rc)) {
+        return -1;
+    }
+    return cb_rc;
 }
 
 float *qmx_forward_batch(QmxModel *model, const int *tokens, int n_tokens,

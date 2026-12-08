@@ -17,6 +17,27 @@ static float logits_checksum(const float *logits, uint32_t n) {
     return chk;
 }
 
+typedef struct {
+    const float *ref_all;
+    uint32_t     vocab;
+    int          eval_from;
+    int          called;
+    float        max_diff;
+} BatchCbCheck;
+
+static int test_batch_cb_fn(int token_idx, int pos, const float *logits,
+                            uint32_t vocab_size, void *user_ctx) {
+    BatchCbCheck *c = (BatchCbCheck *)user_ctx;
+    if (token_idx != pos || vocab_size != c->vocab || token_idx < c->eval_from) return -1;
+    const float *ref = c->ref_all + (size_t)(token_idx - c->eval_from) * c->vocab;
+    for (uint32_t i = 0; i < vocab_size; i++) {
+        float d = fabsf(logits[i] - ref[i]);
+        if (d > c->max_diff) c->max_diff = d;
+    }
+    c->called++;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *path = (argc > 1) ? argv[1] : "dummy.qmx";
 
@@ -152,6 +173,35 @@ int main(int argc, char **argv) {
     }
     qmx_free(&m_long_f32);
     qmx_free(&m_long_f16);
+
+    {
+        QmxModel m_cb_ref, m_cb_bat;
+        if (qmx_load(&m_cb_ref, path, 64, QMX_BACKEND_AUTO, QMX_KV_FP32, 0, 0) != 0 ||
+            qmx_load(&m_cb_bat, path, 64, QMX_BACKEND_AUTO, QMX_KV_FP32, 0, 0) != 0) {
+            fprintf(stderr, "[FAIL] Could not load models for batch_cb check\n");
+            free(ref_logits);
+            return 1;
+        }
+        int cb_seq[12];
+        for (int i = 0; i < 12; i++) cb_seq[i] = 1 + ((i * 19) % (int)(vocab - 1u));
+        float *cb_ref_all = (float *)malloc((size_t)8u * (size_t)vocab * sizeof(float));
+        for (int i = 0; i < 12; i++) {
+            float *lr = qmx_forward(&m_cb_ref, cb_seq[i], i);
+            if (i >= 4) memcpy(cb_ref_all + (size_t)(i - 4) * vocab, lr, (size_t)vocab * sizeof(float));
+        }
+        BatchCbCheck chk = { cb_ref_all, vocab, 4, 0, 0.0f };
+        int cb_pos = 0;
+        int cb_rc = qmx_forward_batch_cb(&m_cb_bat, cb_seq, 12, &cb_pos, 4, test_batch_cb_fn, &chk, NULL);
+        free(cb_ref_all);
+        qmx_free(&m_cb_ref);
+        qmx_free(&m_cb_bat);
+        if (cb_rc != 0 || cb_pos != 12 || chk.called != 8 || chk.max_diff > 1e-4f) {
+            fprintf(stderr, "[FAIL] qmx_forward_batch_cb mismatch: rc=%d pos=%d called=%d diff=%.6f\n",
+                    cb_rc, cb_pos, chk.called, (double)chk.max_diff);
+            free(ref_logits);
+            return 1;
+        }
+    }
     free(ref_logits);
 
     printf("[PASS] Stage 2.2 QMX VM test passed! (chk=%.6f, stream_diff=%.2e, kv8_diff=%.4f)\n",

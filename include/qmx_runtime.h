@@ -468,6 +468,14 @@ float *qmx_forward_batch_ex(QmxModel *model, const int *tokens, int n_tokens,
 float *qmx_forward_batch(QmxModel *model, const int *tokens, int n_tokens,
                          int start_pos, float *step0_chk_out);
 
+typedef int (*QmxLogitsCallback)(int token_idx, int pos, const float *logits,
+                                 uint32_t vocab_size, void *user_ctx);
+
+int qmx_forward_batch_cb(QmxModel *model, const int *tokens, int n_tokens,
+                         int *io_pos, int eval_from,
+                         QmxLogitsCallback cb, void *user_ctx,
+                         int *out_shifted);
+
 void qmx_get_model_info(const QmxModel *model, QmxModelInfo *out);
 void qmx_get_stats(const QmxModel *model, QmxStats *out);
 void qmx_reset_stats(QmxModel *model);
