@@ -414,37 +414,119 @@ static void jg_filter_logits(float *logits, uint32_t vocab_size,
     const QmxTokenizer *tok = st->tok;
     uint32_t lim = vocab_size;
     if (tok->header.vocab_size < lim) lim = tok->header.vocab_size;
+    const uint32_t *offsets = tok->vocab_offsets;
+    const char     *pool    = tok->string_pool;
+    int32_t         eos_id  = tok->header.eos_id;
+    int32_t         eot_id  = tok->header.eot_id;
+    int32_t         bos_id  = tok->header.bos_id;
+    uint32_t        sp_cnt  = tok->special_count;
+    int32_t         sp_min  = (sp_cnt > 0u) ? tok->special_ids[0] : 0;
+    int32_t         sp_max  = (sp_cnt > 0u) ? tok->special_ids[sp_cnt - 1u] : -1;
 
     int can_stop = jg_fsm_is_complete(&st->fsm);
     int only_stop = (st->fsm.state == JS_DONE);
-    int32_t fallback_eos = (tok->header.eot_id >= 0 && (uint32_t)tok->header.eot_id < lim)
-                         ? tok->header.eot_id
-                         : ((tok->header.eos_id >= 0 && (uint32_t)tok->header.eos_id < lim) ? tok->header.eos_id : -1);
+    int32_t fallback_eos = (eot_id >= 0 && (uint32_t)eot_id < lim)
+                         ? eot_id
+                         : ((eos_id >= 0 && (uint32_t)eos_id < lim) ? eos_id : -1);
     float saved_eos = (fallback_eos >= 0) ? logits[fallback_eos] : 0.0f;
+
+    /* Fast path: JSON уже полностью закрыт — оставляем только стоп-токены */
+    if (only_stop) {
+        uint32_t stop_ids[64];
+        float    stop_vals[64];
+        uint32_t n_stop = 0u;
+
+        if (eos_id >= 0 && (uint32_t)eos_id < lim && logits[eos_id] > -1e20f) {
+            stop_ids[n_stop]   = (uint32_t)eos_id;
+            stop_vals[n_stop++] = logits[eos_id];
+        }
+        if (eot_id >= 0 && (uint32_t)eot_id < lim && eot_id != eos_id && logits[eot_id] > -1e20f) {
+            stop_ids[n_stop]   = (uint32_t)eot_id;
+            stop_vals[n_stop++] = logits[eot_id];
+        }
+        for (uint32_t k = 0u; k < sp_cnt && n_stop < 64u; k++) {
+            int32_t sid = tok->special_ids[k];
+            if (sid < 0 || (uint32_t)sid >= lim || sid == eos_id || sid == eot_id) continue;
+            if (logits[sid] <= -1e20f) continue;
+            if (jg_classify_token(tok, (uint32_t)sid, pool + offsets[(uint32_t)sid]) == 2) {
+                stop_ids[n_stop]   = (uint32_t)sid;
+                stop_vals[n_stop++] = logits[sid];
+            }
+        }
+
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            logits[i] = -1e30f;
+        }
+        for (uint32_t k = 0u; k < n_stop; k++) {
+            logits[stop_ids[k]] = stop_vals[k];
+        }
+        if (n_stop == 0u && fallback_eos >= 0) {
+            logits[fallback_eos] = saved_eos;
+        }
+        return;
+    }
+
+    /* Предвычисление 256-битной маски допустимых первых байтов (1..255) */
+    uint64_t allow_b0[4] = { 0u, 0u, 0u, 0u };
+    for (uint32_t b = 1u; b < 256u; b++) {
+        JsonFsm probe = st->fsm;
+        if (jg_fsm_step_byte(&probe, (unsigned char)b)) {
+            allow_b0[b >> 6u] |= (1ULL << (b & 63u));
+        }
+    }
+    int in_plain_str = (st->fsm.state == JS_STR && st->fsm.utf8_rem == 0u);
 
     uint32_t allowed = 0u;
     for (uint32_t i = 0u; i < lim; i++) {
         if (logits[i] <= -1e20f) continue;
 
-        const char *raw = tok->string_pool + tok->vocab_offsets[i];
-        int cls = jg_classify_token(tok, i, raw);
-        if (cls == 2) {
-            if (can_stop) {
+        int32_t sid = (int32_t)i;
+        if (sid == eos_id || sid == eot_id || sid == bos_id ||
+            (sp_cnt > 0u && sid >= sp_min && sid <= sp_max)) {
+            const char *raw_sp = pool + offsets[i];
+            int cls = jg_classify_token(tok, i, raw_sp);
+            if (cls == 2) {
+                if (can_stop) {
+                    allowed++;
+                } else {
+                    logits[i] = -1e30f;
+                }
+                continue;
+            }
+            if (cls == 1) {
+                logits[i] = -1e30f;
+                continue;
+            }
+        }
+
+        const char *raw = pool + offsets[i];
+        char bbuf[2];
+        const char *piece = (raw[0] == '<') ? jg_tok_piece(tok, i, bbuf) : raw;
+        unsigned char b0 = (unsigned char)piece[0];
+        if (b0 == 0u || (((allow_b0[b0 >> 6u] >> (b0 & 63u)) & 1ULL) == 0ULL)) {
+            logits[i] = -1e30f;
+            continue;
+        }
+        if (piece[1] == '\0') {
+            allowed++;
+            continue;
+        }
+
+        if (in_plain_str) {
+            const unsigned char *p = (const unsigned char *)piece;
+            while (*p >= 0x20u && *p <= 0x7Eu && *p != '"' && *p != '\\') {
+                p++;
+            }
+            if (*p == '\0') {
+                allowed++;
+                continue;
+            }
+            JsonFsm probe = st->fsm;
+            if (jg_fsm_feed_str(&probe, (const char *)p)) {
                 allowed++;
             } else {
                 logits[i] = -1e30f;
             }
-            continue;
-        }
-        if (cls == 1 || only_stop) {
-            logits[i] = -1e30f;
-            continue;
-        }
-
-        char bbuf[2];
-        const char *piece = jg_tok_piece(tok, i, bbuf);
-        if (piece[0] == '\0') {
-            logits[i] = -1e30f;
             continue;
         }
 
