@@ -82,6 +82,7 @@ plugins: $(HEADERS)
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_layer_profiler.c -o build/plugins/libqmx_profiler.so
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_token_ban.c -o build/plugins/libqmx_token_ban.so
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_json_grammar.c -o build/plugins/libqmx_json_grammar.so
+> $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_http_reader.c -o build/plugins/libqmx_http_reader.so
 
 host: cli term ppl
 
@@ -199,6 +200,8 @@ test: host plugins
 > ./build/host/test_plugin test_q4.qmx build/plugins
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_json_grammar.c plugins/plugin_json_grammar.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_json_grammar
 > ./build/host/test_json_grammar test_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_http_reader.c plugins/plugin_http_reader.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_http_reader
+> ./build/host/test_http_reader test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_profiles.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_profiles
 > ./build/host/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_session.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_session
@@ -233,13 +236,15 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_plugin test_q4.qmx build/plugins
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_json_grammar.c plugins/plugin_json_grammar.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_json_grammar
 > ./build/san/test_json_grammar test_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_http_reader.c plugins/plugin_http_reader.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_http_reader
+> ./build/san/test_http_reader test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_profiles.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_profiles
 > ./build/san/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_session.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_session
 > ./build/san/test_session
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/fuzz_loader.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/fuzz_loader
 > ./build/san/fuzz_loader test_q4.qmx
-> @echo "[PASS] ASan + UBSan suite passed across all 12 test binaries + 1500-case loader fuzzer!"
+> @echo "[PASS] ASan + UBSan suite passed across all 13 test binaries + 1500-case loader fuzzer!"
 
 FUZZ_TIME ?= 15
 
