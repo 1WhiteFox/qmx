@@ -433,6 +433,47 @@ static void test_v11_header_and_xip_tok_align(const char *valid_qmx) {
         EXPECT_TRUE(l_yarn != NULL && m.state.rope_inv_freq[0] > 0.0f, "YaRN RoPE forward succeeds");
         qmx_free(&m);
     }
+
+    /* Проверка послойной маски SWA (Gemma-2: pattern=2 -> L0 local, L1 global) */
+    {
+        uint32_t vsz = h->vocab_size;
+        float *l_swa = (float *)malloc((size_t)vsz * sizeof(float));
+        float *l_alt = (float *)malloc((size_t)vsz * sizeof(float));
+        float *l_glb = (float *)malloc((size_t)vsz * sizeof(float));
+        if (l_swa && l_alt && l_glb) {
+            int seq6[6] = { 1, 17, 33, 49, 65, 81 };
+            uint16_t cfgs[3][2] = { { 2u, 0u }, { 2u, 2u }, { 0u, 0u } };
+            float *outs[3] = { l_swa, l_alt, l_glb };
+            int ok_all = 1;
+            h->rope_scale_type   = QMX_ROPE_SCALE_NONE;
+            h->rope_scale_factor = 1.0f;
+            for (int c = 0; c < 3; c++) {
+                h->sliding_window = cfgs[c][0];
+                h->swa_pattern    = (uint8_t)cfgs[c][1];
+                rehash_header_crc(buf);
+                if (qmx_load_from_memory(&m, buf, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0) {
+                    ok_all = 0;
+                    break;
+                }
+                if (c == 1) EXPECT_TRUE(m.swa_pattern == 2u, "Header swa_pattern == 2 preserved");
+                float *lg = qmx_forward_batch(&m, seq6, 6, 0, NULL);
+                if (lg) memcpy(outs[c], lg, (size_t)vsz * sizeof(float));
+                else ok_all = 0;
+                qmx_free(&m);
+            }
+            EXPECT_TRUE(ok_all, "All 3 SWA pattern modes loaded and executed");
+            if (ok_all) {
+                float d_swa = 0.0f, d_glb = 0.0f;
+                for (uint32_t i = 0; i < vsz; i++) {
+                    float a = l_alt[i] - l_swa[i]; if (a < 0.0f) a = -a; if (a > d_swa) d_swa = a;
+                    float b = l_alt[i] - l_glb[i]; if (b < 0.0f) b = -b; if (b > d_glb) d_glb = b;
+                }
+                EXPECT_TRUE(d_swa > 1e-4f && d_glb > 1e-4f,
+                            "Alternating SWA (pattern=2) differs from both uniform-SWA and full-global");
+            }
+        }
+        free(l_swa); free(l_alt); free(l_glb);
+    }
     remove(tmp_path);
     free(buf);
 

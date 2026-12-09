@@ -49,6 +49,7 @@ typedef struct {
     uint32_t  kv_slot_d;
     uint32_t  max_dim;
     uint32_t  sliding_window;
+    uint8_t   swa_pattern;
     float     emb_scale;
     float     logit_softcap;
     float     attn_softcap;
@@ -644,6 +645,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
     plan->kv_dim         = kv_dim;
     plan->att_buf_dim    = (q_dim > h->hidden_dim) ? q_dim : h->hidden_dim;
     plan->sliding_window = is_v11 ? (uint32_t)h->sliding_window : 0u;
+    plan->swa_pattern    = is_v11 ? h->swa_pattern : 0u;
     plan->emb_scale      = (is_v11 && h->emb_scale > 0.0f) ? h->emb_scale : 1.0f;
     plan->logit_softcap  = (h->flags & QMX_FLAG_LOGIT_SOFTCAP)
                          ? ((is_v11 && h->logit_softcap > 0.0f) ? h->logit_softcap : 30.0f)
@@ -987,6 +989,7 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     model->kv_dim            = plan.kv_dim;
     model->att_buf_dim       = plan.att_buf_dim;
     model->sliding_window    = plan.sliding_window;
+    model->swa_pattern       = plan.swa_pattern;
     model->emb_scale         = plan.emb_scale;
     model->logit_softcap     = plan.logit_softcap;
     model->attn_softcap      = plan.attn_softcap;

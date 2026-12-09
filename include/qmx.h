@@ -308,7 +308,8 @@ typedef struct {
     uint8_t  norm_type;
     uint16_t sliding_window;
     uint32_t tokenizer_offset_hi;
-    uint8_t  reserved[8];
+    uint8_t  swa_pattern;
+    uint8_t  reserved[7];
 } QmxHeader;
 
 typedef struct {
@@ -360,6 +361,7 @@ typedef char assert_qmx_hdr_rope_off[(offsetof(QmxHeader, rope_scale_type) == 11
 typedef char assert_qmx_hdr_norm_off[(offsetof(QmxHeader, norm_type) == 113) ? 1 : -1];
 typedef char assert_qmx_hdr_swa_off[(offsetof(QmxHeader, sliding_window) == 114) ? 1 : -1];
 typedef char assert_qmx_hdr_tok_hi_off[(offsetof(QmxHeader, tokenizer_offset_hi) == 116) ? 1 : -1];
+typedef char assert_qmx_hdr_swa_pat_off[(offsetof(QmxHeader, swa_pattern) == 120) ? 1 : -1];
 typedef char assert_qmx_desc_64b[(sizeof(QmxTensorDesc) == 64) ? 1 : -1];
 typedef char assert_qmx_inst_8b[(sizeof(QmxInstruction) == 8) ? 1 : -1];
 typedef char assert_qmx_tok_hdr_32b[(sizeof(QmxTokenizerHeader) == 32) ? 1 : -1];

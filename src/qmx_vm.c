@@ -1393,8 +1393,12 @@ static void run_causal_attention(QmxModel *model, uint32_t layer_idx, int pos,
         }
     }
 
+    int use_swa = (model->sliding_window > 0u);
+    if (use_swa && model->swa_pattern >= 2u && (((layer_idx + 1u) % (uint32_t)model->swa_pattern) == 0u)) {
+        use_swa = 0;
+    }
     int t_start = 0;
-    if (model->sliding_window > 0u && pos >= (int)model->sliding_window) {
+    if (use_swa && pos >= (int)model->sliding_window) {
         t_start = pos - (int)model->sliding_window + 1;
     }
     uint32_t att_len = (uint32_t)(pos - t_start + 1);

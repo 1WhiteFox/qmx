@@ -297,6 +297,7 @@ typedef struct {
     uint32_t             kv_dim;
     uint32_t             att_buf_dim;
     uint32_t             sliding_window;
+    uint8_t              swa_pattern;
     float                emb_scale;
     float                logit_softcap;
     float                attn_softcap;

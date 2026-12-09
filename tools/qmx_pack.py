@@ -150,7 +150,7 @@ TID_FFN_SUBNORM    = 0x0204
 TID_FFN_NORM_BIAS  = 0x0205
 TID_FFN_POST_NORM  = 0x0206
 
-HEADER_FMT = "<IHHIIIIIIIIIIIIIIHHHHffIIIHHffffBBHI8s"
+HEADER_FMT = "<IHHIIIIIIIIIIIIIIHHHHffIIIHHffffBBHIB7s"
 DESC_FMT = "<32sHHBBHIIIIIHH"
 assert struct.calcsize(HEADER_FMT) == 128
 assert struct.calcsize(DESC_FMT) == 64
@@ -1081,8 +1081,25 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
     attn_softcap = float(text_cfg.get("attn_logit_softcapping") or 0.0)
     emb_scale = math.sqrt(float(dim)) if is_gemma else 1.0
     sliding_window = 0
-    if not is_gemma and text_cfg.get("use_sliding_window", False) and text_cfg.get("sliding_window"):
-        sliding_window = int(text_cfg["sliding_window"])
+    swa_pattern = 0
+    raw_swa = text_cfg.get("sliding_window")
+    if raw_swa and int(raw_swa) > 0:
+        if is_gemma:
+            sliding_window = int(raw_swa)
+            pat = text_cfg.get("_sliding_window_pattern", text_cfg.get("sliding_window_pattern"))
+            if pat is None and isinstance(text_cfg.get("layer_types"), list):
+                for idx, lt in enumerate(text_cfg["layer_types"]):
+                    if "full" in str(lt).lower():
+                        pat = idx + 1
+                        break
+            if pat is not None and int(pat) >= 2:
+                swa_pattern = min(int(pat), 255)
+            elif "gemma3" in model_type or "gemma3" in archs:
+                swa_pattern = 6
+            else:
+                swa_pattern = 2
+        elif text_cfg.get("use_sliding_window", False):
+            sliding_window = int(raw_swa)
 
     has_subnorm_weights = has_t(f"{prefix}layers.0.self_attn.inner_attn_ln.weight") and has_t(f"{prefix}layers.0.mlp.ffn_layernorm.weight")
     if has_subnorm_weights:
@@ -1186,6 +1203,7 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
         "logit_softcap": logit_softcap,
         "attn_softcap": attn_softcap,
         "sliding_window": sliding_window,
+        "swa_pattern": swa_pattern,
         "shared_classifier": shared_classifier,
         "rope_split_half": True,
         "llama3_rope_scale": llama3_rope_scale,
@@ -1606,7 +1624,17 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
     logit_softcap = float(mget("final_logit_softcapping", 0.0) or 0.0)
     attn_softcap = float(mget("attn_logit_softcapping", 0.0) or 0.0)
     emb_scale = math.sqrt(float(dim)) if is_gemma else 1.0
-    sliding_window = int(mget("attention.sliding_window", 0) or 0) if not is_gemma else 0
+    raw_swa = int(mget("attention.sliding_window", 0) or 0)
+    sliding_window = raw_swa if raw_swa > 0 else 0
+    swa_pattern = 0
+    if sliding_window > 0 and is_gemma:
+        pat = mget("attention.sliding_window_pattern", None)
+        if pat is not None and int(pat) >= 2:
+            swa_pattern = min(int(pat), 255)
+        elif "gemma3" in arch:
+            swa_pattern = 6
+        else:
+            swa_pattern = 2
 
     shared_classifier = not g.has_tensor("output.weight")
     tok_bytes = build_tokenizer_from_gguf(meta, vocab_size)
@@ -1696,6 +1724,7 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
         "logit_softcap": logit_softcap,
         "attn_softcap": attn_softcap,
         "sliding_window": sliding_window,
+        "swa_pattern": swa_pattern,
         "shared_classifier": shared_classifier,
         "rope_split_half": rope_split_half,
         "llama3_rope_scale": llama3_rope_scale,
@@ -2026,7 +2055,8 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
         emb_scale = float(config.get("emb_scale", 1.0))
         rope_scale_type = int(config.get("rope_scale_type", QMX_ROPE_SCALE_LLAMA3 if config.get("llama3_rope_scale") else QMX_ROPE_SCALE_NONE))
         rope_scale_factor = float(config.get("rope_scale_factor", 1.0))
-        sliding_window = int(config.get("sliding_window", 0))
+        sliding_window = min(max(int(config.get("sliding_window", 0)), 0), 65535)
+        swa_pattern = int(config.get("swa_pattern", 0)) & 0xFF
 
         f.seek(tensor_dir_offset)
         f.write(tensor_dir)
@@ -2079,7 +2109,8 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
             1 if config.get("use_layernorm", False) else 0,
             sliding_window,
             (tokenizer_offset >> 32) & 0xFFFFFFFF,
-            b"\x00" * 8,
+            swa_pattern,
+            b"\x00" * 7,
         )
         hdr_crc = zlib.crc32(hdr_zero_crc) & 0xFFFFFFFF
         hdr_final = hdr_zero_crc[:8] + struct.pack("<I", hdr_crc) + hdr_zero_crc[12:]
@@ -2117,7 +2148,7 @@ def inspect_qmx(path: str):
             rms_eps, rope_theta, min_ram,
             pay_off_hi, pay_sz_hi, head_dim, rotary_dim,
             emb_scale, logit_softcap, attn_softcap, rope_scale_factor,
-            rope_scale_type, _norm_type, sliding_window, tok_off_hi, _res
+            rope_scale_type, _norm_type, sliding_window, tok_off_hi, swa_pattern, _res
         ) = unpacked
 
         if magic != QMX_MAGIC:
@@ -2162,7 +2193,8 @@ def inspect_qmx(path: str):
             print(f"  File CRC32     : {fcrc_str}")
         print(f"  Primary Quant  : 0x{p_quant:02X} ({QUANT_NAMES.get(p_quant, 'Unknown')})")
         print(f"  Topology       : dim={dim}, inter={inter_dim}, layers={n_layers}, heads={n_heads}/{n_kv_heads}, head_dim={eff_head_dim}, rot_dim={eff_rot_dim}")
-        print(f"  Vocab / Ctx    : vocab={vocab_sz}, max_seq={max_seq}, swa={sliding_window}")
+        swa_str = f"{sliding_window} (every {swa_pattern}th global)" if (sliding_window and swa_pattern >= 2) else str(sliding_window)
+        print(f"  Vocab / Ctx    : vocab={vocab_sz}, max_seq={max_seq}, swa={swa_str}")
         print(f"  RoPE / Norm    : theta={rope_theta:.1f}, scale_type={rope_scale_type} (x{rope_scale_factor:.2f}), eps={rms_eps:.1e}")
         if is_v11:
             print(f"  Scaling / Cap  : emb_scale={emb_scale:.4f}, logit_cap={logit_softcap:.1f}, attn_cap={attn_softcap:.1f}")
