@@ -81,6 +81,7 @@ plugins: $(HEADERS)
 > mkdir -p build/plugins
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_layer_profiler.c -o build/plugins/libqmx_profiler.so
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_token_ban.c -o build/plugins/libqmx_token_ban.so
+> $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_json_grammar.c -o build/plugins/libqmx_json_grammar.so
 
 host: cli term ppl
 
@@ -196,6 +197,8 @@ test: host plugins
 > ./build/host/test_xip_15k
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_plugin.c plugins/plugin_layer_profiler.c plugins/plugin_token_ban.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_plugin
 > ./build/host/test_plugin test_q4.qmx build/plugins
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_json_grammar.c plugins/plugin_json_grammar.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_json_grammar
+> ./build/host/test_json_grammar test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_profiles.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_profiles
 > ./build/host/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_session.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_session
@@ -228,13 +231,15 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_xip_15k
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_plugin.c plugins/plugin_layer_profiler.c plugins/plugin_token_ban.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_plugin
 > ./build/san/test_plugin test_q4.qmx build/plugins
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_json_grammar.c plugins/plugin_json_grammar.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_json_grammar
+> ./build/san/test_json_grammar test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_profiles.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_profiles
 > ./build/san/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_session.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_session
 > ./build/san/test_session
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/fuzz_loader.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/fuzz_loader
 > ./build/san/fuzz_loader test_q4.qmx
-> @echo "[PASS] ASan + UBSan suite passed across all 11 test binaries + 1500-case loader fuzzer!"
+> @echo "[PASS] ASan + UBSan suite passed across all 12 test binaries + 1500-case loader fuzzer!"
 
 FUZZ_TIME ?= 15
 
@@ -246,14 +251,14 @@ fuzz:
     mkdir -p build/fuzz/corpus && \
     cp -f test_q4.qmx build/fuzz/corpus/ && \
     clang -std=c99 -Wall -Wextra -Iinclude -fno-builtin -DQMX_LIBFUZZER -DQMX_NO_THREADS -DQMX_NO_SIMD -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -g -O1 tests/fuzz_loader.c $(CORE_SRCS) -lm -o build/fuzz/fuzz_loader && \
-    ./build/fuzz/fuzz_loader build/fuzz/corpus -max_total_time=$(FUZZ_TIME); \
+	./build/fuzz/fuzz_loader build/fuzz/corpus -max_total_time=$(FUZZ_TIME); \
   fi
 
 test-mcu-nomalloc:
 > mkdir -p build/mcu_nomalloc
 > for s in $(CORE_SRCS); do \
     base=$$(basename $$s .c); \
-    $(CC) $(CFLAGS_STD) -DQMX_NO_STDIO -DQMX_NO_MALLOC -DQMX_NO_THREADS -DQMX_NO_MMAP -DQMX_NO_SIMD -DQMX_NO_CUSTOM_BACKENDS -DQMX_NO_PLUGINS -O2 -c $$s -o build/mcu_nomalloc/$$base.o || exit 1; \
+	$(CC) $(CFLAGS_STD) -DQMX_NO_STDIO -DQMX_NO_MALLOC -DQMX_NO_THREADS -DQMX_NO_MMAP -DQMX_NO_SIMD -DQMX_NO_CUSTOM_BACKENDS -DQMX_NO_PLUGINS -O2 -c $$s -o build/mcu_nomalloc/$$base.o || exit 1; \
   done
 > @! nm -u build/mcu_nomalloc/*.o | grep -E '\b(malloc|calloc|realloc|free|fopen|fread|fseek|fseeko|ftell|ftello|printf|fprintf)\b' || (echo "[ERROR] Forbidden heap/stdio symbol in QMX_NO_MALLOC/QMX_NO_STDIO build!" && exit 1)
 > @echo "[PASS] MCU 0-malloc / 0-stdio verification passed (0 heap & stdio symbols)!"

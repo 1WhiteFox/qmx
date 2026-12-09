@@ -193,9 +193,10 @@ int main(int argc, char **argv) {
     {
         const char *pdir = (argc > 2) ? argv[2] : "build/plugins";
         int n_dyn = qmx_plugin_load_dir(pdir);
-        EXPECT(n_dyn == 2, "Loaded 2 dynamic plugins from build/plugins");
+        EXPECT(n_dyn == 3, "Loaded 3 dynamic plugins from build/plugins");
         EXPECT(qmx_plugin_find("layer_profiler") != NULL, "Dynamic layer_profiler registered");
         EXPECT(qmx_plugin_find("token_ban") != NULL, "Dynamic token_ban registered");
+        EXPECT(qmx_plugin_find("json_grammar") != NULL, "Dynamic json_grammar registered");
         qmx_gen_reset(&gen);
         qmx_gen_begin(&gen, prompt_ids, 3, &gp);
         while (qmx_step(&gen, &res) > 0) {}
