@@ -3,14 +3,16 @@
 
 #include "qmx.h"
 #include "qmx_kernels.h"
+#include "qmx_accel.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define QMX_PLUGIN_ABI_VERSION  0x00010000u
-#define QMX_MAX_PLUGINS         32
-#define QMX_PLUGIN_ENTRY_SYMBOL "qmx_plugin_entry"
+#define QMX_PLUGIN_ABI_VERSION      0x00010000u
+#define QMX_PLUGIN_ABI_VERSION_1_1  0x00010100u
+#define QMX_MAX_PLUGINS             32
+#define QMX_PLUGIN_ENTRY_SYMBOL     "qmx_plugin_entry"
 
 #if defined(_WIN32)
     #define QMX_PLUGIN_EXPORT __declspec(dllexport)
@@ -24,7 +26,8 @@ typedef enum {
     QMX_PLUGIN_READER  = 1,
     QMX_PLUGIN_BACKEND = 2,
     QMX_PLUGIN_SAMPLER = 3,
-    QMX_PLUGIN_HOOK    = 4
+    QMX_PLUGIN_HOOK    = 4,
+    QMX_PLUGIN_ACCEL   = 5
 } QmxPluginKind;
 
 typedef enum {
@@ -55,6 +58,13 @@ typedef struct {
 } QmxPluginHookApi;
 
 typedef struct {
+    const char           *accel_kind;
+    const QmxAccelVTable *vtable;
+} QmxPluginAccelApi;
+
+typedef char assert_qmx_accel_api_fits[(sizeof(QmxPluginAccelApi) <= sizeof(QmxPluginBackendApi)) ? 1 : -1];
+
+typedef struct {
     uint32_t      abi_version;
     uint32_t      struct_size;
     QmxPluginKind kind;
@@ -67,6 +77,7 @@ typedef struct {
         QmxPluginBackendApi backend;
         QmxPluginSamplerApi sampler;
         QmxPluginHookApi    hook;
+        QmxPluginAccelApi   accel;
     } api;
 } QmxPluginDesc;
 
@@ -78,6 +89,7 @@ void                 qmx_plugin_clear_all(void);
 int                  qmx_plugin_count(void);
 const QmxPluginDesc *qmx_plugin_get(int index);
 const QmxPluginDesc *qmx_plugin_find(const char *name);
+const QmxPluginDesc *qmx_plugin_find_accel(const char *name_or_kind);
 
 int  qmx_plugin_open_reader(const char *uri, QmxReader *out_reader);
 int  qmx_plugin_exec_layer(void *model_ptr, QmxBackend backend, uint32_t layer_idx, int batch_size, int base_pos);

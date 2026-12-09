@@ -970,7 +970,22 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
         qmx_sincosf(val, &s->rope_sin[idx], &s->rope_cos[idx]);
     }
 
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (model->accel_inst && model->accel_vtable && model->accel_owns_kv) {
+        const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+        if (avt->kv_shift) {
+            (void)avt->kv_shift(model->accel_plugin_ctx, model->accel_inst, cur_pos, shift, n_sink);
+        }
+    }
+#endif
+
     for (uint32_t l = 0; l < n_layers; l++) {
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+        if (model->accel_inst && model->accel_owns_kv &&
+            l >= model->accel_layer_begin && l < model->accel_layer_end) {
+            continue;
+        }
+#endif
         size_t loff = (size_t)l * h->max_seq_len * kv_dim;
         if (model->kv_type == QMX_KV_Q8) {
             size_t soff_base = (size_t)l * h->max_seq_len * n_kv_heads;
@@ -1443,6 +1458,54 @@ static inline float *vm_resolve_slot(QmxModel *model, float *b_slots[][8], int b
     return b_slots[b][slot];
 }
 
+#ifndef QMX_NO_PLUGINS
+int qmx_vm_accel_host_rope_attn(void *host_ctx, uint32_t layer_idx,
+                                float *q_batch, float *k_batch, float *v_batch,
+                                float *attn_out_batch, int batch_size, int base_pos) {
+    QmxModel *model = (QmxModel *)host_ctx;
+    if (!model || !q_batch || !k_batch || !v_batch || !attn_out_batch || batch_size <= 0) return -1;
+    QmxHeader *h = &model->header;
+    if (layer_idx >= h->num_layers) return -1;
+    QmxRunState *s = &model->state;
+    uint32_t head_size  = model->head_dim;
+    uint32_t rotary_dim = model->rotary_dim;
+    uint32_t half_rot   = rotary_dim / 2u;
+    uint32_t q_dim      = model->q_dim;
+    uint32_t kv_dim     = model->kv_dim;
+    float inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
+
+    int split_half = (h->flags & QMX_FLAG_ROPE_SPLIT_HALF) != 0;
+    for (uint32_t pc = 0; pc < h->recipe_count; pc++) {
+        if (model->recipe[pc].op == QMX_OP_ROPE && (model->recipe[pc].flags & 1u) != 0u) {
+            split_half = 1;
+            break;
+        }
+    }
+
+    for (int b = 0; b < batch_size; b++) {
+        int p_b = base_pos + b;
+        if (p_b < 0 || (uint32_t)p_b >= h->max_seq_len) return -1;
+        for (uint32_t idx = 0; idx < half_rot; idx++) {
+            float val = (float)p_b * s->rope_inv_freq[idx];
+            qmx_sincosf(val, &s->rope_sin[idx], &s->rope_cos[idx]);
+        }
+        float *q_b   = q_batch + (size_t)b * q_dim;
+        float *k_b   = k_batch + (size_t)b * kv_dim;
+        float *v_b   = v_batch + (size_t)b * kv_dim;
+        float *out_b = attn_out_batch + (size_t)b * q_dim;
+        qmx_rope_apply_partial(q_b, k_b, s->rope_cos, s->rope_sin,
+                               q_dim, kv_dim, head_size, rotary_dim, split_half);
+        if (model->kv_type == QMX_KV_FP32) {
+            size_t kv_off = ((size_t)layer_idx * h->max_seq_len + (size_t)p_b) * kv_dim;
+            memcpy(s->key_cache + kv_off, k_b, (size_t)kv_dim * sizeof(float));
+            memcpy(s->value_cache + kv_off, v_b, (size_t)kv_dim * sizeof(float));
+        }
+        run_causal_attention(model, layer_idx, p_b, q_b, k_b, v_b, out_b, inv_sqrt_head);
+    }
+    return 0;
+}
+#endif
+
 static void qmx_vm_exec_chunk(QmxModel *model,
                               float *b_slots[][8],
                               int8_t **b_xq,
@@ -1467,8 +1530,52 @@ static void qmx_vm_exec_chunk(QmxModel *model,
     float eps = (h->rms_norm_eps > 1e-9f && h->rms_norm_eps < 1e-1f) ? h->rms_norm_eps : 1e-5f;
     float inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
 
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    model->accel_hidden_on_device = 0u;
+#endif
     qmx_plugin_emit_hook(QMX_HOOK_STEP_BEGIN, 0u, B, base_pos, -1);
     for (uint32_t l = 0; l < n_layers; l++) {
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+        if (model->accel_inst && model->accel_vtable && !model->accel_owns_matmul &&
+            l == model->accel_layer_begin && model->accel_layer_end > model->accel_layer_begin) {
+            const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+            if (avt->exec_layers) {
+                size_t need_floats = (size_t)B * (size_t)dim;
+                if (need_floats > model->accel_x_cap) {
+                    float *nb = (float *)realloc(model->accel_x_buf, need_floats * sizeof(float));
+                    if (nb) {
+                        model->accel_x_buf = nb;
+                        model->accel_x_cap = need_floats;
+                    }
+                }
+                if (model->accel_x_buf && model->accel_x_cap >= need_floats) {
+                    for (int b = 0; b < B; b++) {
+                        memcpy(model->accel_x_buf + (size_t)b * dim, b_slots[b][QMX_BUF_X], (size_t)dim * sizeof(float));
+                    }
+                    int keep_dev = (model->accel_owns_lm_head && model->accel_layer_end == n_layers) ? 1 : 0;
+                    for (uint32_t al = model->accel_layer_begin; al < model->accel_layer_end; al++) {
+                        qmx_plugin_emit_hook(QMX_HOOK_LAYER_BEGIN, al, B, base_pos, -1);
+                    }
+                    if (avt->exec_layers(model->accel_plugin_ctx, model->accel_inst,
+                                         model->accel_layer_begin, model->accel_layer_end,
+                                         model->accel_x_buf, B, base_pos, keep_dev) == 0) {
+                        if (!keep_dev) {
+                            for (int b = 0; b < B; b++) {
+                                memcpy(b_slots[b][QMX_BUF_X], model->accel_x_buf + (size_t)b * dim, (size_t)dim * sizeof(float));
+                            }
+                        } else {
+                            model->accel_hidden_on_device = 1u;
+                        }
+                        for (uint32_t al = model->accel_layer_begin; al < model->accel_layer_end; al++) {
+                            qmx_plugin_emit_hook(QMX_HOOK_LAYER_END, al, B, base_pos, -1);
+                        }
+                        l = model->accel_layer_end - 1u;
+                        continue;
+                    }
+                }
+            }
+        }
+#endif
         qmx_plugin_emit_hook(QMX_HOOK_LAYER_BEGIN, (uint32_t)l, B, base_pos, -1);
         if (qmx_plugin_exec_layer(model, model->backend, (uint32_t)l, B, base_pos) == 0) {
             qmx_plugin_emit_hook(QMX_HOOK_LAYER_END, (uint32_t)l, B, base_pos, -1);
@@ -1706,6 +1813,47 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                         for (int b = 0; b < B; b++) {
                             dst_ptrs[b] = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
                         }
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+                        if (model->accel_inst && model->accel_vtable && model->accel_owns_matmul) {
+                            const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+                            if (avt->exec_matmul && w >= model->tensors &&
+                                (uint32_t)(w - model->tensors) < h->tensor_count) {
+                                uint32_t tidx = (uint32_t)(w - model->tensors);
+                                int acc_flag = (inst->op == QMX_OP_MATMUL_ADD) ? 1 : 0;
+                                int mm_ok = 0;
+                                if (B == 1) {
+                                    mm_ok = (avt->exec_matmul(model->accel_plugin_ctx, model->accel_inst,
+                                                              tidx, b_slots[0][sb], dst_ptrs[0], 1, acc_flag) == 0);
+                                } else {
+                                    size_t in_n  = (size_t)B * (size_t)w->cols;
+                                    size_t out_n = (size_t)B * (size_t)w->rows;
+                                    size_t need  = in_n + out_n;
+                                    if (need > model->accel_x_cap) {
+                                        float *nb = (float *)realloc(model->accel_x_buf, need * sizeof(float));
+                                        if (nb) { model->accel_x_buf = nb; model->accel_x_cap = need; }
+                                    }
+                                    if (model->accel_x_buf && model->accel_x_cap >= need) {
+                                        float *xin  = model->accel_x_buf;
+                                        float *xout = model->accel_x_buf + in_n;
+                                        for (int b = 0; b < B; b++) {
+                                            memcpy(xin + (size_t)b * w->cols, b_slots[b][sb], (size_t)w->cols * sizeof(float));
+                                            if (acc_flag) {
+                                                memcpy(xout + (size_t)b * w->rows, dst_ptrs[b], (size_t)w->rows * sizeof(float));
+                                            }
+                                        }
+                                        if (avt->exec_matmul(model->accel_plugin_ctx, model->accel_inst,
+                                                             tidx, xin, xout, B, acc_flag) == 0) {
+                                            for (int b = 0; b < B; b++) {
+                                                memcpy(dst_ptrs[b], xout + (size_t)b * w->rows, (size_t)w->rows * sizeof(float));
+                                            }
+                                            mm_ok = 1;
+                                        }
+                                    }
+                                }
+                                if (mm_ok) break;
+                            }
+                        }
+#endif
                         qmx_model_matmul_batch(model, dst_ptrs, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, w, (int32_t)l,
                                                (inst->op == QMX_OP_MATMUL_ADD) ? 1 : 0);
                     }
@@ -1872,7 +2020,7 @@ static void prepare_final_hidden_for_cls(QmxModel *model, const float *x_vec, fl
     }
 }
 
-static void compute_logits_for_hidden(QmxModel *model, const float *x_vec) {
+static void compute_logits_for_hidden_cpu(QmxModel *model, const float *x_vec) {
     QmxHeader *h = &model->header;
     QmxRunState *s = &model->state;
     prepare_final_hidden_for_cls(model, x_vec, s->slots[QMX_BUF_XB],
@@ -1884,6 +2032,24 @@ static void compute_logits_for_hidden(QmxModel *model, const float *x_vec) {
     if (model->logit_softcap > 0.0f) {
         apply_tanh_softcap(s->logits, h->vocab_size, model->logit_softcap);
     }
+}
+
+static void compute_logits_for_hidden_ex(QmxModel *model, const float *x_vec, int batch_tok_idx) {
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (model->accel_inst && model->accel_vtable && model->accel_owns_lm_head) {
+        QmxRunState *s = &model->state;
+        const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+        if (avt->exec_lm_head) {
+            const float *x_in = model->accel_hidden_on_device ? NULL : x_vec;
+            if (avt->exec_lm_head(model->accel_plugin_ctx, model->accel_inst,
+                                  x_in, batch_tok_idx, s->logits) == 0) {
+                return;
+            }
+        }
+    }
+#endif
+    (void)batch_tok_idx;
+    compute_logits_for_hidden_cpu(model, x_vec);
 }
 
 static float *qmx_forward_internal(QmxModel *model, int token, int pos, int compute_logits) {
@@ -1914,7 +2080,7 @@ static float *qmx_forward_internal(QmxModel *model, int token, int pos, int comp
     qmx_vm_exec_chunk(model, b_slots, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, b_cos, b_sin, 1, pos);
 
     if (compute_logits) {
-        compute_logits_for_hidden(model, s->slots[QMX_BUF_X]);
+        compute_logits_for_hidden_ex(model, s->slots[QMX_BUF_X], 0);
     }
     return s->logits;
 }
@@ -2164,6 +2330,28 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
         if (cb != NULL) {
             if (chunk_start + B > eval_from) {
                 int b_start = (eval_from > chunk_start) ? (eval_from - chunk_start) : 0;
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+                if (model->accel_inst && model->accel_vtable && model->accel_owns_lm_head) {
+                    const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+                    if (avt->exec_lm_head) {
+                        for (int b = b_start; b < B; b++) {
+                            const float *x_in = model->accel_hidden_on_device ? NULL : b_slots[b][QMX_BUF_X];
+                            if (avt->exec_lm_head(model->accel_plugin_ctx, model->accel_inst, x_in, b, s->logits) != 0) {
+                                compute_logits_for_hidden_cpu(model, b_slots[b][QMX_BUF_X]);
+                            }
+                            int rc = cb(chunk_start + b, base_pos + b, s->logits, h->vocab_size, user_ctx);
+                            if (rc != 0) {
+                                if (out_cb_rc) *out_cb_rc = rc;
+                                free(cls_buf);
+                                if (io_pos) *io_pos = cur_pos;
+                                return s->logits;
+                            }
+                        }
+                        chunk_start += B;
+                        continue;
+                    }
+                }
+#endif
                 const QmxTensor *w_cls = model->cls_tensor;
                 for (int b0 = b_start; b0 < B; b0 += cls_max_b) {
                     int bs = B - b0;
@@ -2201,13 +2389,13 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
             chunk_start += B;
         } else {
             if (chunk_start == 0 && step0_chk_out != NULL) {
-                compute_logits_for_hidden(model, b_slots[0][QMX_BUF_X]);
+                compute_logits_for_hidden_ex(model, b_slots[0][QMX_BUF_X], 0);
                 *step0_chk_out = qmx_calc_step0_checksum(s->logits, h->vocab_size);
             }
             chunk_start += B;
             if (chunk_start == n_tokens) {
                 if (!(chunk_start == B && B == 1 && step0_chk_out != NULL)) {
-                    compute_logits_for_hidden(model, b_slots[B - 1][QMX_BUF_X]);
+                    compute_logits_for_hidden_ex(model, b_slots[B - 1][QMX_BUF_X], B - 1);
                 }
             }
         }

@@ -36,7 +36,10 @@ static int g_qmx_plg_layer_cnt = 0;
 
 int qmx_plugin_register(const QmxPluginDesc *desc) {
     if (!desc) return -1;
-    if (desc->abi_version != QMX_PLUGIN_ABI_VERSION) return -1;
+    if (desc->abi_version != QMX_PLUGIN_ABI_VERSION &&
+        desc->abi_version != QMX_PLUGIN_ABI_VERSION_1_1) {
+        return -1;
+    }
     if (desc->struct_size != (uint32_t)sizeof(QmxPluginDesc)) return -1;
     if (!desc->name || desc->name[0] == '\0') return -1;
     if (g_qmx_plg_cnt >= QMX_MAX_PLUGINS) return -1;
@@ -65,6 +68,16 @@ int qmx_plugin_register(const QmxPluginDesc *desc) {
         if (!desc->api.sampler.filter_logits) return -1;
     } else if (desc->kind == QMX_PLUGIN_HOOK) {
         if (!desc->api.hook.on_event) return -1;
+    } else if (desc->kind == QMX_PLUGIN_ACCEL) {
+        const QmxAccelVTable *vt = desc->api.accel.vtable;
+        if (!desc->api.accel.accel_kind || desc->api.accel.accel_kind[0] == '\0' || !vt) {
+            return -1;
+        }
+        if (vt->struct_size != (uint32_t)sizeof(QmxAccelVTable) ||
+            vt->api_version != QMX_ACCEL_API_VERSION ||
+            !vt->bind_model || !vt->unbind_model || (!vt->exec_layers && !vt->exec_matmul)) {
+            return -1;
+        }
     } else {
         return -1;
     }
@@ -127,6 +140,28 @@ const QmxPluginDesc *qmx_plugin_find(const char *name) {
     return NULL;
 }
 
+const QmxPluginDesc *qmx_plugin_find_accel(const char *name_or_kind) {
+    int want_auto = (!name_or_kind || name_or_kind[0] == '\0' || strcmp(name_or_kind, "auto") == 0);
+    if (want_auto) {
+        for (int i = 0; i < g_qmx_plg_cnt; i++) {
+            if (g_qmx_plg_list[i]->kind == QMX_PLUGIN_ACCEL) return g_qmx_plg_list[i];
+        }
+        return NULL;
+    }
+    for (int i = 0; i < g_qmx_plg_cnt; i++) {
+        const QmxPluginDesc *d = g_qmx_plg_list[i];
+        if (d->kind == QMX_PLUGIN_ACCEL && strcmp(d->name, name_or_kind) == 0) return d;
+    }
+    for (int i = 0; i < g_qmx_plg_cnt; i++) {
+        const QmxPluginDesc *d = g_qmx_plg_list[i];
+        if (d->kind == QMX_PLUGIN_ACCEL && d->api.accel.accel_kind &&
+            strcmp(d->api.accel.accel_kind, name_or_kind) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
 int qmx_plugin_open_reader(const char *uri, QmxReader *out_reader) {
     if (!uri || !out_reader) return -1;
     for (int i = 0; i < g_qmx_plg_cnt; i++) {
@@ -182,6 +217,7 @@ void qmx_plugin_clear_all(void) {}
 int qmx_plugin_count(void) { return 0; }
 const QmxPluginDesc *qmx_plugin_get(int index) { (void)index; return NULL; }
 const QmxPluginDesc *qmx_plugin_find(const char *name) { (void)name; return NULL; }
+const QmxPluginDesc *qmx_plugin_find_accel(const char *name_or_kind) { (void)name_or_kind; return NULL; }
 int qmx_plugin_open_reader(const char *uri, QmxReader *out_reader) { (void)uri; (void)out_reader; return -1; }
 int qmx_plugin_exec_layer(void *model_ptr, QmxBackend backend, uint32_t layer_idx, int batch_size, int base_pos) {
     (void)model_ptr; (void)backend; (void)layer_idx; (void)batch_size; (void)base_pos;
@@ -222,7 +258,8 @@ int qmx_plugin_load_shared(const char *path) {
     }
     QmxPluginEntryFn entry = NULL;
     memcpy(&entry, &sym, sizeof(entry));
-    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION);
+    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION_1_1);
+    if (!desc) desc = entry(QMX_PLUGIN_ABI_VERSION);
     if (!desc || qmx_plugin_register(desc) != 0) {
         FreeLibrary(h);
         return -1;
@@ -242,7 +279,8 @@ int qmx_plugin_load_shared(const char *path) {
     }
     QmxPluginEntryFn entry = NULL;
     memcpy(&entry, &sym, sizeof(entry));
-    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION);
+    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION_1_1);
+    if (!desc) desc = entry(QMX_PLUGIN_ABI_VERSION);
     if (!desc || qmx_plugin_register(desc) != 0) {
         dlclose(h);
         return -1;

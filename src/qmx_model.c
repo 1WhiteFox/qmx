@@ -155,6 +155,8 @@ static uint32_t qmx_slot_capacity(const QmxModel *model, uint16_t slot) {
     }
 }
 
+#include "../include/qmx_plugin.h"
+
 QmxLoadParams qmx_load_params_default(void) {
     QmxLoadParams p;
     memset(&p, 0, sizeof(p));
@@ -1270,6 +1272,80 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     }
 
     init_rope_inv_freq(model);
+
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (p.accel && p.accel[0] != '\0' &&
+        strcmp(p.accel, "off") != 0 && strcmp(p.accel, "none") != 0) {
+        const QmxPluginDesc *plg = qmx_plugin_find_accel(p.accel);
+        if (plg && plg->api.accel.vtable) {
+            const QmxAccelVTable *vt = plg->api.accel.vtable;
+            QmxAccelTensorView *tv = (QmxAccelTensorView *)calloc(h->tensor_count, sizeof(QmxAccelTensorView));
+            if (tv) {
+                for (uint32_t i = 0; i < h->tensor_count; i++) {
+                    const QmxTensor *t = &model->tensors[i];
+                    tv[i].layer_idx          = t->layer_idx;
+                    tv[i].tensor_id          = t->tensor_id;
+                    tv[i].quant_type         = t->quant_type;
+                    tv[i].pin_priority       = t->pin_priority;
+                    tv[i].reserved           = 0u;
+                    tv[i].rows               = t->rows;
+                    tv[i].cols               = t->cols;
+                    tv[i].data               = t->data;
+                    tv[i].data_size          = (size_t)t->data_size;
+                    tv[i].scales             = t->scales;
+                    tv[i].scales_size        = (size_t)qmx_matrix_scales_bytes_ex(t->rows, t->cols, t->quant_type);
+                    tv[i].data_file_offset   = model->payload_offset_64 + t->data_offset;
+                    tv[i].scales_file_offset = model->payload_offset_64 + t->scales_offset;
+                }
+                QmxAccelModelView mv;
+                memset(&mv, 0, sizeof(mv));
+                mv.struct_size   = (uint32_t)sizeof(QmxAccelModelView);
+                mv.header        = &model->header;
+                mv.recipe        = model->recipe;
+                mv.recipe_count  = h->recipe_count;
+                mv.tensors       = tv;
+                mv.tensor_count  = h->tensor_count;
+                mv.max_seq_len   = h->max_seq_len;
+                mv.head_dim      = model->head_dim;
+                mv.rotary_dim    = model->rotary_dim;
+                mv.q_dim         = model->q_dim;
+                mv.kv_dim        = model->kv_dim;
+                mv.kv_type       = (QmxKvType)model->kv_type;
+                mv.rope_inv_freq = model->state.rope_inv_freq;
+                mv.rope_half_dim = model->rotary_dim / 2u;
+                mv.reader        = model->stream_mode ? &model->reader : NULL;
+
+                QmxAccelHostOps hops;
+                hops.struct_size    = (uint32_t)sizeof(QmxAccelHostOps);
+                hops.exec_rope_attn = qmx_vm_accel_host_rope_attn;
+
+                QmxAccelInstance inst = NULL;
+                QmxAccelBindResult res;
+                memset(&res, 0, sizeof(res));
+                if (vt->bind_model(plg->plugin_ctx, &mv, &hops, model, p.accel_opts, &inst, &res) == 0 && inst != NULL) {
+                    if (res.struct_size == (uint32_t)sizeof(QmxAccelBindResult) &&
+                        res.layer_begin <= res.layer_end && res.layer_end <= h->num_layers) {
+                        model->accel_vtable       = vt;
+                        model->accel_plugin_ctx   = plg->plugin_ctx;
+                        model->accel_inst         = inst;
+                        model->accel_layer_begin  = res.layer_begin;
+                        model->accel_layer_end    = res.layer_end;
+                        model->accel_owns_kv      = res.owns_kv_cache ? 1u : 0u;
+                        model->accel_owns_lm_head = (res.owns_lm_head && vt->exec_lm_head) ? 1u : 0u;
+                        model->accel_owns_matmul  = (res.owns_matmul_only && vt->exec_matmul) ? 1u : 0u;
+                        if (model->accel_owns_matmul) {
+                            model->qkv_fuse_valid = 0u;
+                            if (model->recipe_fuse) memset(model->recipe_fuse, 0, h->recipe_count);
+                        }
+                    } else if (vt->unbind_model) {
+                        vt->unbind_model(plg->plugin_ctx, inst);
+                    }
+                }
+                free(tv);
+            }
+        }
+    }
+#endif
     return 0;
 }
 
@@ -1640,8 +1716,51 @@ void qmx_reset_stats(QmxModel *model) {
     model->last_stream_layer = -1;
 }
 
+void qmx_accel_format_status(const QmxModel *model, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u) return;
+    dst[0] = '\0';
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (model && model->accel_inst && model->accel_vtable) {
+        const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+        if (avt->format_status) {
+            avt->format_status(model->accel_plugin_ctx, model->accel_inst, dst, dst_cap);
+        }
+    }
+#else
+    (void)model;
+#endif
+}
+
+int qmx_accel_kv_truncate(QmxModel *model, int new_len) {
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (model && model->accel_inst && model->accel_vtable && model->accel_owns_kv) {
+        const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+        if (avt->kv_truncate) {
+            return avt->kv_truncate(model->accel_plugin_ctx, model->accel_inst, new_len);
+        }
+    }
+#else
+    (void)model; (void)new_len;
+#endif
+    return 0;
+}
+
 void qmx_free(QmxModel *model) {
     if (!model) return;
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (model->accel_inst && model->accel_vtable) {
+        const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+        if (avt->unbind_model) avt->unbind_model(model->accel_plugin_ctx, model->accel_inst);
+    }
+    model->accel_inst       = NULL;
+    model->accel_vtable     = NULL;
+    model->accel_plugin_ctx = NULL;
+    if (model->accel_x_buf) {
+        free(model->accel_x_buf);
+        model->accel_x_buf = NULL;
+        model->accel_x_cap = 0u;
+    }
+#endif
     if (model->pool) {
         qmx_pool_destroy(model->pool);
         model->pool = NULL;

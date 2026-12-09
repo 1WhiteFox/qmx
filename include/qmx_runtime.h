@@ -341,7 +341,28 @@ typedef struct {
     QmxThreadPool       *pool;
     uint8_t             *batch_ws;
     size_t               batch_ws_cap;
+#ifndef QMX_NO_PLUGINS
+    const void          *accel_vtable;
+    void                *accel_plugin_ctx;
+    void                *accel_inst;
+    uint32_t             accel_layer_begin;
+    uint32_t             accel_layer_end;
+    uint8_t              accel_owns_kv;
+    uint8_t              accel_owns_lm_head;
+    uint8_t              accel_owns_matmul;
+    uint8_t              accel_hidden_on_device;
+    float               *accel_x_buf;
+    size_t               accel_x_cap;
+#endif
 } QmxModel;
+
+void qmx_accel_format_status(const QmxModel *model, char *dst, size_t dst_cap);
+int  qmx_accel_kv_truncate(QmxModel *model, int new_len);
+#ifndef QMX_NO_PLUGINS
+int  qmx_vm_accel_host_rope_attn(void *host_ctx, uint32_t layer_idx,
+                                 float *q_batch, float *k_batch, float *v_batch,
+                                 float *attn_out_batch, int batch_size, int base_pos);
+#endif
 
 #ifndef QMX_NO_STDIO
 int     qmx_fseek64(FILE *fp, int64_t offset, int origin);

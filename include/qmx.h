@@ -194,6 +194,8 @@ typedef struct {
     size_t     max_ram_bytes;
     void      *arena_buf;
     size_t     arena_size;
+    const char *accel;
+    const char *accel_opts;
 } QmxLoadParams;
 
 typedef struct {

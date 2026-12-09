@@ -252,7 +252,7 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_session
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/fuzz_loader.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/fuzz_loader
 > ./build/san/fuzz_loader test_q4.qmx
-> @echo "[PASS] ASan + UBSan suite passed across all 14 test binaries + 1500-case loader fuzzer!"
+> @echo "[PASS] ASan + UBSan suite passed across all 15 test binaries + 1500-case loader fuzzer!"
 
 FUZZ_TIME ?= 15
 

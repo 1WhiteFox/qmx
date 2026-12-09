@@ -13,6 +13,7 @@ HEADERS = [
     "include/qmx_tokenizer.h",
     "include/qmx_sampler.h",
     "include/qmx_gen.h",
+    "include/qmx_accel.h",
     "include/qmx_plugin.h",
 ]
 
