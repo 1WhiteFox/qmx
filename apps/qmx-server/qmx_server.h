@@ -42,6 +42,11 @@ typedef struct {
     int             lock_inited;
     uint64_t        requests_total;
     uint64_t        completions_total;
+    int            *kv_tokens;
+    int             kv_len;
+    int             kv_cap;
+    uint64_t        kv_cache_hits;
+    uint64_t        kv_cache_reused_tokens;
 } QmxServer;
 
 QmxServerConfig qmx_server_config_default(void);

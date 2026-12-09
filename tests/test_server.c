@@ -239,6 +239,52 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 5. Prefix KV-Cache Reuse: bit-exact parity + cached_tokens metric */
+    {
+        const char *pbody =
+            "{\"model\":\"qmx\",\"temperature\":0.0,\"max_tokens\":8,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"PrefixCacheTest123456\"}]}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Host: 127.0.0.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 strlen(pbody), pbody);
+
+        char *r1 = http_roundtrip(srv.bound_port, req, NULL);
+        char *r2 = http_roundtrip(srv.bound_port, req, NULL);
+        EXPECT(r1 != NULL && r2 != NULL, "Prefix cache roundtrips succeeded");
+        if (r1 && r2) {
+            const char *b1 = strstr(r1, "\r\n\r\n");
+            const char *b2 = strstr(r2, "\r\n\r\n");
+            EXPECT(b1 != NULL && b2 != NULL, "Both prefix responses have bodies");
+            if (b1 && b2) {
+                char c1[256], c2[256];
+                EXPECT(extract_json_content_field(b1 + 4, c1, sizeof(c1)) == 0, "Extract Turn 1 content");
+                EXPECT(extract_json_content_field(b2 + 4, c2, sizeof(c2)) == 0, "Extract Turn 2 content");
+                EXPECT(strcmp(c1, c2) == 0, "Prefix-reused completion matches fresh prefill byte-for-byte");
+                EXPECT(strstr(b2 + 4, "\"cached_tokens\":0") == NULL &&
+                       strstr(b2 + 4, "\"evaluated_prompt_tokens\":1") != NULL,
+                       "Second identical request reused prefix KV-cache (evaluated_prompt_tokens == 1)");
+            }
+        }
+        free(r1);
+        free(r2);
+
+        /* Multi-turn continuation: check /health reports kv_cache_hits >= 1 */
+        char *rh = http_roundtrip(srv.bound_port,
+                                  "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                                  NULL);
+        EXPECT(rh != NULL, "GET /health after prefix reuse");
+        if (rh) {
+            EXPECT(strstr(rh, "\"kv_cache_hits\":0") == NULL, "Health reports non-zero kv_cache_hits");
+            EXPECT(strstr(rh, "\"kv_cache_reused_tokens\":0") == NULL, "Health reports non-zero kv_cache_reused_tokens");
+            free(rh);
+        }
+    }
+
     qmx_server_stop(&srv);
     pthread_join(th, NULL);
     qmx_server_free(&srv);

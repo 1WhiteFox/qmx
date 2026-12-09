@@ -705,10 +705,13 @@ static void handle_health(QmxServer *srv, qmx_srv_sock_t cli) {
         dyn_append_json_escaped(&out, srv->model_id, strlen(srv->model_id)) == 0) {
         int m = snprintf(buf, sizeof(buf),
                          "\",\"backend\":\"%s\",\"vocab_size\":%u,\"max_seq_len\":%u,"
-                         "\"requests_total\":%llu,\"completions_total\":%llu}",
+                         "\"requests_total\":%llu,\"completions_total\":%llu,"
+                         "\"kv_cache_hits\":%llu,\"kv_cache_reused_tokens\":%llu}",
                          bname, info.vocab_size, info.max_seq_len,
                          (unsigned long long)srv->requests_total,
-                         (unsigned long long)srv->completions_total);
+                         (unsigned long long)srv->completions_total,
+                         (unsigned long long)srv->kv_cache_hits,
+                         (unsigned long long)srv->kv_cache_reused_tokens);
         if (m > 0 && dyn_append_mem(&out, buf, (size_t)m) == 0) {
             srv_send_json(cli, 200, "OK", out.data, out.len);
         }
@@ -894,15 +897,40 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         }
     }
 
+    int common = 0;
+    if (srv->kv_tokens && srv->kv_len > 0 && n_prompt + 16 < max_ctx) {
+        int lim = (srv->kv_len < n_prompt) ? srv->kv_len : n_prompt;
+        while (common < lim && srv->kv_tokens[common] == prompt_tokens[common]) {
+            common++;
+        }
+        if (common >= n_prompt) {
+            common = n_prompt - 1;
+        }
+    }
+    if (common > 0) {
+        srv->kv_cache_hits++;
+        srv->kv_cache_reused_tokens += (uint64_t)common;
+    }
+    srv->kv_len = common;
+
     QmxGenState gen;
     qmx_gen_init(&gen, &srv->model, srv->has_tok ? &srv->tok : NULL, &gp);
-    qmx_gen_begin(&gen, prompt_tokens, n_prompt, &gp);
+    if (common > 0) {
+        gen.pos = common;
+        int rstart = (common > QMX_GEN_RECENT_CAP) ? (common - QMX_GEN_RECENT_CAP) : 0;
+        for (int ri = rstart; ri < common; ri++) {
+            qmx_push_recent_token(gen.recent_tokens, &gen.recent_cnt, QMX_GEN_RECENT_CAP, prompt_tokens[ri]);
+        }
+        gen.prev_token = prompt_tokens[common - 1];
+    }
+    qmx_gen_begin(&gen, prompt_tokens + common, n_prompt - common, &gp);
 
     Utf8Chunker u8;
     utf8_chunker_init(&u8);
 
     const char *finish_reason = "stop";
     int completion_tokens = 0;
+    int any_shift = 0;
     float t0 = qmx_app_time_ms();
 
     if (stream_mode) {
@@ -925,7 +953,25 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         DynStr delta_buf;
         dyn_init(&delta_buf);
 
-        while (net_ok && (st = qmx_step(&gen, &res)) > 0) {
+        while (net_ok) {
+            int ptok = gen.pending_token;
+            int pos_before = gen.pos;
+            st = qmx_step(&gen, &res);
+            if (res.kv_shifted) {
+                any_shift = 1;
+                srv->kv_len = 0;
+            } else if (!any_shift && srv->kv_tokens) {
+                if (st == QMX_STEP_PREFILL) {
+                    for (int k = pos_before; k < gen.pos && k < srv->kv_cap; k++) {
+                        srv->kv_tokens[k] = prompt_tokens[k];
+                    }
+                    if (gen.pos <= srv->kv_cap) srv->kv_len = gen.pos;
+                } else if (ptok >= 0 && gen.pos == pos_before + 1 && pos_before < srv->kv_cap) {
+                    srv->kv_tokens[pos_before] = ptok;
+                    srv->kv_len = gen.pos;
+                }
+            }
+            if (st <= 0) { if (st == QMX_STEP_ERROR) srv->kv_len = 0; break; }
             if (st == QMX_STEP_TOKEN) {
                 completion_tokens++;
                 delta_buf.len = 0u;
@@ -943,7 +989,18 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
                 break;
             }
         }
-        (void)qmx_gen_flush(&gen);
+        if (net_ok && !any_shift && srv->kv_tokens &&
+            gen.pending_token >= 0 && gen.pos < max_ctx && gen.pos < srv->kv_cap) {
+            int ftok = gen.pending_token;
+            int pos_before = gen.pos;
+            (void)qmx_gen_flush(&gen);
+            if (gen.pos == pos_before + 1) {
+                srv->kv_tokens[pos_before] = ftok;
+                srv->kv_len = gen.pos;
+            } else {
+                srv->kv_len = 0;
+            }
+        }
         if (completion_tokens >= gp.max_tokens) finish_reason = "length";
 
         if (net_ok) {
@@ -964,7 +1021,25 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
 
         QmxStepStatus st;
         QmxStepResult res;
-        while ((st = qmx_step(&gen, &res)) > 0) {
+        for (;;) {
+            int ptok = gen.pending_token;
+            int pos_before = gen.pos;
+            st = qmx_step(&gen, &res);
+            if (res.kv_shifted) {
+                any_shift = 1;
+                srv->kv_len = 0;
+            } else if (!any_shift && srv->kv_tokens) {
+                if (st == QMX_STEP_PREFILL) {
+                    for (int k = pos_before; k < gen.pos && k < srv->kv_cap; k++) {
+                        srv->kv_tokens[k] = prompt_tokens[k];
+                    }
+                    if (gen.pos <= srv->kv_cap) srv->kv_len = gen.pos;
+                } else if (ptok >= 0 && gen.pos == pos_before + 1 && pos_before < srv->kv_cap) {
+                    srv->kv_tokens[pos_before] = ptok;
+                    srv->kv_len = gen.pos;
+                }
+            }
+            if (st <= 0) { if (st == QMX_STEP_ERROR) srv->kv_len = 0; break; }
             if (st == QMX_STEP_TOKEN) {
                 completion_tokens++;
                 if (res.piece) {
@@ -974,7 +1049,18 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
                 break;
             }
         }
-        (void)qmx_gen_flush(&gen);
+        if (!any_shift && srv->kv_tokens &&
+            gen.pending_token >= 0 && gen.pos < max_ctx && gen.pos < srv->kv_cap) {
+            int ftok = gen.pending_token;
+            int pos_before = gen.pos;
+            (void)qmx_gen_flush(&gen);
+            if (gen.pos == pos_before + 1) {
+                srv->kv_tokens[pos_before] = ftok;
+                srv->kv_len = gen.pos;
+            } else {
+                srv->kv_len = 0;
+            }
+        }
         (void)utf8_chunker_flush(&u8, &full_text);
         if (completion_tokens >= gp.max_tokens) finish_reason = "length";
 
@@ -995,10 +1081,13 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
             char tail[384];
             int t = snprintf(tail, sizeof(tail),
                              "\"},\"finish_reason\":\"%s\"}],"
-                             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
-                             "\"timings\":{\"elapsed_ms\":%.2f}}",
+                             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                             "\"prompt_tokens_details\":{\"cached_tokens\":%d}},"
+                             "\"timings\":{\"cached_tokens\":%d,\"evaluated_prompt_tokens\":%d,\"elapsed_ms\":%.2f}}",
                              finish_reason,
                              n_prompt, completion_tokens, n_prompt + completion_tokens,
+                             common,
+                             common, n_prompt - common,
                              (double)elapsed_ms);
             if (t > 0 && dyn_append_mem(&resp, tail, (size_t)t) == 0) {
                 srv_send_json(cli, 200, "OK", resp.data, resp.len);
@@ -1224,6 +1313,14 @@ int qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg) {
     srv->chat_tpl = qmx_app_detect_chat_template(srv->has_tok ? &srv->tok : NULL, srv->has_tok);
     derive_model_id(srv->cfg.model_uri, srv->cfg.model_alias, srv->model_id);
 
+    {
+        QmxModelInfo info;
+        qmx_get_model_info(&srv->model, &info);
+        int cap = (info.max_seq_len >= 16u) ? (int)info.max_seq_len : 16;
+        srv->kv_tokens = (int *)malloc((size_t)cap * sizeof(int));
+        srv->kv_cap    = srv->kv_tokens ? cap : 0;
+    }
+
     if (pthread_mutex_init(&srv->infer_lock, NULL) != 0) {
         if (srv->has_tok) qmx_tokenizer_free(&srv->tok);
         qmx_free(&srv->model);
@@ -1361,6 +1458,10 @@ void qmx_server_free(QmxServer *srv) {
         pthread_mutex_destroy(&srv->infer_lock);
         srv->lock_inited = 0;
     }
+    free(srv->kv_tokens);
+    srv->kv_tokens = NULL;
+    srv->kv_len    = 0;
+    srv->kv_cap    = 0;
     if (srv->has_tok) {
         qmx_tokenizer_free(&srv->tok);
         srv->has_tok = 0;
