@@ -1,0 +1,1369 @@
+/*
+ * Copyright 2026 1WhiteFox
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
+
+#include "qmx_server.h"
+#include "../../plugins/qmx_plugin_http_reader.h"
+#include "../../plugins/qmx_plugin_json_grammar.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+    #define WIN32_LEAN_AND_MEAN
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    typedef SOCKET qmx_srv_sock_t;
+    #define QMX_SRV_INVALID_SOCK INVALID_SOCKET
+    #define qmx_srv_close_sock(s) closesocket(s)
+#else
+    #include <arpa/inet.h>
+    #include <errno.h>
+    #include <netdb.h>
+    #include <netinet/in.h>
+    #include <netinet/tcp.h>
+    #include <sys/socket.h>
+    #include <sys/time.h>
+    #include <sys/types.h>
+    #include <unistd.h>
+    typedef int qmx_srv_sock_t;
+    #define QMX_SRV_INVALID_SOCK (-1)
+    #define qmx_srv_close_sock(s) close(s)
+#endif
+
+#define QMX_SRV_MAX_HEADER_BYTES 16384u
+#define QMX_SRV_DEFAULT_MAX_BODY (1024u * 1024u)
+#define QMX_SRV_IO_TIMEOUT_SEC   30
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} DynStr;
+
+static void dyn_init(DynStr *d) {
+    d->data = NULL;
+    d->len  = 0u;
+    d->cap  = 0u;
+}
+
+static void dyn_free(DynStr *d) {
+    free(d->data);
+    d->data = NULL;
+    d->len  = 0u;
+    d->cap  = 0u;
+}
+
+static int dyn_reserve(DynStr *d, size_t extra) {
+    size_t need = d->len + extra + 1u;
+    if (need <= d->cap) return 0;
+    size_t new_cap = (d->cap == 0u) ? 256u : d->cap;
+    while (new_cap < need) {
+        if (new_cap > (size_t)-1 / 2u) return -1;
+        new_cap *= 2u;
+    }
+    char *p = (char *)realloc(d->data, new_cap);
+    if (!p) return -1;
+    d->data = p;
+    d->cap  = new_cap;
+    return 0;
+}
+
+static int dyn_append_mem(DynStr *d, const char *s, size_t n) {
+    if (n == 0u) {
+        if (dyn_reserve(d, 0u) != 0) return -1;
+        d->data[d->len] = '\0';
+        return 0;
+    }
+    if (dyn_reserve(d, n) != 0) return -1;
+    memcpy(d->data + d->len, s, n);
+    d->len += n;
+    d->data[d->len] = '\0';
+    return 0;
+}
+
+static int dyn_append_str(DynStr *d, const char *s) {
+    return dyn_append_mem(d, s ? s : "", s ? strlen(s) : 0u);
+}
+
+static int dyn_append_json_escaped(DynStr *d, const char *s, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') {
+            if (dyn_append_mem(d, "\\\"", 2u) != 0) return -1;
+        } else if (c == '\\') {
+            if (dyn_append_mem(d, "\\\\", 2u) != 0) return -1;
+        } else if (c == '\b') {
+            if (dyn_append_mem(d, "\\b", 2u) != 0) return -1;
+        } else if (c == '\f') {
+            if (dyn_append_mem(d, "\\f", 2u) != 0) return -1;
+        } else if (c == '\n') {
+            if (dyn_append_mem(d, "\\n", 2u) != 0) return -1;
+        } else if (c == '\r') {
+            if (dyn_append_mem(d, "\\r", 2u) != 0) return -1;
+        } else if (c == '\t') {
+            if (dyn_append_mem(d, "\\t", 2u) != 0) return -1;
+        } else if (c < 0x20u) {
+            char esc[7] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0x0Fu], hex[c & 0x0Fu], '\0' };
+            if (dyn_append_mem(d, esc, 6u) != 0) return -1;
+        } else {
+            char ch = (char)c;
+            if (dyn_append_mem(d, &ch, 1u) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+/* Буфер склейки UTF-8, чтобы ни один многобайтовый символ не разорвался на границе BPE-токенов */
+typedef struct {
+    char carry[4];
+    int  carry_len;
+} Utf8Chunker;
+
+static void utf8_chunker_init(Utf8Chunker *u) {
+    memset(u, 0, sizeof(*u));
+}
+
+static int utf8_chunker_push(Utf8Chunker *u, const char *piece, DynStr *out) {
+    if (!piece || piece[0] == '\0') return 0;
+    for (const unsigned char *p = (const unsigned char *)piece; *p != '\0'; p++) {
+        unsigned char b = *p;
+        if (u->carry_len == 0) {
+            if (b < 0x80u) {
+                char ch = (char)b;
+                if (dyn_append_mem(out, &ch, 1u) != 0) return -1;
+            } else {
+                int exp_len = qmx_app_utf8_expected_len(b);
+                if (exp_len <= 1) {
+                    if (dyn_append_mem(out, "\xEF\xBF\xBD", 3u) != 0) return -1;
+                } else {
+                    u->carry[0]  = (char)b;
+                    u->carry_len = 1;
+                }
+            }
+        } else {
+            if ((b & 0xC0u) != 0x80u) {
+                if (dyn_append_mem(out, "\xEF\xBF\xBD", 3u) != 0) return -1;
+                u->carry_len = 0;
+                p--;
+                continue;
+            }
+            u->carry[u->carry_len++] = (char)b;
+            int exp_len = qmx_app_utf8_expected_len((unsigned char)u->carry[0]);
+            if (u->carry_len >= exp_len) {
+                if (dyn_append_mem(out, u->carry, (size_t)u->carry_len) != 0) return -1;
+                u->carry_len = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+static int utf8_chunker_flush(Utf8Chunker *u, DynStr *out) {
+    if (u->carry_len > 0) {
+        u->carry_len = 0;
+        return dyn_append_mem(out, "\xEF\xBF\xBD", 3u);
+    }
+    return 0;
+}
+
+/* Minimal RFC 8259 JSON navigation & string decoder */
+static const char *json_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+static const char *json_skip_value(const char *p, const char *end) {
+    p = json_skip_ws(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') {
+        p++;
+        while (p < end) {
+            if (*p == '\\') {
+                p += 2;
+                if (p > end) return NULL;
+                continue;
+            }
+            if (*p == '"') return p + 1;
+            p++;
+        }
+        return NULL;
+    }
+    if (*p == '{' || *p == '[') {
+        char open_c  = *p;
+        char close_c = (open_c == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') {
+                p = json_skip_value(p, end);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == open_c) depth++;
+            else if (*p == close_c) depth--;
+            p++;
+        }
+        return (depth == 0) ? p : NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+        p++;
+    }
+    return p;
+}
+
+static int json_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0u;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4u) | d;
+    }
+    *out = v;
+    return 0;
+}
+
+static void json_append_codepoint(DynStr *out, uint32_t cp) {
+    char buf[4];
+    if (cp <= 0x7Fu) {
+        buf[0] = (char)cp;
+        (void)dyn_append_mem(out, buf, 1u);
+    } else if (cp <= 0x7FFu) {
+        buf[0] = (char)(0xC0u | (cp >> 6u));
+        buf[1] = (char)(0x80u | (cp & 0x3Fu));
+        (void)dyn_append_mem(out, buf, 2u);
+    } else if (cp <= 0xFFFFu) {
+        buf[0] = (char)(0xE0u | (cp >> 12u));
+        buf[1] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+        buf[2] = (char)(0x80u | (cp & 0x3Fu));
+        (void)dyn_append_mem(out, buf, 3u);
+    } else if (cp <= 0x10FFFFu) {
+        buf[0] = (char)(0xF0u | (cp >> 18u));
+        buf[1] = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
+        buf[2] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+        buf[3] = (char)(0x80u | (cp & 0x3Fu));
+        (void)dyn_append_mem(out, buf, 4u);
+    }
+}
+
+static const char *json_decode_string(const char *p, const char *end, DynStr *out) {
+    p = json_skip_ws(p, end);
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    if (dyn_reserve(out, 0u) != 0) return NULL;
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') return p;
+        if (c == '\\') {
+            if (p >= end) return NULL;
+            char esc = *p++;
+            switch (esc) {
+                case '"':  if (dyn_append_mem(out, "\"", 1u) != 0) return NULL; break;
+                case '\\': if (dyn_append_mem(out, "\\", 1u) != 0) return NULL; break;
+                case '/':  if (dyn_append_mem(out, "/", 1u) != 0) return NULL; break;
+                case 'b':  if (dyn_append_mem(out, "\b", 1u) != 0) return NULL; break;
+                case 'f':  if (dyn_append_mem(out, "\f", 1u) != 0) return NULL; break;
+                case 'n':  if (dyn_append_mem(out, "\n", 1u) != 0) return NULL; break;
+                case 'r':  if (dyn_append_mem(out, "\r", 1u) != 0) return NULL; break;
+                case 't':  if (dyn_append_mem(out, "\t", 1u) != 0) return NULL; break;
+                case 'u': {
+                    uint32_t u1 = 0u;
+                    if (p + 4 > end || json_hex4(p, &u1) != 0) return NULL;
+                    p += 4;
+                    if (u1 >= 0xD800u && u1 <= 0xDBFFu && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        uint32_t u2 = 0u;
+                        if (json_hex4(p + 2, &u2) == 0 && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                            p += 6;
+                            uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10u) | (u2 - 0xDC00u));
+                            json_append_codepoint(out, cp);
+                            break;
+                        }
+                    }
+                    json_append_codepoint(out, u1);
+                    break;
+                }
+                default:
+                    return NULL;
+            }
+        } else {
+            if (dyn_append_mem(out, &c, 1u) != 0) return NULL;
+        }
+    }
+    return NULL;
+}
+
+static const char *json_find_key(const char *obj_begin, const char *obj_end, const char *target_key) {
+    const char *p = json_skip_ws(obj_begin, obj_end);
+    if (p >= obj_end || *p != '{') return NULL;
+    p++;
+    while (p < obj_end) {
+        p = json_skip_ws(p, obj_end);
+        if (p >= obj_end || *p == '}') return NULL;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return NULL;
+
+        DynStr kbuf;
+        dyn_init(&kbuf);
+        const char *after_k = json_decode_string(p, obj_end, &kbuf);
+        if (!after_k) { dyn_free(&kbuf); return NULL; }
+        int match = (kbuf.data && strcmp(kbuf.data, target_key) == 0);
+        dyn_free(&kbuf);
+
+        p = json_skip_ws(after_k, obj_end);
+        if (p >= obj_end || *p != ':') return NULL;
+        p = json_skip_ws(p + 1, obj_end);
+        if (match) return p;
+
+        p = json_skip_value(p, obj_end);
+        if (!p) return NULL;
+    }
+    return NULL;
+}
+
+typedef struct {
+    char *role;
+    char *content;
+} ChatMessage;
+
+static void free_messages(ChatMessage *msgs, size_t count) {
+    if (!msgs) return;
+    for (size_t i = 0u; i < count; i++) {
+        free(msgs[i].role);
+        free(msgs[i].content);
+    }
+    free(msgs);
+}
+
+static int parse_message_content(const char *val_p, const char *end, DynStr *out) {
+    val_p = json_skip_ws(val_p, end);
+    if (val_p >= end) return -1;
+    if (*val_p == '"') {
+        return json_decode_string(val_p, end, out) ? 0 : -1;
+    }
+    if (*val_p == '[') {
+        /* OpenAI content parts array: [{"type":"text","text":"..."}] */
+        const char *p = val_p + 1;
+        while (p < end) {
+            p = json_skip_ws(p, end);
+            if (p >= end) return -1;
+            if (*p == ']') return 0;
+            if (*p == ',') { p++; continue; }
+            const char *item_end = json_skip_value(p, end);
+            if (!item_end) return -1;
+            if (*p == '{') {
+                const char *tp = json_find_key(p, item_end, "text");
+                if (tp && *tp == '"') {
+                    (void)json_decode_string(tp, item_end, out);
+                }
+            }
+            p = item_end;
+        }
+    }
+    return 0;
+}
+
+static int parse_messages_array(const char *arr_p, const char *end,
+                                ChatMessage **out_msgs, size_t *out_count) {
+    *out_msgs  = NULL;
+    *out_count = 0u;
+    arr_p = json_skip_ws(arr_p, end);
+    if (arr_p >= end || *arr_p != '[') return -1;
+
+    const char *p = arr_p + 1;
+    ChatMessage *list = NULL;
+    size_t cnt = 0u, cap = 0u;
+
+    while (p < end) {
+        p = json_skip_ws(p, end);
+        if (p >= end) { free_messages(list, cnt); return -1; }
+        if (*p == ']') {
+            *out_msgs  = list;
+            *out_count = cnt;
+            return 0;
+        }
+        if (*p == ',') { p++; continue; }
+        const char *obj_end = json_skip_value(p, end);
+        if (!obj_end || *p != '{') { free_messages(list, cnt); return -1; }
+
+        DynStr rbuf, cbuf;
+        dyn_init(&rbuf);
+        dyn_init(&cbuf);
+        const char *rp = json_find_key(p, obj_end, "role");
+        const char *cp = json_find_key(p, obj_end, "content");
+        if (rp) (void)json_decode_string(rp, obj_end, &rbuf);
+        if (cp) (void)parse_message_content(cp, obj_end, &cbuf);
+
+        if (cnt >= cap) {
+            size_t ncap = (cap == 0u) ? 8u : (cap * 2u);
+            ChatMessage *nl = (ChatMessage *)realloc(list, ncap * sizeof(ChatMessage));
+            if (!nl) {
+                dyn_free(&rbuf);
+                dyn_free(&cbuf);
+                free_messages(list, cnt);
+                return -1;
+            }
+            list = nl;
+            cap  = ncap;
+        }
+        if (!rbuf.data) (void)dyn_append_str(&rbuf, "user");
+        if (!cbuf.data) (void)dyn_append_str(&cbuf, "");
+        list[cnt].role    = rbuf.data;
+        list[cnt].content = cbuf.data;
+        cnt++;
+
+        p = obj_end;
+    }
+    free_messages(list, cnt);
+    return -1;
+}
+
+static int format_chat_prompt(QmxChatTemplate tpl,
+                              const ChatMessage *msgs, size_t n_msgs,
+                              DynStr *out) {
+    if (n_msgs == 0u) return -1;
+
+    if (tpl == QMX_CHAT_CHATML) {
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (dyn_append_str(out, "<|im_start|>") != 0 ||
+                dyn_append_str(out, msgs[i].role) != 0 ||
+                dyn_append_str(out, "\n") != 0 ||
+                dyn_append_str(out, msgs[i].content) != 0 ||
+                dyn_append_str(out, "<|im_end|>\n") != 0) return -1;
+        }
+        return dyn_append_str(out, "<|im_start|>assistant\n");
+    }
+
+    if (tpl == QMX_CHAT_LLAMA3) {
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (dyn_append_str(out, "<|start_header_id|>") != 0 ||
+                dyn_append_str(out, msgs[i].role) != 0 ||
+                dyn_append_str(out, "<|end_header_id|>\n\n") != 0 ||
+                dyn_append_str(out, msgs[i].content) != 0 ||
+                dyn_append_str(out, "<|eot_id|>") != 0) return -1;
+        }
+        return dyn_append_str(out, "<|start_header_id|>assistant<|end_header_id|>\n\n");
+    }
+
+    if (tpl == QMX_CHAT_GEMMA2) {
+        DynStr sys_prefix;
+        dyn_init(&sys_prefix);
+        int merged_sys = 0;
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (strcmp(msgs[i].role, "system") == 0) {
+                if (sys_prefix.len > 0u) (void)dyn_append_str(&sys_prefix, "\n\n");
+                (void)dyn_append_str(&sys_prefix, msgs[i].content);
+                continue;
+            }
+            const char *grole = (strcmp(msgs[i].role, "assistant") == 0) ? "model" : "user";
+            if (dyn_append_str(out, "<start_of_turn>") != 0 ||
+                dyn_append_str(out, grole) != 0 ||
+                dyn_append_str(out, "\n") != 0) {
+                dyn_free(&sys_prefix);
+                return -1;
+            }
+            if (!merged_sys && strcmp(grole, "user") == 0 && sys_prefix.len > 0u) {
+                if (dyn_append_str(out, sys_prefix.data) != 0 ||
+                    dyn_append_str(out, "\n\n") != 0) {
+                    dyn_free(&sys_prefix);
+                    return -1;
+                }
+                merged_sys = 1;
+            }
+            if (dyn_append_str(out, msgs[i].content) != 0 ||
+                dyn_append_str(out, "<end_of_turn>\n") != 0) {
+                dyn_free(&sys_prefix);
+                return -1;
+            }
+        }
+        if (!merged_sys && sys_prefix.len > 0u) {
+            (void)dyn_append_str(out, "<start_of_turn>user\n");
+            (void)dyn_append_str(out, sys_prefix.data);
+            (void)dyn_append_str(out, "<end_of_turn>\n");
+        }
+        dyn_free(&sys_prefix);
+        return dyn_append_str(out, "<start_of_turn>model\n");
+    }
+
+    if (tpl == QMX_CHAT_PHI3) {
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (dyn_append_str(out, "<|") != 0 ||
+                dyn_append_str(out, msgs[i].role) != 0 ||
+                dyn_append_str(out, "|>\n") != 0 ||
+                dyn_append_str(out, msgs[i].content) != 0 ||
+                dyn_append_str(out, "<|end|>\n") != 0) return -1;
+        }
+        return dyn_append_str(out, "<|assistant|>\n");
+    }
+
+    /* QMX_CHAT_NONE fallback */
+    if (n_msgs == 1u) {
+        return dyn_append_str(out, msgs[0].content);
+    }
+    for (size_t i = 0u; i < n_msgs; i++) {
+        if (dyn_append_str(out, msgs[i].role) != 0 ||
+            dyn_append_str(out, ": ") != 0 ||
+            dyn_append_str(out, msgs[i].content) != 0 ||
+            dyn_append_str(out, "\n") != 0) return -1;
+    }
+    return dyn_append_str(out, "assistant: ");
+}
+
+/* Networking helpers */
+static int srv_net_init(void) {
+#if defined(_WIN32)
+    static int inited = 0;
+    if (!inited) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
+        inited = 1;
+    }
+#endif
+    return 0;
+}
+
+static void srv_configure_client(qmx_srv_sock_t s) {
+    int one = 1;
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (socklen_t)sizeof(one));
+#if defined(SO_NOSIGPIPE)
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, (socklen_t)sizeof(one));
+#endif
+#if defined(_WIN32)
+    DWORD to_ms = (DWORD)(QMX_SRV_IO_TIMEOUT_SEC * 1000);
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to_ms, (int)sizeof(to_ms));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&to_ms, (int)sizeof(to_ms));
+#else
+    struct timeval tv;
+    tv.tv_sec  = QMX_SRV_IO_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+#endif
+}
+
+static int srv_send_all(qmx_srv_sock_t s, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t sent = 0u;
+    int flags = 0;
+#if defined(MSG_NOSIGNAL)
+    flags |= MSG_NOSIGNAL;
+#endif
+    while (sent < len) {
+        size_t chunk = len - sent;
+        if (chunk > 65536u) chunk = 65536u;
+#if defined(_WIN32)
+        int n = send(s, p + sent, (int)chunk, flags);
+        if (n <= 0) return -1;
+#else
+        ssize_t n = send(s, p + sent, chunk, flags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+#endif
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int srv_recv_exact(qmx_srv_sock_t s, void *dst, size_t len) {
+    char *p = (char *)dst;
+    size_t got = 0u;
+    while (got < len) {
+        size_t chunk = len - got;
+        if (chunk > 65536u) chunk = 65536u;
+#if defined(_WIN32)
+        int n = recv(s, p + got, (int)chunk, 0);
+        if (n <= 0) return -1;
+#else
+        ssize_t n = recv(s, p + got, chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+#endif
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int srv_ascii_strncasecmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == '\0') return 0;
+    }
+    return 0;
+}
+
+static void srv_send_json(qmx_srv_sock_t cli, int status, const char *status_text,
+                          const char *body, size_t body_len) {
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: application/json; charset=utf-8\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                        "Connection: close\r\n\r\n",
+                        status, status_text, body_len);
+    if (hlen > 0 && srv_send_all(cli, hdr, (size_t)hlen) == 0 && body_len > 0u) {
+        (void)srv_send_all(cli, body, body_len);
+    }
+}
+
+static void srv_send_error(qmx_srv_sock_t cli, int status, const char *status_text,
+                           const char *msg, const char *err_type) {
+    DynStr out;
+    dyn_init(&out);
+    if (dyn_append_str(&out, "{\"error\":{\"message\":\"") == 0 &&
+        dyn_append_json_escaped(&out, msg, strlen(msg)) == 0 &&
+        dyn_append_str(&out, "\",\"type\":\"") == 0 &&
+        dyn_append_json_escaped(&out, err_type, strlen(err_type)) == 0 &&
+        dyn_append_str(&out, "\"}}") == 0) {
+        srv_send_json(cli, status, status_text, out.data, out.len);
+    }
+    dyn_free(&out);
+}
+
+static int srv_send_sse_chunk(qmx_srv_sock_t cli, const char *req_id, long created,
+                              const char *model_id, int is_role_chunk,
+                              const char *content_delta, const char *finish_reason) {
+    DynStr pkt;
+    dyn_init(&pkt);
+    char head[384];
+    int n = snprintf(head, sizeof(head),
+                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                     "\"created\":%ld,\"model\":\"",
+                     req_id, created);
+    if (n <= 0 ||
+        dyn_append_mem(&pkt, head, (size_t)n) != 0 ||
+        dyn_append_json_escaped(&pkt, model_id, strlen(model_id)) != 0 ||
+        dyn_append_str(&pkt, "\",\"choices\":[{\"index\":0,\"delta\":{") != 0) {
+        dyn_free(&pkt);
+        return -1;
+    }
+
+    if (is_role_chunk) {
+        if (dyn_append_str(&pkt, "\"role\":\"assistant\"") != 0) { dyn_free(&pkt); return -1; }
+    } else if (content_delta && content_delta[0] != '\0') {
+        if (dyn_append_str(&pkt, "\"content\":\"") != 0 ||
+            dyn_append_json_escaped(&pkt, content_delta, strlen(content_delta)) != 0 ||
+            dyn_append_str(&pkt, "\"") != 0) {
+            dyn_free(&pkt);
+            return -1;
+        }
+    }
+
+    if (dyn_append_str(&pkt, "},\"finish_reason\":") != 0) { dyn_free(&pkt); return -1; }
+    if (finish_reason) {
+        if (dyn_append_str(&pkt, "\"") != 0 ||
+            dyn_append_str(&pkt, finish_reason) != 0 ||
+            dyn_append_str(&pkt, "\"") != 0) {
+            dyn_free(&pkt);
+            return -1;
+        }
+    } else {
+        if (dyn_append_str(&pkt, "null") != 0) { dyn_free(&pkt); return -1; }
+    }
+    if (dyn_append_str(&pkt, "}]}\n\n") != 0) { dyn_free(&pkt); return -1; }
+
+    int rc = srv_send_all(cli, pkt.data, pkt.len);
+    dyn_free(&pkt);
+    return rc;
+}
+
+static void handle_health(QmxServer *srv, qmx_srv_sock_t cli) {
+    QmxModelInfo info;
+    qmx_get_model_info(&srv->model, &info);
+    const char *bname = srv->model.ops ? srv->model.ops->name : "Scalar";
+    DynStr out;
+    dyn_init(&out);
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"status\":\"ok\",\"model\":\"");
+    if (n > 0 &&
+        dyn_append_mem(&out, buf, (size_t)n) == 0 &&
+        dyn_append_json_escaped(&out, srv->model_id, strlen(srv->model_id)) == 0) {
+        int m = snprintf(buf, sizeof(buf),
+                         "\",\"backend\":\"%s\",\"vocab_size\":%u,\"max_seq_len\":%u,"
+                         "\"requests_total\":%llu,\"completions_total\":%llu}",
+                         bname, info.vocab_size, info.max_seq_len,
+                         (unsigned long long)srv->requests_total,
+                         (unsigned long long)srv->completions_total);
+        if (m > 0 && dyn_append_mem(&out, buf, (size_t)m) == 0) {
+            srv_send_json(cli, 200, "OK", out.data, out.len);
+        }
+    }
+    dyn_free(&out);
+}
+
+static void handle_models(QmxServer *srv, qmx_srv_sock_t cli) {
+    DynStr out;
+    dyn_init(&out);
+    if (dyn_append_str(&out, "{\"object\":\"list\",\"data\":[{\"id\":\"") == 0 &&
+        dyn_append_json_escaped(&out, srv->model_id, strlen(srv->model_id)) == 0 &&
+        dyn_append_str(&out, "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"qmx-runtime\"}]}") == 0) {
+        srv_send_json(cli, 200, "OK", out.data, out.len);
+    }
+    dyn_free(&out);
+}
+
+static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
+                                    const char *body, size_t body_len) {
+    if (!body || body_len == 0u) {
+        srv_send_error(cli, 400, "Bad Request", "Empty JSON body", "invalid_request_error");
+        return;
+    }
+    const char *end = body + body_len;
+    const char *root = json_skip_ws(body, end);
+    if (root >= end || *root != '{') {
+        srv_send_error(cli, 400, "Bad Request", "Expected JSON object", "invalid_request_error");
+        return;
+    }
+
+    QmxGenParams gp = srv->cfg.default_gen;
+    int stream_mode = 0;
+    int json_mode   = 0;
+
+    const char *v_temp = json_find_key(root, end, "temperature");
+    if (v_temp) {
+        char *ep = NULL;
+        double tv = strtod(v_temp, &ep);
+        if (ep != v_temp && tv >= 0.0 && tv <= 10.0) gp.temp = (float)tv;
+    }
+    const char *v_topp = json_find_key(root, end, "top_p");
+    if (v_topp) {
+        char *ep = NULL;
+        double pv = strtod(v_topp, &ep);
+        if (ep != v_topp && pv > 0.0 && pv <= 1.0) gp.top_p = (float)pv;
+    }
+    const char *v_topk = json_find_key(root, end, "top_k");
+    if (v_topk) {
+        char *ep = NULL;
+        long kv = strtol(v_topk, &ep, 10);
+        if (ep != v_topk && kv >= 0 && kv <= 100000) gp.top_k = (int)kv;
+    }
+    const char *v_rep = json_find_key(root, end, "repeat_penalty");
+    if (!v_rep) v_rep = json_find_key(root, end, "repetition_penalty");
+    if (v_rep) {
+        char *ep = NULL;
+        double rv = strtod(v_rep, &ep);
+        if (ep != v_rep && rv >= 0.5 && rv <= 5.0) gp.rep_penalty = (float)rv;
+    }
+    const char *v_max = json_find_key(root, end, "max_tokens");
+    if (!v_max) v_max = json_find_key(root, end, "max_completion_tokens");
+    if (v_max) {
+        char *ep = NULL;
+        long mv = strtol(v_max, &ep, 10);
+        if (ep != v_max && mv >= 1 && mv <= 65536) gp.max_tokens = (int)mv;
+    }
+    const char *v_stream = json_find_key(root, end, "stream");
+    if (v_stream && strncmp(v_stream, "true", 4) == 0) {
+        stream_mode = 1;
+    }
+    const char *v_rf = json_find_key(root, end, "response_format");
+    if (v_rf && *v_rf == '{') {
+        const char *rf_end = json_skip_value(v_rf, end);
+        if (rf_end) {
+            const char *rf_type = json_find_key(v_rf, rf_end, "type");
+            if (rf_type && *rf_type == '"') {
+                DynStr rft;
+                dyn_init(&rft);
+                if (json_decode_string(rf_type, rf_end, &rft) &&
+                    rft.data && strcmp(rft.data, "json_object") == 0) {
+                    json_mode = 1;
+                }
+                dyn_free(&rft);
+            }
+        }
+    }
+
+    DynStr prompt_str;
+    dyn_init(&prompt_str);
+
+    const char *v_msgs = json_find_key(root, end, "messages");
+    if (v_msgs) {
+        ChatMessage *msgs = NULL;
+        size_t n_msgs = 0u;
+        if (parse_messages_array(v_msgs, end, &msgs, &n_msgs) != 0 || n_msgs == 0u) {
+            free_messages(msgs, n_msgs);
+            dyn_free(&prompt_str);
+            srv_send_error(cli, 400, "Bad Request", "Invalid or empty 'messages' array", "invalid_request_error");
+            return;
+        }
+        int fmt_rc = format_chat_prompt(srv->chat_tpl, msgs, n_msgs, &prompt_str);
+        free_messages(msgs, n_msgs);
+        if (fmt_rc != 0) {
+            dyn_free(&prompt_str);
+            srv_send_error(cli, 500, "Internal Server Error", "Out of memory formatting prompt", "server_error");
+            return;
+        }
+    } else {
+        const char *v_prompt = json_find_key(root, end, "prompt");
+        if (!v_prompt || *v_prompt != '"' ||
+            !json_decode_string(v_prompt, end, &prompt_str) ||
+            !prompt_str.data || prompt_str.len == 0u) {
+            dyn_free(&prompt_str);
+            srv_send_error(cli, 400, "Bad Request", "Missing 'messages' or 'prompt'", "invalid_request_error");
+            return;
+        }
+    }
+
+    QmxModelInfo info;
+    qmx_get_model_info(&srv->model, &info);
+    int max_ctx = (int)info.max_seq_len;
+    if (max_ctx < 16) max_ctx = 16;
+
+    int tok_cap = (int)prompt_str.len + 16;
+    if (tok_cap < 64) tok_cap = 64;
+    int *prompt_tokens = (int *)malloc((size_t)tok_cap * sizeof(int));
+    if (!prompt_tokens) {
+        dyn_free(&prompt_str);
+        srv_send_error(cli, 500, "Internal Server Error", "Out of memory", "server_error");
+        return;
+    }
+
+    int n_prompt = 0;
+    if (srv->has_tok) {
+        int add_bos = (srv->tok.header.bos_id >= 0 && srv->chat_tpl != QMX_CHAT_CHATML) ? 1 : 0;
+        qmx_tokenizer_encode(&srv->tok, prompt_str.data, prompt_tokens, &n_prompt, tok_cap, add_bos);
+    } else {
+        int lim = ((int)prompt_str.len < tok_cap) ? (int)prompt_str.len : tok_cap;
+        for (int i = 0; i < lim; i++) prompt_tokens[i] = (unsigned char)prompt_str.data[i];
+        n_prompt = lim;
+    }
+    dyn_free(&prompt_str);
+
+    if (n_prompt <= 0) {
+        prompt_tokens[0] = (srv->has_tok && srv->tok.header.bos_id >= 0) ? srv->tok.header.bos_id : 1;
+        n_prompt = 1;
+    }
+
+    /* Оставляем место под генерацию внутри max_seq_len */
+    int max_prompt_allow = max_ctx - 8;
+    if (max_prompt_allow < 1) max_prompt_allow = 1;
+    if (n_prompt > max_prompt_allow) {
+        int keep_bos = (srv->has_tok && srv->tok.header.bos_id >= 0 &&
+                        prompt_tokens[0] == srv->tok.header.bos_id) ? 1 : 0;
+        int tail_len = max_prompt_allow - keep_bos;
+        memmove(prompt_tokens + keep_bos,
+                prompt_tokens + (n_prompt - tail_len),
+                (size_t)tail_len * sizeof(int));
+        n_prompt = keep_bos + tail_len;
+    }
+
+    int avail_gen = max_ctx - n_prompt;
+    if (avail_gen < 1) avail_gen = 1;
+    if (gp.max_tokens <= 0 || gp.max_tokens > avail_gen) {
+        gp.max_tokens = avail_gen;
+    }
+
+    long created_ts = (long)time(NULL);
+    char req_id[64];
+    snprintf(req_id, sizeof(req_id), "chatcmpl-qmx-%llu",
+             (unsigned long long)(srv->completions_total + 1u));
+
+    pthread_mutex_lock(&srv->infer_lock);
+    srv->completions_total++;
+
+    int registered_jg = 0;
+    if (json_mode && srv->has_tok) {
+        qmx_plugin_json_grammar_init(&srv->tok);
+        qmx_plugin_json_grammar_set_root_mode(QMX_JSON_ROOT_OBJECT);
+        if (qmx_plugin_register(qmx_plugin_json_grammar_desc()) == 0) {
+            registered_jg = 1;
+        }
+    }
+
+    QmxGenState gen;
+    qmx_gen_init(&gen, &srv->model, srv->has_tok ? &srv->tok : NULL, &gp);
+    qmx_gen_begin(&gen, prompt_tokens, n_prompt, &gp);
+
+    Utf8Chunker u8;
+    utf8_chunker_init(&u8);
+
+    const char *finish_reason = "stop";
+    int completion_tokens = 0;
+    float t0 = qmx_app_time_ms();
+
+    if (stream_mode) {
+        char sse_hdr[512];
+        int hlen = snprintf(sse_hdr, sizeof(sse_hdr),
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: text/event-stream; charset=utf-8\r\n"
+                            "Cache-Control: no-cache\r\n"
+                            "Access-Control-Allow-Origin: *\r\n"
+                            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                            "Connection: close\r\n\r\n");
+        int net_ok = (hlen > 0 && srv_send_all(cli, sse_hdr, (size_t)hlen) == 0);
+        if (net_ok) {
+            net_ok = (srv_send_sse_chunk(cli, req_id, created_ts, srv->model_id, 1, NULL, NULL) == 0);
+        }
+
+        QmxStepStatus st;
+        QmxStepResult res;
+        DynStr delta_buf;
+        dyn_init(&delta_buf);
+
+        while (net_ok && (st = qmx_step(&gen, &res)) > 0) {
+            if (st == QMX_STEP_TOKEN) {
+                completion_tokens++;
+                delta_buf.len = 0u;
+                if (delta_buf.data) delta_buf.data[0] = '\0';
+                if (res.piece) {
+                    (void)utf8_chunker_push(&u8, res.piece, &delta_buf);
+                }
+                if (delta_buf.data && delta_buf.len > 0u) {
+                    if (srv_send_sse_chunk(cli, req_id, created_ts, srv->model_id, 0, delta_buf.data, NULL) != 0) {
+                        net_ok = 0;
+                        break;
+                    }
+                }
+            } else if (st == QMX_STEP_EOS || st == QMX_STEP_STOP) {
+                break;
+            }
+        }
+        (void)qmx_gen_flush(&gen);
+        if (completion_tokens >= gp.max_tokens) finish_reason = "length";
+
+        if (net_ok) {
+            delta_buf.len = 0u;
+            if (delta_buf.data) delta_buf.data[0] = '\0';
+            (void)utf8_chunker_flush(&u8, &delta_buf);
+            if (delta_buf.data && delta_buf.len > 0u) {
+                (void)srv_send_sse_chunk(cli, req_id, created_ts, srv->model_id, 0, delta_buf.data, NULL);
+            }
+            (void)srv_send_sse_chunk(cli, req_id, created_ts, srv->model_id, 0, NULL, finish_reason);
+            (void)srv_send_all(cli, "data: [DONE]\n\n", 14u);
+        }
+        dyn_free(&delta_buf);
+    } else {
+        DynStr full_text;
+        dyn_init(&full_text);
+        (void)dyn_append_str(&full_text, "");
+
+        QmxStepStatus st;
+        QmxStepResult res;
+        while ((st = qmx_step(&gen, &res)) > 0) {
+            if (st == QMX_STEP_TOKEN) {
+                completion_tokens++;
+                if (res.piece) {
+                    (void)utf8_chunker_push(&u8, res.piece, &full_text);
+                }
+            } else if (st == QMX_STEP_EOS || st == QMX_STEP_STOP) {
+                break;
+            }
+        }
+        (void)qmx_gen_flush(&gen);
+        (void)utf8_chunker_flush(&u8, &full_text);
+        if (completion_tokens >= gp.max_tokens) finish_reason = "length";
+
+        float elapsed_ms = qmx_app_time_ms() - t0;
+
+        DynStr resp;
+        dyn_init(&resp);
+        char head[384];
+        int h = snprintf(head, sizeof(head),
+                         "{\"id\":\"%s\",\"object\":\"chat.completion\","
+                         "\"created\":%ld,\"model\":\"",
+                         req_id, created_ts);
+        if (h > 0 &&
+            dyn_append_mem(&resp, head, (size_t)h) == 0 &&
+            dyn_append_json_escaped(&resp, srv->model_id, strlen(srv->model_id)) == 0 &&
+            dyn_append_str(&resp, "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"") == 0 &&
+            dyn_append_json_escaped(&resp, full_text.data ? full_text.data : "", full_text.len) == 0) {
+            char tail[384];
+            int t = snprintf(tail, sizeof(tail),
+                             "\"},\"finish_reason\":\"%s\"}],"
+                             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
+                             "\"timings\":{\"elapsed_ms\":%.2f}}",
+                             finish_reason,
+                             n_prompt, completion_tokens, n_prompt + completion_tokens,
+                             (double)elapsed_ms);
+            if (t > 0 && dyn_append_mem(&resp, tail, (size_t)t) == 0) {
+                srv_send_json(cli, 200, "OK", resp.data, resp.len);
+            }
+        }
+        dyn_free(&resp);
+        dyn_free(&full_text);
+    }
+
+    if (registered_jg) {
+        (void)qmx_plugin_unregister("json_grammar");
+    }
+    pthread_mutex_unlock(&srv->infer_lock);
+    free(prompt_tokens);
+}
+
+static void srv_handle_client(QmxServer *srv, qmx_srv_sock_t cli) {
+    srv_configure_client(cli);
+    srv->requests_total++;
+
+    char hdr_buf[QMX_SRV_MAX_HEADER_BYTES];
+    size_t used = 0u;
+    size_t scan_from = 0u;
+    size_t hdr_end = 0u;
+
+    while (used + 1u < sizeof(hdr_buf)) {
+#if defined(_WIN32)
+        int n = recv(cli, hdr_buf + used, (int)(sizeof(hdr_buf) - 1u - used), 0);
+        if (n <= 0) return;
+#else
+        ssize_t n = recv(cli, hdr_buf + used, sizeof(hdr_buf) - 1u - used, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (n == 0) return;
+#endif
+        used += (size_t)n;
+        hdr_buf[used] = '\0';
+
+        for (size_t i = scan_from; i + 3u < used; i++) {
+            if (hdr_buf[i] == '\r' && hdr_buf[i + 1u] == '\n' &&
+                hdr_buf[i + 2u] == '\r' && hdr_buf[i + 3u] == '\n') {
+                hdr_end = i + 4u;
+                break;
+            }
+        }
+        if (hdr_end > 0u) break;
+        scan_from = (used > 3u) ? (used - 3u) : 0u;
+    }
+
+    if (hdr_end == 0u) {
+        srv_send_error(cli, 431, "Request Header Fields Too Large", "Headers too large", "invalid_request_error");
+        return;
+    }
+
+    char *line_end = strstr(hdr_buf, "\r\n");
+    if (!line_end) {
+        srv_send_error(cli, 400, "Bad Request", "Malformed HTTP request line", "invalid_request_error");
+        return;
+    }
+    *line_end = '\0';
+
+    char *sp1 = strchr(hdr_buf, ' ');
+    if (!sp1) {
+        srv_send_error(cli, 400, "Bad Request", "Malformed HTTP method", "invalid_request_error");
+        return;
+    }
+    *sp1 = '\0';
+    const char *method = hdr_buf;
+
+    char *uri_start = sp1 + 1;
+    while (*uri_start == ' ') uri_start++;
+    char *sp2 = strchr(uri_start, ' ');
+    if (!sp2) {
+        srv_send_error(cli, 400, "Bad Request", "Malformed HTTP target", "invalid_request_error");
+        return;
+    }
+    *sp2 = '\0';
+    char *qmark = strchr(uri_start, '?');
+    if (qmark) *qmark = '\0';
+    const char *path = uri_start;
+
+    size_t content_length = 0u;
+    int has_content_length = 0;
+    int is_chunked = 0;
+
+    char *cur = line_end + 2;
+    while (cur < hdr_buf + hdr_end) {
+        char *next = strstr(cur, "\r\n");
+        if (!next || next == cur) break;
+        *next = '\0';
+        char *colon = strchr(cur, ':');
+        if (colon) {
+            *colon = '\0';
+            const char *val = colon + 1;
+            while (*val == ' ' || *val == '\t') val++;
+            if (srv_ascii_strncasecmp(cur, "Content-Length", 15u) == 0) {
+                char *ep = NULL;
+                unsigned long long cl = strtoull(val, &ep, 10);
+                if (ep != val) {
+                    has_content_length = 1;
+                    if (cl > (unsigned long long)srv->cfg.max_body_bytes) {
+                        srv_send_error(cli, 413, "Payload Too Large", "Request body exceeds max_body_bytes", "invalid_request_error");
+                        return;
+                    }
+                    content_length = (size_t)cl;
+                }
+            } else if (srv_ascii_strncasecmp(cur, "Transfer-Encoding", 18u) == 0) {
+                if (srv_ascii_strncasecmp(val, "chunked", 7u) == 0) {
+                    is_chunked = 1;
+                }
+            }
+        }
+        cur = next + 2;
+    }
+
+    if (is_chunked) {
+        srv_send_error(cli, 501, "Not Implemented", "Chunked request encoding not supported", "invalid_request_error");
+        return;
+    }
+
+    char *body = NULL;
+    if (has_content_length && content_length > 0u) {
+        body = (char *)malloc(content_length + 1u);
+        if (!body) {
+            srv_send_error(cli, 500, "Internal Server Error", "Out of memory", "server_error");
+            return;
+        }
+        size_t extra = used - hdr_end;
+        if (extra > content_length) extra = content_length;
+        if (extra > 0u) memcpy(body, hdr_buf + hdr_end, extra);
+        if (extra < content_length) {
+            if (srv_recv_exact(cli, body + extra, content_length - extra) != 0) {
+                free(body);
+                return;
+            }
+        }
+        body[content_length] = '\0';
+    }
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        srv_send_json(cli, 204, "No Content", "", 0u);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        handle_health(srv, cli);
+    } else if (strcmp(method, "GET") == 0 &&
+               (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
+        handle_models(srv, cli);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
+        handle_chat_completions(srv, cli, body, content_length);
+    } else {
+        srv_send_error(cli, 404, "Not Found", "Unknown endpoint", "invalid_request_error");
+    }
+
+    free(body);
+}
+
+static void derive_model_id(const char *uri, const char *alias, char out[128]) {
+    if (alias && alias[0] != '\0') {
+        snprintf(out, 128u, "%s", alias);
+        return;
+    }
+    if (!uri || uri[0] == '\0') {
+        strcpy(out, "qmx-model");
+        return;
+    }
+    const char *base = uri;
+    const char *s1 = strrchr(uri, '/');
+    const char *s2 = strrchr(uri, '\\');
+    if (s1 && s1 + 1 > base) base = s1 + 1;
+    if (s2 && s2 + 1 > base) base = s2 + 1;
+    snprintf(out, 128u, "%s", base[0] ? base : "qmx-model");
+}
+
+QmxServerConfig qmx_server_config_default(void) {
+    QmxServerConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.host           = "127.0.0.1";
+    cfg.port           = 8080u;
+    cfg.load_params    = qmx_load_params_default();
+    cfg.default_gen    = qmx_gen_params_default();
+    cfg.max_body_bytes = QMX_SRV_DEFAULT_MAX_BODY;
+    return cfg;
+}
+
+int qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg) {
+    if (!srv || !cfg || !cfg->model_uri) return -1;
+    memset(srv, 0, sizeof(*srv));
+    srv->cfg = *cfg;
+    if (!srv->cfg.host || srv->cfg.host[0] == '\0') srv->cfg.host = "127.0.0.1";
+    if (srv->cfg.max_body_bytes == 0u) srv->cfg.max_body_bytes = QMX_SRV_DEFAULT_MAX_BODY;
+    srv->listen_fd = (intptr_t)QMX_SRV_INVALID_SOCK;
+
+    if (srv_net_init() != 0) return -1;
+
+    /* Регистрируем встроенный HTTP Range ридер, чтобы -m http://... работал из коробки */
+    if (!qmx_plugin_find("http_reader")) {
+        (void)qmx_plugin_register(qmx_plugin_http_reader_desc());
+    }
+#if defined(QMX_ENABLE_DYNAMIC_PLUGINS)
+    if (srv->cfg.plugin_dir && srv->cfg.plugin_dir[0] != '\0') {
+        (void)qmx_plugin_load_dir(srv->cfg.plugin_dir);
+    }
+#endif
+
+    if (strstr(srv->cfg.model_uri, "://") != NULL) {
+        if (qmx_app_load_uri_model_ex(srv->cfg.model_uri, &srv->cfg.load_params, srv->cfg.verify_crc,
+                                      &srv->model, &srv->tok, &srv->has_tok) != 0) {
+            fprintf(stderr, "[QMX-Server] failed to load URI model '%s'\n", srv->cfg.model_uri);
+            return -1;
+        }
+    } else {
+        if (qmx_load_ex(&srv->model, srv->cfg.model_uri, 0u, 0u, &srv->cfg.load_params) != 0) {
+            fprintf(stderr, "[QMX-Server] failed to load local model '%s'\n", srv->cfg.model_uri);
+            return -1;
+        }
+        QmxModelInfo info;
+        qmx_get_model_info(&srv->model, &info);
+        qmx_app_reload_tokenizer(&info, srv->cfg.model_uri, 0u, NULL, &srv->tok, &srv->has_tok);
+    }
+
+    srv->chat_tpl = qmx_app_detect_chat_template(srv->has_tok ? &srv->tok : NULL, srv->has_tok);
+    derive_model_id(srv->cfg.model_uri, srv->cfg.model_alias, srv->model_id);
+
+    if (pthread_mutex_init(&srv->infer_lock, NULL) != 0) {
+        if (srv->has_tok) qmx_tokenizer_free(&srv->tok);
+        qmx_free(&srv->model);
+        return -1;
+    }
+    srv->lock_inited = 1;
+
+    qmx_srv_sock_t lfd = QMX_SRV_INVALID_SOCK;
+    struct sockaddr_in direct_addr;
+    memset(&direct_addr, 0, sizeof(direct_addr));
+    direct_addr.sin_family = AF_INET;
+    direct_addr.sin_port   = htons(srv->cfg.port);
+
+    int have_direct = 0;
+    if (strcmp(srv->cfg.host, "localhost") == 0) {
+        direct_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        have_direct = 1;
+    } else if (inet_pton(AF_INET, srv->cfg.host, &direct_addr.sin_addr) == 1) {
+        have_direct = 1;
+    }
+
+    if (have_direct) {
+        lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd != QMX_SRV_INVALID_SOCK) {
+            int one = 1;
+            (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (socklen_t)sizeof(one));
+            if (bind(lfd, (struct sockaddr *)&direct_addr, (socklen_t)sizeof(direct_addr)) == 0 && listen(lfd, 16) == 0) {
+                struct sockaddr_in bound;
+                socklen_t blen = (socklen_t)sizeof(bound);
+                if (getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0) {
+                    srv->bound_port = ntohs(bound.sin_port);
+                } else {
+                    srv->bound_port = srv->cfg.port;
+                }
+            } else {
+                qmx_srv_close_sock(lfd);
+                lfd = QMX_SRV_INVALID_SOCK;
+            }
+        }
+    } else {
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%u", (unsigned)srv->cfg.port);
+
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family   = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        hints.ai_flags    = AI_NUMERICSERV;
+
+        struct addrinfo *res = NULL;
+        if (getaddrinfo(srv->cfg.host, port_str, &hints, &res) == 0 && res) {
+            for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+                lfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+                if (lfd == QMX_SRV_INVALID_SOCK) continue;
+                int one = 1;
+                (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (socklen_t)sizeof(one));
+                if (bind(lfd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0 && listen(lfd, 16) == 0) {
+                    struct sockaddr_in bound;
+                    socklen_t blen = (socklen_t)sizeof(bound);
+                    if (getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0) {
+                        srv->bound_port = ntohs(bound.sin_port);
+                    } else {
+                        srv->bound_port = srv->cfg.port;
+                    }
+                    break;
+                }
+                qmx_srv_close_sock(lfd);
+                lfd = QMX_SRV_INVALID_SOCK;
+            }
+            freeaddrinfo(res);
+        }
+    }
+    if (lfd == QMX_SRV_INVALID_SOCK) {
+        fprintf(stderr, "[QMX-Server] failed to bind/listen on %s:%u\n", srv->cfg.host, (unsigned)srv->cfg.port);
+    }
+
+    if (lfd == QMX_SRV_INVALID_SOCK) {
+        qmx_server_free(srv);
+        return -1;
+    }
+    srv->listen_fd = (intptr_t)lfd;
+    return 0;
+}
+
+int qmx_server_serve(QmxServer *srv) {
+    if (!srv || (qmx_srv_sock_t)srv->listen_fd == QMX_SRV_INVALID_SOCK) return -1;
+    qmx_srv_sock_t lfd = (qmx_srv_sock_t)srv->listen_fd;
+
+    while (!srv->stop_flag) {
+        struct sockaddr_in cli_addr;
+        socklen_t cli_len = (socklen_t)sizeof(cli_addr);
+        qmx_srv_sock_t cli = accept(lfd, (struct sockaddr *)&cli_addr, &cli_len);
+        if (cli == QMX_SRV_INVALID_SOCK) {
+            if (srv->stop_flag) break;
+#if !defined(_WIN32)
+            if (errno == EINTR) continue;
+#endif
+            break;
+        }
+        if (srv->stop_flag) {
+            qmx_srv_close_sock(cli);
+            break;
+        }
+        srv_handle_client(srv, cli);
+        qmx_srv_close_sock(cli);
+    }
+    return 0;
+}
+
+void qmx_server_stop(QmxServer *srv) {
+    if (!srv) return;
+    srv->stop_flag = 1;
+    if ((qmx_srv_sock_t)srv->listen_fd != QMX_SRV_INVALID_SOCK && srv->bound_port > 0u) {
+        qmx_srv_sock_t wake = socket(AF_INET, SOCK_STREAM, 0);
+        if (wake != QMX_SRV_INVALID_SOCK) {
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family      = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port        = htons(srv->bound_port);
+            (void)connect(wake, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+            qmx_srv_close_sock(wake);
+        }
+    }
+}
+
+void qmx_server_free(QmxServer *srv) {
+    if (!srv) return;
+    if ((qmx_srv_sock_t)srv->listen_fd != QMX_SRV_INVALID_SOCK) {
+        qmx_srv_close_sock((qmx_srv_sock_t)srv->listen_fd);
+        srv->listen_fd = (intptr_t)QMX_SRV_INVALID_SOCK;
+    }
+    if (srv->lock_inited) {
+        pthread_mutex_destroy(&srv->infer_lock);
+        srv->lock_inited = 0;
+    }
+    if (srv->has_tok) {
+        qmx_tokenizer_free(&srv->tok);
+        srv->has_tok = 0;
+    }
+    qmx_free(&srv->model);
+}

@@ -1,0 +1,57 @@
+/*
+ * Copyright 2026 1WhiteFox
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef QMX_SERVER_H
+#define QMX_SERVER_H
+
+#include "../common/qmx_app_common.h"
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    const char   *host;
+    uint16_t      port;
+    const char   *model_uri;
+    const char   *model_alias;
+    const char   *plugin_dir;
+    QmxLoadParams load_params;
+    QmxGenParams  default_gen;
+    int           verify_crc;
+    size_t        max_body_bytes;
+    int           quiet;
+} QmxServerConfig;
+
+typedef struct {
+    QmxModel        model;
+    QmxTokenizer    tok;
+    int             has_tok;
+    QmxChatTemplate chat_tpl;
+    QmxServerConfig cfg;
+    char            model_id[128];
+    uint16_t        bound_port;
+    intptr_t        listen_fd;
+    volatile int    stop_flag;
+    pthread_mutex_t infer_lock;
+    int             lock_inited;
+    uint64_t        requests_total;
+    uint64_t        completions_total;
+} QmxServer;
+
+QmxServerConfig qmx_server_config_default(void);
+int             qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg);
+int             qmx_server_serve(QmxServer *srv);
+void            qmx_server_stop(QmxServer *srv);
+void            qmx_server_free(QmxServer *srv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

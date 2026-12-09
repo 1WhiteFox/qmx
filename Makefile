@@ -13,6 +13,7 @@ APP_COMMON  = apps/common/qmx_app_common.c apps/common/qmx_profiles.c apps/commo
 CLI_SRCS    = $(APP_COMMON) apps/qmx-cli/main.c
 TERM_SRCS   = $(APP_COMMON) apps/qmx-term/tui.c apps/qmx-term/main.c
 PPL_SRCS    = $(APP_COMMON) apps/qmx-ppl/main.c
+SERVER_SRCS = $(APP_COMMON) plugins/plugin_json_grammar.c plugins/plugin_http_reader.c apps/qmx-server/qmx_server.c apps/qmx-server/main.c
 RETRO_SRCS  = $(CORE_SRCS) $(TERM_SRCS)
 
 HEADERS     = $(wildcard include/*.h)
@@ -36,7 +37,7 @@ RETRO_3DNOW_FLAGS = -march=k6-2 -mtune=k6-2 -m3dnow -mno-sse -mno-sse2 -DQMX_CUS
 WIN98_DEFS        = -D__USE_MINGW_ANSI_STDIO=0 -DQMX_WIN98_COMPAT
 SAN_FLAGS         = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1
 
-.PHONY: all libqmx host cli term ppl plugins amalgamate test-amalgamate check-m32 x86-p54c x86-mmx k6-3dnow win98 win98-p54c win98-mmx win98-3dnow win64 dos dos-486 dos-mmx dos-3dnow dos-multi test test-san fuzz test-mcu-nomalloc test-isa retro-dist tui clean
+.PHONY: all libqmx host cli term ppl server plugins amalgamate test-amalgamate check-m32 x86-p54c x86-mmx k6-3dnow win98 win98-p54c win98-mmx win98-3dnow win64 dos dos-486 dos-mmx dos-3dnow dos-multi test test-san fuzz test-mcu-nomalloc test-isa retro-dist tui clean
 
 all: host
 
@@ -77,6 +78,9 @@ term: $(LIBQMX) $(TERM_SRCS)
 ppl: $(LIBQMX) $(PPL_SRCS)
 > $(CC) $(CFLAGS_STD) $(HOST_FLAGS) -O3 $(PPL_SRCS) $(LIBQMX) -lm $(HOST_LIBS) -o qmx-ppl
 
+server: $(LIBQMX) $(SERVER_SRCS)
+> $(CC) $(CFLAGS_STD) $(HOST_FLAGS) -O3 $(SERVER_SRCS) $(LIBQMX) -lm $(HOST_LIBS) -o qmx-server
+
 plugins: $(HEADERS)
 > mkdir -p build/plugins
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_layer_profiler.c -o build/plugins/libqmx_profiler.so
@@ -84,7 +88,7 @@ plugins: $(HEADERS)
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_json_grammar.c -o build/plugins/libqmx_json_grammar.so
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_http_reader.c -o build/plugins/libqmx_http_reader.so
 
-host: cli term ppl
+host: cli term ppl server
 
 check-m32:
 > @printf "#include <stdint.h>\nint main(void){return 0;}\n" | $(CC) -m32 -x c - -o /dev/null 2>/dev/null || \
@@ -202,6 +206,8 @@ test: host plugins
 > ./build/host/test_json_grammar test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_http_reader.c plugins/plugin_http_reader.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_http_reader
 > ./build/host/test_http_reader test_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_server.c apps/qmx-server/qmx_server.c plugins/plugin_json_grammar.c plugins/plugin_http_reader.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_server
+> ./build/host/test_server test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_profiles.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_profiles
 > ./build/host/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_session.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_session
@@ -238,13 +244,15 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_json_grammar test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_http_reader.c plugins/plugin_http_reader.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_http_reader
 > ./build/san/test_http_reader test_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_server.c apps/qmx-server/qmx_server.c plugins/plugin_json_grammar.c plugins/plugin_http_reader.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_server
+> ./build/san/test_server test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_profiles.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_profiles
 > ./build/san/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_session.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_session
 > ./build/san/test_session
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/fuzz_loader.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/fuzz_loader
 > ./build/san/fuzz_loader test_q4.qmx
-> @echo "[PASS] ASan + UBSan suite passed across all 13 test binaries + 1500-case loader fuzzer!"
+> @echo "[PASS] ASan + UBSan suite passed across all 14 test binaries + 1500-case loader fuzzer!"
 
 FUZZ_TIME ?= 15
 
@@ -302,7 +310,7 @@ tui: term
 > ./qmx-term -m test_q4.qmx --ru
 
 clean:
-> rm -rf build dist dist_retro qmx qmx-term qmx-ppl qmx_p54c qmx_mmx qmx_3dnow qmx*.exe test_*.qmx dummy.qmx test_ops test_vm test_simd test_tokenizer test_security_and_stress build_*.o QMX.CFG
+> rm -rf build dist dist_retro qmx qmx-term qmx-ppl qmx-server qmx_p54c qmx_mmx qmx_3dnow qmx*.exe test_*.qmx dummy.qmx test_ops test_vm test_simd test_tokenizer test_security_and_stress build_*.o QMX.CFG
 
 ANDROID_ARM32_CC ?= armv7a-linux-androideabi24-clang
 
