@@ -3,9 +3,13 @@ name: QMX Runtime CI
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -44,6 +48,18 @@ jobs:
         run: |
           make fuzz FUZZ_TIME=60
 
+      - name: Package Linux x86_64 tester bundle
+        if: matrix.cc == 'gcc'
+        run: |
+          python3 tools/package_release.py --platform linux --out build/release/qmx-linux-x86_64.tar.gz \
+            --bin ./qmx --bin ./qmx-term --bin ./qmx-ppl --bin ./qmx-server --plugins-dir build/plugins
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.cc == 'gcc'
+        with:
+          name: qmx-linux-x86_64
+          path: build/release/qmx-linux-x86_64.tar.gz
+
   retro-and-mcu:
     name: Retro (i586/Win98/Win64) & ARM Cortex-M
     runs-on: ubuntu-latest
@@ -65,6 +81,16 @@ jobs:
           python3 -c "import sys; sys.path.insert(0, 'tools'); import test_all_isa; test_all_isa.verify_arm_cortex_m_cross()"
           arm-none-eabi-gcc -std=c99 -Wall -Wextra -Idist -fno-builtin -mcpu=cortex-m4 -mthumb -DQMX_NO_STDIO -DQMX_NO_MALLOC -DQMX_NO_THREADS -DQMX_NO_MMAP -DQMX_NO_SIMD -DQMX_NO_CUSTOM_BACKENDS -DQMX_NO_PLUGINS -O2 -c dist/qmx.c -o build/qmx_cm4.o
           ! arm-none-eabi-nm -u build/qmx_cm4.o | grep -E '\b(malloc|calloc|realloc|free|fopen|fread|fseek|ftell|printf|fprintf)\b'
+
+      - name: Package Retro Win98 i586 bundle
+        run: |
+          python3 tools/package_release.py --platform retro --out build/release/qmx-retro-win98-i586.zip \
+            --bin qmx_p54c.exe --bin qmx_mmx.exe --bin qmx_3dnow.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qmx-retro-win98-i586
+          path: build/release/qmx-retro-win98-i586.zip
 
   arm64-qemu:
     name: ARM64 NEON-DotProd (QEMU)
@@ -93,6 +119,26 @@ jobs:
           $QEMU_BIN -cpu max build/arm64/test_vm test_q4.qmx
           $QEMU_BIN -cpu max build/arm64/test_simd test_q4.qmx
           $QEMU_BIN -cpu max build/arm64/test_xip_15k
+
+      - name: Build & package Linux ARM64 tester bundle
+        run: |
+          mkdir -p build/arm64/bin build/arm64/plugins
+          COMMON="apps/common/qmx_app_common.c apps/common/qmx_profiles.c apps/common/qmx_session.c"
+          AFLAGS="-std=c99 -Wall -Wextra -Idist -Iinclude -fno-builtin -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -pthread -O3"
+          aarch64-linux-gnu-gcc $AFLAGS dist/qmx.c $COMMON apps/qmx-cli/main.c -lm -ldl -o build/arm64/bin/qmx
+          aarch64-linux-gnu-gcc $AFLAGS dist/qmx.c $COMMON apps/qmx-term/tui.c apps/qmx-term/main.c -lm -ldl -o build/arm64/bin/qmx-term
+          aarch64-linux-gnu-gcc $AFLAGS dist/qmx.c $COMMON apps/qmx-ppl/main.c -lm -ldl -o build/arm64/bin/qmx-ppl
+          aarch64-linux-gnu-gcc $AFLAGS dist/qmx.c $COMMON plugins/plugin_json_grammar.c plugins/plugin_http_reader.c apps/qmx-server/qmx_server.c apps/qmx-server/main.c -lm -ldl -o build/arm64/bin/qmx-server
+          aarch64-linux-gnu-gcc -std=c99 -Wall -Wextra -Iinclude -fno-builtin -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_mock_accel.c -lm -o build/arm64/plugins/libqmx_mock_accel.so
+          python3 tools/package_release.py --platform linux --out build/release/qmx-linux-arm64.tar.gz \
+            --bin build/arm64/bin/qmx --bin build/arm64/bin/qmx-term \
+            --bin build/arm64/bin/qmx-ppl --bin build/arm64/bin/qmx-server \
+            --plugins-dir build/arm64/plugins
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qmx-linux-arm64
+          path: build/release/qmx-linux-arm64.tar.gz
 
   windows-msvc:
     name: Windows x64 (MSVC /arch:SSE2 multi-ISA)
@@ -141,3 +187,36 @@ jobs:
           build\msvc\test_profiles.exe
           cl /nologo /std:c11 /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /Iinclude /DQMX_ENABLE_THREADS tests\test_session.c apps\common\qmx_app_common.c apps\common\qmx_profiles.c apps\common\qmx_session.c build\msvc\qmx.obj /Febuild\msvc\test_session.exe
           build\msvc\test_session.exe
+          cl /nologo /std:c11 /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /Iinclude /DQMX_ENABLE_THREADS /DQMX_ENABLE_DYNAMIC_PLUGINS apps\common\qmx_app_common.c apps\common\qmx_profiles.c apps\common\qmx_session.c apps\qmx-term\tui.c apps\qmx-term\main.c build\msvc\qmx.obj /Febuild\msvc\qmx-term.exe
+          cl /nologo /std:c11 /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0601 /Iinclude /DQMX_ENABLE_THREADS /DQMX_ENABLE_DYNAMIC_PLUGINS apps\common\qmx_app_common.c apps\common\qmx_profiles.c apps\common\qmx_session.c plugins\plugin_json_grammar.c plugins\plugin_http_reader.c apps\qmx-server\qmx_server.c apps\qmx-server\main.c build\msvc\qmx.obj ws2_32.lib /Febuild\msvc\qmx-server.exe
+
+      - name: Smoke test Windows qmx-server.exe (Web UI + /health + /v1/diagnostics)
+        shell: cmd
+        run: |
+          python -c "import subprocess, time, urllib.request, json; p = subprocess.Popen(['build\\msvc\\qmx-server.exe', '-m', 'test_q4.qmx', '--port', '18080', '-c', '64']); time.sleep(1.0); h = json.loads(urllib.request.urlopen('http://127.0.0.1:18080/health').read()); assert h['status'] == 'ok'; ui = urllib.request.urlopen('http://127.0.0.1:18080/').read().decode(); assert 'QMX Runtime' in ui; req = urllib.request.Request('http://127.0.0.1:18080/v1/diagnostics', method='POST'); d = json.loads(urllib.request.urlopen(req).read()); assert d['status'] == 'ok'; p.terminate(); p.wait(); print('[PASS] Windows MSVC qmx-server.exe Web UI + diagnostics OK:', d['backend'], d['decode_tps'], 'tok/s')"
+
+      - name: Package Windows x64 tester bundle
+        shell: cmd
+        run: |
+          python tools\package_release.py --platform win64 --out build\release\qmx-win64-x86_64.zip --bin build\msvc\qmx.exe --bin build\msvc\qmx-term.exe --bin build\msvc\qmx-ppl.exe --bin build\msvc\qmx-server.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qmx-win64-x86_64
+          path: build/release/qmx-win64-x86_64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ linux-host, retro-and-mcu, arm64-qemu, windows-msvc ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+      - name: Create GitHub Release & upload tester bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release_assets/* --title "QMX Runtime ${GITHUB_REF_NAME}" --generate-notes

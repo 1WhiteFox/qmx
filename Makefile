@@ -141,7 +141,8 @@ win64:
     $(WIN64_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 $(CLI_SRCS) $(WIN64_OBJS) -o qmx_win64.exe && \
     $(WIN64_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 $(TERM_SRCS) $(WIN64_OBJS) -o qmx_term_win64.exe && \
     $(WIN64_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 $(PPL_SRCS) $(WIN64_OBJS) -lm -o qmx_ppl_win64.exe && \
-    echo "[OK] Built native Win64 binaries: qmx_win64.exe, qmx_term_win64.exe & qmx_ppl_win64.exe"; \
+    $(WIN64_CC) $(CFLAGS_STD) -D_WIN32_WINNT=0x0601 -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 $(SERVER_SRCS) $(WIN64_OBJS) -lws2_32 -lm -o qmx_server_win64.exe && \
+    echo "[OK] Built native Win64 binaries: qmx_win64.exe, qmx_term_win64.exe, qmx_ppl_win64.exe & qmx_server_win64.exe"; \
   fi
 
 dos-486: $(RETRO_SRCS) src/kernels_p54c.c
