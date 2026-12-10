@@ -2045,6 +2045,10 @@ static void compute_logits_for_hidden_ex(QmxModel *model, const float *x_vec, in
                                   x_in, batch_tok_idx, s->logits) == 0) {
                 return;
             }
+            if (model->accel_hidden_on_device) {
+                memset(s->logits, 0, (size_t)model->header.vocab_size * sizeof(float));
+                return;
+            }
         }
     }
 #endif
@@ -2337,7 +2341,11 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
                         for (int b = b_start; b < B; b++) {
                             const float *x_in = model->accel_hidden_on_device ? NULL : b_slots[b][QMX_BUF_X];
                             if (avt->exec_lm_head(model->accel_plugin_ctx, model->accel_inst, x_in, b, s->logits) != 0) {
-                                compute_logits_for_hidden_cpu(model, b_slots[b][QMX_BUF_X]);
+                                if (model->accel_hidden_on_device) {
+                                    memset(s->logits, 0, (size_t)h->vocab_size * sizeof(float));
+                                } else {
+                                    compute_logits_for_hidden_cpu(model, b_slots[b][QMX_BUF_X]);
+                                }
                             }
                             int rc = cb(chunk_start + b, base_pos + b, s->logits, h->vocab_size, user_ctx);
                             if (rc != 0) {

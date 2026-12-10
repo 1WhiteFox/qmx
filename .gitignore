@@ -25,6 +25,10 @@ __pycache__/
 
 # Local build binaries, dumps & standalone demos
 /qmx-ppl
+/qmx-server
+*.so
+*.dll
+*.zip
 repomix_parts/
 dist_486/
 dist_486.zip

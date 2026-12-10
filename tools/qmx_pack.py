@@ -2220,7 +2220,7 @@ def inspect_qmx(path: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="QMX Forge v1.3c-alpha: Package & Inspect .qmx v1.1 Cartridges")
+    parser = argparse.ArgumentParser(description="QMX Forge v1.4.0-rc1: Package & Inspect .qmx v1.1 Cartridges")
     parser.add_argument("--info", type=str, help="Inspect an existing .qmx cartridge")
     parser.add_argument("--hf", type=str, help="HuggingFace repo ID or local model directory")
     parser.add_argument("--gguf", type=str, help="Direct import from GGUF v2/v3 file (F32/F16/BF16/Q8_0/Q4_0/Q4_1)")

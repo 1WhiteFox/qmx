@@ -724,8 +724,8 @@ static int ma_exec_layers(void *plugin_ctx, QmxAccelInstance raw_inst,
                         const float *g = inst->slots_buf[sb] + (size_t)b * sw;
                         float *u       = inst->slots_buf[db] + (size_t)b * dw;
                         for (uint32_t i = 0u; i < inter_dim; i++) {
-                            float v = (g[i] > 0.0f) ? g[i] : 0.0f;
-                            u[i] = v * v;
+                            float v = (g[i] > 0.0f) ? (g[i] * g[i]) : 0.0f;
+                            u[i] = v * u[i];
                         }
                     }
                     break;
@@ -740,10 +740,11 @@ static int ma_exec_layers(void *plugin_ctx, QmxAccelInstance raw_inst,
 
                 case QMX_OP_SCALE_MUL:
                     if (w && w->data) {
-                        float sc = *(const float *)w->data;
+                        const float *sc_w = (const float *)w->data;
                         for (int b = 0; b < batch_size; b++) {
-                            float *dst = inst->slots_buf[db] + (size_t)b * dw;
-                            for (uint32_t i = 0u; i < dim; i++) dst[i] *= sc;
+                            const float *src = inst->slots_buf[sb] + (size_t)b * sw;
+                            float *dst       = inst->slots_buf[db] + (size_t)b * dw;
+                            for (uint32_t i = 0u; i < w->cols; i++) dst[i] = src[i] * sc_w[i];
                         }
                     }
                     break;

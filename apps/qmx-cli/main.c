@@ -110,6 +110,14 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
             cli_p.backend = qmx_app_parse_backend(argv[++i]);
             cli_p.mask |= QMX_PROF_F_BACKEND;
+        } else if (strcmp(argv[i], "--accel") == 0 && i + 1 < argc) {
+            strncpy(cli_p.accel, argv[++i], sizeof(cli_p.accel) - 1u);
+            cli_p.accel[sizeof(cli_p.accel) - 1u] = '\0';
+            cli_p.mask |= QMX_PROF_F_ACCEL;
+        } else if (strcmp(argv[i], "--accel-opts") == 0 && i + 1 < argc) {
+            strncpy(cli_p.accel_opts, argv[++i], sizeof(cli_p.accel_opts) - 1u);
+            cli_p.accel_opts[sizeof(cli_p.accel_opts) - 1u] = '\0';
+            cli_p.mask |= QMX_PROF_F_ACCEL_OPTS;
         }
     }
 
@@ -239,6 +247,8 @@ int main(int argc, char **argv) {
     lp.kv_type          = kv_type;
     lp.force_stream     = force_stream;
     lp.max_ram_bytes    = max_ram_bytes;
+    lp.accel            = ((resolved.mask & QMX_PROF_F_ACCEL) && resolved.accel[0] != '\0') ? resolved.accel : NULL;
+    lp.accel_opts       = ((resolved.mask & QMX_PROF_F_ACCEL_OPTS) && resolved.accel_opts[0] != '\0') ? resolved.accel_opts : NULL;
 
     QmxModel model;
     QmxTokenizer tokenizer;

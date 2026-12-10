@@ -138,6 +138,8 @@ void qmx_profile_merge(QmxProfile *dst, const QmxProfile *src) {
     if (m & QMX_PROF_F_LANG_RU)       dst->lang_ru       = src->lang_ru;
     if (m & QMX_PROF_F_PLUGIN)        prof_copy_str(dst->plugin, sizeof(dst->plugin), src->plugin);
     if (m & QMX_PROF_F_PLUGIN_DIR)    prof_copy_str(dst->plugin_dir, sizeof(dst->plugin_dir), src->plugin_dir);
+    if (m & QMX_PROF_F_ACCEL)         prof_copy_str(dst->accel, sizeof(dst->accel), src->accel);
+    if (m & QMX_PROF_F_ACCEL_OPTS)    prof_copy_str(dst->accel_opts, sizeof(dst->accel_opts), src->accel_opts);
     dst->mask |= m;
 }
 
@@ -249,6 +251,12 @@ static void prof_apply_kv(QmxProfile *p, const char *key, const char *val) {
     } else if (prof_strcasecmp(key, "plugin_dir") == 0) {
         prof_copy_str(p->plugin_dir, sizeof(p->plugin_dir), val);
         p->mask |= QMX_PROF_F_PLUGIN_DIR;
+    } else if (prof_strcasecmp(key, "accel") == 0) {
+        prof_copy_str(p->accel, sizeof(p->accel), val);
+        p->mask |= QMX_PROF_F_ACCEL;
+    } else if (prof_strcasecmp(key, "accel_opts") == 0) {
+        prof_copy_str(p->accel_opts, sizeof(p->accel_opts), val);
+        p->mask |= QMX_PROF_F_ACCEL_OPTS;
     }
 }
 
@@ -488,6 +496,12 @@ int qmx_profile_save_ini(const char *ini_path, const char *section_name,
     }
     if ((m & QMX_PROF_F_PLUGIN_DIR) && prof->plugin_dir[0] != '\0') {
         fprintf(wfp, "plugin_dir = \"%s\"\n", prof->plugin_dir);
+    }
+    if ((m & QMX_PROF_F_ACCEL) && prof->accel[0] != '\0') {
+        fprintf(wfp, "accel = \"%s\"\n", prof->accel);
+    }
+    if ((m & QMX_PROF_F_ACCEL_OPTS) && prof->accel_opts[0] != '\0') {
+        fprintf(wfp, "accel_opts = \"%s\"\n", prof->accel_opts);
     }
 
     int err = ferror(wfp);

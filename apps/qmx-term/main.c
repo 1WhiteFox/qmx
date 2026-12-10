@@ -309,7 +309,8 @@ static void run_tui_session(QmxModel *model, int num_threads,
                             const char *tok_path, QmxTokenizer *tokenizer, int *has_tok,
                             int steps, float temp, int top_k, float top_p, float min_p, float rep_pen,
                             uint32_t seed, size_t max_ram_bytes, TuiLang init_lang,
-                            const char *active_profile, const char *profiles_file, int plugin_count) {
+                            const char *active_profile, const char *profiles_file, int plugin_count,
+                            const char *accel_name, const char *accel_opts) {
     TuiEngine tui;
     tui_init(&tui, init_lang);
 
@@ -462,6 +463,8 @@ static void run_tui_session(QmxModel *model, int num_threads,
                     lp.kv_type          = info.kv_type;
                     lp.force_stream     = info.stream_mode;
                     lp.max_ram_bytes    = max_ram_bytes;
+                    lp.accel            = accel_name;
+                    lp.accel_opts       = accel_opts;
 
                     int rc = reload_model_safe(model, num_threads,
                                                sess->models[m_idx], 0u, 0u, &lp,
@@ -518,6 +521,8 @@ static void run_tui_session(QmxModel *model, int num_threads,
             old_p.kv_type          = info.kv_type;
             old_p.force_stream     = info.stream_mode;
             old_p.max_ram_bytes    = max_ram_bytes;
+            old_p.accel            = accel_name;
+            old_p.accel_opts       = accel_opts;
             QmxLoadParams new_p = old_p;
             new_p.kv_type = (info.kv_type == QMX_KV_FP32) ? QMX_KV_FP16
                           : ((info.kv_type == QMX_KV_FP16) ? QMX_KV_Q8 : QMX_KV_FP32);
@@ -533,6 +538,8 @@ static void run_tui_session(QmxModel *model, int num_threads,
             old_p.kv_type          = info.kv_type;
             old_p.force_stream     = info.stream_mode;
             old_p.max_ram_bytes    = max_ram_bytes;
+            old_p.accel            = accel_name;
+            old_p.accel_opts       = accel_opts;
             QmxLoadParams new_p = old_p;
             new_p.force_stream = !info.stream_mode;
             int rc = reload_model_safe(model, num_threads,
@@ -553,6 +560,8 @@ static void run_tui_session(QmxModel *model, int num_threads,
             old_p.kv_type          = info.kv_type;
             old_p.force_stream     = info.stream_mode;
             old_p.max_ram_bytes    = max_ram_bytes;
+            old_p.accel            = accel_name;
+            old_p.accel_opts       = accel_opts;
             QmxLoadParams new_p = old_p;
             new_p.override_max_seq = next_ctx;
             int rc = reload_model_safe(model, num_threads,
@@ -817,6 +826,14 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
             cli_p.backend = qmx_app_parse_backend(argv[++i]);
             cli_p.mask |= QMX_PROF_F_BACKEND;
+        } else if (strcmp(argv[i], "--accel") == 0 && i + 1 < argc) {
+            strncpy(cli_p.accel, argv[++i], sizeof(cli_p.accel) - 1u);
+            cli_p.accel[sizeof(cli_p.accel) - 1u] = '\0';
+            cli_p.mask |= QMX_PROF_F_ACCEL;
+        } else if (strcmp(argv[i], "--accel-opts") == 0 && i + 1 < argc) {
+            strncpy(cli_p.accel_opts, argv[++i], sizeof(cli_p.accel_opts) - 1u);
+            cli_p.accel_opts[sizeof(cli_p.accel_opts) - 1u] = '\0';
+            cli_p.mask |= QMX_PROF_F_ACCEL_OPTS;
         }
     }
 
@@ -977,6 +994,8 @@ int main(int argc, char **argv) {
     lp.kv_type          = kv_type;
     lp.force_stream     = force_stream;
     lp.max_ram_bytes    = max_ram_bytes;
+    lp.accel            = ((resolved.mask & QMX_PROF_F_ACCEL) && resolved.accel[0] != '\0') ? resolved.accel : NULL;
+    lp.accel_opts       = ((resolved.mask & QMX_PROF_F_ACCEL_OPTS) && resolved.accel_opts[0] != '\0') ? resolved.accel_opts : NULL;
 
     QmxModel model;
     QmxTokenizer tokenizer;
@@ -1053,7 +1072,8 @@ int main(int argc, char **argv) {
         run_tui_session(&model, num_threads, model_path, bundle_offset, bundle_size, tok_path,
                         &tokenizer, &has_tok, steps, temp, top_k, top_p, min_p, rep_penalty,
                         seed, max_ram_bytes, default_lang,
-                        profile_name, profiles_file, plugin_count);
+                        profile_name, profiles_file, plugin_count,
+                        lp.accel, lp.accel_opts);
     }
 
     free(prompt_file_buf);

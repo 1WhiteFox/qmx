@@ -398,6 +398,13 @@ int qmx_app_run_cli(QmxModel *model, const QmxTokenizer *tok, int has_tok,
             info.stream_mode ? "STREAM" : "RAM",
             info.num_threads,
             (double)((float)stats.arena_used / 1024.0f));
+    {
+        char accel_st[128];
+        qmx_accel_format_status(model, accel_st, sizeof(accel_st));
+        if (accel_st[0] != '\0') {
+            fprintf(stderr, "[QMX-Accel] %s\n", accel_st);
+        }
+    }
 
     if (!prompt) prompt = "";
     char *cli_prompt_heap = NULL;
@@ -442,9 +449,10 @@ int qmx_app_run_cli(QmxModel *model, const QmxTokenizer *tok, int has_tok,
     qmx_app_utf8_printer_reset(&printer);
     int bos_id = has_tok ? tok->header.bos_id : 1;
     int eos_id = has_tok ? tok->header.eos_id : 2;
-    for (int i = 1; i < num_prompt_tokens; i++) {
+    for (int i = 0; i < num_prompt_tokens; i++) {
         if (has_tok && !is_chat_wrapped && prompt_tokens[i] != bos_id && prompt_tokens[i] != eos_id) {
-            qmx_app_safe_print(&printer, qmx_tokenizer_decode(tok, prompt_tokens[i - 1], prompt_tokens[i]));
+            int prev_t = (i > 0) ? prompt_tokens[i - 1] : -2;
+            qmx_app_safe_print(&printer, qmx_tokenizer_decode(tok, prev_t, prompt_tokens[i]));
         }
     }
 

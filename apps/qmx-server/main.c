@@ -34,7 +34,10 @@ static void print_usage(const char *prog) {
             "  --kv8 | --kv16        Use INT8 or FP16 KV-cache\n"
             "  --stream              Force disk/HTTP streaming mode\n"
             "  --verify-crc          Verify cartridge CRC32 before starting\n"
-            "  --plugin-dir <dir>    Load shared plugins (.so/.dll)\n",
+            "  --plugin <file>       Load a single shared plugin (.so/.dll)\n"
+            "  --plugin-dir <dir>    Load shared plugins (.so/.dll)\n"
+            "  --accel <name>        Accelerator plugin name/kind (e.g. auto, gpa, mock)\n"
+            "  --accel-opts <opts>   Accelerator options string\n",
             prog);
 }
 
@@ -42,6 +45,8 @@ int main(int argc, char **argv) {
     QmxServerConfig cfg = qmx_server_config_default();
     cfg.default_gen.max_tokens = 256;
     int threads = 0;
+    const char *cli_plugins[16];
+    int cli_plugin_cnt = 0;
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) {
@@ -74,8 +79,15 @@ int main(int argc, char **argv) {
             cfg.load_params.force_stream = 1;
         } else if (strcmp(argv[i], "--verify-crc") == 0) {
             cfg.verify_crc = 1;
+        } else if (strcmp(argv[i], "--plugin") == 0 && i + 1 < argc) {
+            if (cli_plugin_cnt < 16) cli_plugins[cli_plugin_cnt++] = argv[++i];
+            else i++;
         } else if (strcmp(argv[i], "--plugin-dir") == 0 && i + 1 < argc) {
             cfg.plugin_dir = argv[++i];
+        } else if (strcmp(argv[i], "--accel") == 0 && i + 1 < argc) {
+            cfg.load_params.accel = argv[++i];
+        } else if (strcmp(argv[i], "--accel-opts") == 0 && i + 1 < argc) {
+            cfg.load_params.accel_opts = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -91,9 +103,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    for (int i = 0; i < cli_plugin_cnt; i++) {
+        (void)qmx_plugin_load_shared(cli_plugins[i]);
+    }
+
     QmxServer srv;
     if (qmx_server_init(&srv, &cfg) != 0) {
         fprintf(stderr, "Error: failed to initialize QMX server with model '%s'\n", cfg.model_uri);
+        qmx_plugin_unload_all_shared();
+        qmx_plugin_clear_all();
         return 1;
     }
     QmxModelInfo info;
@@ -115,6 +133,13 @@ int main(int argc, char **argv) {
             srv.cfg.host, (unsigned)srv.bound_port, srv.model_id,
             srv.model.ops ? srv.model.ops->name : "Scalar",
             info.num_threads, info.max_seq_len, (int)srv.chat_tpl);
+    {
+        char accel_st[128];
+        qmx_accel_format_status(&srv.model, accel_st, sizeof(accel_st));
+        if (accel_st[0] != '\0') {
+            fprintf(stderr, "[QMX-Accel] %s\n", accel_st);
+        }
+    }
 
     g_active_srv = &srv;
     signal(SIGINT, on_sigint);
@@ -124,6 +149,7 @@ int main(int argc, char **argv) {
 
     g_active_srv = NULL;
     qmx_server_free(&srv);
+    qmx_plugin_unload_all_shared();
     qmx_plugin_clear_all();
     return 0;
 }
