@@ -51,8 +51,7 @@ void qmx_gen_set_tokenizer(QmxGenState *gen, const QmxTokenizer *tok) {
     gen->eot_id = tok ? tok->header.eot_id : -1;
 }
 
-void qmx_gen_reset(QmxGenState *gen) {
-    if (!gen) return;
+static void qmx_gen_reset_fields(QmxGenState *gen) {
     gen->pos                = 0;
     gen->pending_token      = -1;
     gen->prev_token         = -1;
@@ -70,6 +69,12 @@ void qmx_gen_reset(QmxGenState *gen) {
     gen->decode_tokens      = 0u;
 }
 
+void qmx_gen_reset(QmxGenState *gen) {
+    if (!gen) return;
+    qmx_gen_reset_fields(gen);
+    if (gen->model) (void)qmx_accel_kv_truncate(gen->model, 0);
+}
+
 int qmx_gen_init(QmxGenState *gen, QmxModel *model, const QmxTokenizer *tok, const QmxGenParams *params) {
     if (!gen || !model) return -1;
     memset(gen, 0, sizeof(*gen));
@@ -77,7 +82,7 @@ int qmx_gen_init(QmxGenState *gen, QmxModel *model, const QmxTokenizer *tok, con
     gen->params    = params ? *params : qmx_gen_params_default();
     gen->rng_state = gen->params.seed ? gen->params.seed : 42u;
     qmx_gen_set_tokenizer(gen, tok);
-    qmx_gen_reset(gen);
+    qmx_gen_reset_fields(gen);
     return 0;
 }
 

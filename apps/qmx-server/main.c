@@ -96,16 +96,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: failed to initialize QMX server with model '%s'\n", cfg.model_uri);
         return 1;
     }
-    if (threads > 0) {
-        qmx_set_num_threads(&srv.model, threads);
-    }
-
     QmxModelInfo info;
     qmx_get_model_info(&srv.model, &info);
-    fprintf(stderr, "[QMX-Server] Listening on http://%s:%u | model=%s | backend=%s | ctx=%u | tpl=%d\n",
+    if (cfg.load_params.backend == QMX_BACKEND_AUTO && info.hidden_dim >= 256u) {
+        QmxBackend tuned = qmx_autotune_backend(info.hidden_dim, info.intermediate_dim);
+        if (tuned != info.backend) {
+            qmx_bind_backend_ops(&srv.model, tuned);
+            qmx_get_model_info(&srv.model, &info);
+        }
+    }
+    if (threads <= 0) {
+        threads = qmx_recommend_threads(&srv.model);
+    }
+    qmx_set_num_threads(&srv.model, threads);
+    qmx_get_model_info(&srv.model, &info);
+
+    fprintf(stderr, "[QMX-Server] Listening on http://%s:%u | model=%s | backend=%s | threads=%d | ctx=%u | tpl=%d\n",
             srv.cfg.host, (unsigned)srv.bound_port, srv.model_id,
             srv.model.ops ? srv.model.ops->name : "Scalar",
-            info.max_seq_len, (int)srv.chat_tpl);
+            info.num_threads, info.max_seq_len, (int)srv.chat_tpl);
 
     g_active_srv = &srv;
     signal(SIGINT, on_sigint);

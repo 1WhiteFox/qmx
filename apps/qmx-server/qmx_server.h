@@ -7,9 +7,14 @@
 #define QMX_SERVER_H
 
 #include "../common/qmx_app_common.h"
-#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(_WIN32)
+typedef void *qmx_srv_lock_t;
+#else
+#include <pthread.h>
+typedef pthread_mutex_t qmx_srv_lock_t;
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,7 +43,7 @@ typedef struct {
     uint16_t        bound_port;
     intptr_t        listen_fd;
     volatile int    stop_flag;
-    pthread_mutex_t infer_lock;
+    qmx_srv_lock_t  infer_lock;
     int             lock_inited;
     uint64_t        requests_total;
     uint64_t        completions_total;

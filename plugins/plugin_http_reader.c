@@ -375,6 +375,7 @@ static int http_recv_headers_and_prefix(qmx_sock_t s,
 static int http_fetch_range_once(HttpReaderCtx *ctx,
                                  uint64_t offset, uint64_t end_inclusive,
                                  uint8_t *dst, size_t dst_cap,
+                                 int allow_200_partial,
                                  HttpRespHeaders *out_hdrs,
                                  size_t *out_body_len) {
     if (ctx->sock == QMX_INVALID_SOCK || !ctx->keep_alive) {
@@ -422,13 +423,19 @@ static int http_fetch_range_once(HttpReaderCtx *ctx,
         return -1;
     }
 
-    if (!out_hdrs->has_content_length || out_hdrs->content_length > (uint64_t)dst_cap) {
+    int partial_200 = (allow_200_partial && out_hdrs->status_code == 200 &&
+                       out_hdrs->has_content_length &&
+                       out_hdrs->content_length > (uint64_t)dst_cap &&
+                       out_hdrs->content_length <= QMX_HTTP_MAX_FULL_BODY);
+
+    if (!out_hdrs->has_content_length ||
+        (!partial_200 && out_hdrs->content_length > (uint64_t)dst_cap)) {
         qmx_close_sock(ctx->sock);
         ctx->sock = QMX_INVALID_SOCK;
         return -1;
     }
 
-    size_t need_body = (size_t)out_hdrs->content_length;
+    size_t need_body = partial_200 ? dst_cap : (size_t)out_hdrs->content_length;
     if (extra_len > need_body) {
         qmx_close_sock(ctx->sock);
         ctx->sock = QMX_INVALID_SOCK;
@@ -446,7 +453,7 @@ static int http_fetch_range_once(HttpReaderCtx *ctx,
     g_http_global_stats.bytes_downloaded += (uint64_t)need_body;
     *out_body_len = need_body;
 
-    if (out_hdrs->conn_close) {
+    if (out_hdrs->conn_close && !partial_200) {
         qmx_close_sock(ctx->sock);
         ctx->sock = QMX_INVALID_SOCK;
         ctx->keep_alive = 0;
@@ -457,15 +464,18 @@ static int http_fetch_range_once(HttpReaderCtx *ctx,
 static int http_fetch_range(HttpReaderCtx *ctx,
                             uint64_t offset, uint64_t end_inclusive,
                             uint8_t *dst, size_t dst_cap,
+                            int allow_200_partial,
                             HttpRespHeaders *out_hdrs,
                             size_t *out_body_len) {
-    if (http_fetch_range_once(ctx, offset, end_inclusive, dst, dst_cap, out_hdrs, out_body_len) == 0) {
+    if (http_fetch_range_once(ctx, offset, end_inclusive, dst, dst_cap,
+                              allow_200_partial, out_hdrs, out_body_len) == 0) {
         return 0;
     }
     ctx->stats.reconnects++;
     g_http_global_stats.reconnects++;
     if (http_connect(ctx) != 0) return -1;
-    return http_fetch_range_once(ctx, offset, end_inclusive, dst, dst_cap, out_hdrs, out_body_len);
+    return http_fetch_range_once(ctx, offset, end_inclusive, dst, dst_cap,
+                                 allow_200_partial, out_hdrs, out_body_len);
 }
 
 static int http_reader_read(void *vctx, uint64_t offset, void *dst, size_t size) {
@@ -497,7 +507,7 @@ static int http_reader_read(void *vctx, uint64_t offset, void *dst, size_t size)
         HttpRespHeaders hdrs;
         size_t got = 0u;
         if (http_fetch_range(ctx, offset, offset + (uint64_t)fetch_len - 1u,
-                             ctx->cache_buf, ctx->cache_cap, &hdrs, &got) != 0) {
+                             ctx->cache_buf, ctx->cache_cap, 0, &hdrs, &got) != 0) {
             return -1;
         }
         if (hdrs.status_code != 206 || got < size) return -1;
@@ -511,7 +521,7 @@ static int http_reader_read(void *vctx, uint64_t offset, void *dst, size_t size)
     HttpRespHeaders hdrs;
     size_t got = 0u;
     if (http_fetch_range(ctx, offset, offset + (uint64_t)size - 1u,
-                         out, size, &hdrs, &got) != 0) {
+                         out, size, 0, &hdrs, &got) != 0) {
         return -1;
     }
     if (hdrs.status_code != 206 || got != size) return -1;
@@ -552,7 +562,7 @@ int qmx_plugin_http_reader_open(const char *uri, QmxReader *out_reader) {
     HttpRespHeaders hdrs;
     size_t got = 0u;
     if (http_fetch_range(ctx, 0u, (uint64_t)ctx->cache_cap - 1u,
-                         ctx->cache_buf, ctx->cache_cap, &hdrs, &got) != 0) {
+                         ctx->cache_buf, ctx->cache_cap, 1, &hdrs, &got) != 0) {
         http_reader_close(ctx);
         return -1;
     }
@@ -584,6 +594,11 @@ int qmx_plugin_http_reader_open(const char *uri, QmxReader *out_reader) {
             g_http_global_stats.bytes_downloaded += (uint64_t)(full_sz - got);
             got = full_sz;
         }
+        if (ctx->sock != QMX_INVALID_SOCK) {
+            qmx_close_sock(ctx->sock);
+            ctx->sock = QMX_INVALID_SOCK;
+        }
+        ctx->keep_alive      = 0;
         ctx->total_size      = (uint64_t)full_sz;
         ctx->range_supported = 0;
         ctx->cache_off       = 0u;

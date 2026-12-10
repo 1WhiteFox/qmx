@@ -20,6 +20,7 @@
     #define WIN32_LEAN_AND_MEAN
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <windows.h>
     typedef SOCKET qmx_srv_sock_t;
     #define QMX_SRV_INVALID_SOCK INVALID_SOCKET
     #define qmx_srv_close_sock(s) closesocket(s)
@@ -534,6 +535,46 @@ static int srv_net_init(void) {
     return 0;
 }
 
+static int srv_lock_init(qmx_srv_lock_t *lk) {
+#if defined(_WIN32)
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)malloc(sizeof(CRITICAL_SECTION));
+    if (!cs) return -1;
+    InitializeCriticalSection(cs);
+    *lk = cs;
+    return 0;
+#else
+    return pthread_mutex_init(lk, NULL);
+#endif
+}
+
+static void srv_lock_destroy(qmx_srv_lock_t *lk) {
+#if defined(_WIN32)
+    if (*lk) {
+        DeleteCriticalSection((CRITICAL_SECTION *)(*lk));
+        free(*lk);
+        *lk = NULL;
+    }
+#else
+    pthread_mutex_destroy(lk);
+#endif
+}
+
+static void srv_lock_acquire(qmx_srv_lock_t *lk) {
+#if defined(_WIN32)
+    if (*lk) EnterCriticalSection((CRITICAL_SECTION *)(*lk));
+#else
+    pthread_mutex_lock(lk);
+#endif
+}
+
+static void srv_lock_release(qmx_srv_lock_t *lk) {
+#if defined(_WIN32)
+    if (*lk) LeaveCriticalSection((CRITICAL_SECTION *)(*lk));
+#else
+    pthread_mutex_unlock(lk);
+#endif
+}
+
 static void srv_configure_client(qmx_srv_sock_t s) {
     int one = 1;
     (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (socklen_t)sizeof(one));
@@ -779,6 +820,16 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         long mv = strtol(v_max, &ep, 10);
         if (ep != v_max && mv >= 1 && mv <= 65536) gp.max_tokens = (int)mv;
     }
+    int has_seed = 0;
+    const char *v_seed = json_find_key(root, end, "seed");
+    if (v_seed) {
+        char *ep = NULL;
+        unsigned long long sv = strtoull(v_seed, &ep, 10);
+        if (ep != v_seed) {
+            gp.seed = (uint32_t)sv;
+            has_seed = 1;
+        }
+    }
     const char *v_stream = json_find_key(root, end, "stream");
     if (v_stream && strncmp(v_stream, "true", 4) == 0) {
         stream_mode = 1;
@@ -885,8 +936,12 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
     snprintf(req_id, sizeof(req_id), "chatcmpl-qmx-%llu",
              (unsigned long long)(srv->completions_total + 1u));
 
-    pthread_mutex_lock(&srv->infer_lock);
+    srv_lock_acquire(&srv->infer_lock);
     srv->completions_total++;
+    if (!has_seed && gp.temp > 0.0f) {
+        uint32_t mix = (uint32_t)time(NULL) ^ (uint32_t)(srv->completions_total * 2654435761u);
+        gp.seed = mix ? mix : 1u;
+    }
 
     int registered_jg = 0;
     if (json_mode && srv->has_tok) {
@@ -912,6 +967,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         srv->kv_cache_reused_tokens += (uint64_t)common;
     }
     srv->kv_len = common;
+    (void)qmx_accel_kv_truncate(&srv->model, common);
 
     QmxGenState gen;
     qmx_gen_init(&gen, &srv->model, srv->has_tok ? &srv->tok : NULL, &gp);
@@ -1100,7 +1156,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
     if (registered_jg) {
         (void)qmx_plugin_unregister("json_grammar");
     }
-    pthread_mutex_unlock(&srv->infer_lock);
+    srv_lock_release(&srv->infer_lock);
     free(prompt_tokens);
 }
 
@@ -1301,6 +1357,15 @@ int qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg) {
             return -1;
         }
     } else {
+        if (srv->cfg.verify_crc) {
+            uint32_t stored_crc = 0u, calc_crc = 0u;
+            int crc_rc = qmx_verify_crc_file(srv->cfg.model_uri, 0u, 0u, &stored_crc, &calc_crc);
+            if (crc_rc < 0) {
+                fprintf(stderr, "[QMX-Server] CRC32 mismatch for '%s' (stored=0x%08X, calc=0x%08X)\n",
+                        srv->cfg.model_uri, stored_crc, calc_crc);
+                return -1;
+            }
+        }
         if (qmx_load_ex(&srv->model, srv->cfg.model_uri, 0u, 0u, &srv->cfg.load_params) != 0) {
             fprintf(stderr, "[QMX-Server] failed to load local model '%s'\n", srv->cfg.model_uri);
             return -1;
@@ -1321,9 +1386,8 @@ int qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg) {
         srv->kv_cap    = srv->kv_tokens ? cap : 0;
     }
 
-    if (pthread_mutex_init(&srv->infer_lock, NULL) != 0) {
-        if (srv->has_tok) qmx_tokenizer_free(&srv->tok);
-        qmx_free(&srv->model);
+    if (srv_lock_init(&srv->infer_lock) != 0) {
+        qmx_server_free(srv);
         return -1;
     }
     srv->lock_inited = 1;
@@ -1455,7 +1519,7 @@ void qmx_server_free(QmxServer *srv) {
         srv->listen_fd = (intptr_t)QMX_SRV_INVALID_SOCK;
     }
     if (srv->lock_inited) {
-        pthread_mutex_destroy(&srv->infer_lock);
+        srv_lock_destroy(&srv->infer_lock);
         srv->lock_inited = 0;
     }
     free(srv->kv_tokens);
