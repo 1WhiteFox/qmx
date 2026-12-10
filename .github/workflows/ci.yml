@@ -219,4 +219,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release_assets/* --title "QMX Runtime ${GITHUB_REF_NAME}" --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release_assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            EXTRA=""
+            case "${GITHUB_REF_NAME}" in *-*) EXTRA="--prerelease" ;; esac
+            gh release create "${GITHUB_REF_NAME}" release_assets/* --repo "${GITHUB_REPOSITORY}" --title "QMX Runtime ${GITHUB_REF_NAME}" --generate-notes $EXTRA
+          fi
