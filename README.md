@@ -1,6 +1,6 @@
 # **qmx (Quantized Model eXchange)**
 
-Russian version: README\_RU.md · Full Benchmarks: BENCHMARKS.md · License: Apache-2.0 (LICENSE)  
+Russian version: README_RU.md · Full Benchmarks: BENCHMARKS.md · License: Apache-2.0 (LICENSE)  
 One pure-C99 inference engine with zero external dependencies that runs an LLM on a \$2 2007 STM32 microcontroller (64 KB Flash, 20 KB SRAM, no FPU — hitting 47–59 tok/s with live hardware GPIO/ADC function calling), on 1990s Pentium / Win98 / MS-DOS retro machines, AND on modern AVX-512 / ARM64 laptops (running Qwen3-4B and Phi-3-mini faster than AVX2 llama.cpp on decode — complete with a built-in offline Web UI in a single binary).
 
 Born as the ideological successor to Tunguzka-LLM (a retro Socket 7 inference experiment), qmx has grown into a unified C99 virtual machine, embeddable SDK, hardware-aligned .qmx v1.1 binary format, and lightweight OpenAI-compatible local studio.
