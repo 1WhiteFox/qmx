@@ -20,7 +20,7 @@ README_TESTERS = """QMX Runtime — Quickstart for Testers
 CLI-режим (опционально):
   qmx -m model.qmx -p "Hello" -n 64 --kv16 -j auto
   qmx-term -m model.qmx --kv16 --ru
-  qmx-server -m model.qmx --port 8080 -c 2048 --kv16
+  qmx-server -m model.qmx --port 8080 --kv16
 """
 
 WIN_BAT = """@echo off
@@ -42,7 +42,7 @@ if "%MODEL%"=="" (
 )
 echo [QMX] Starting Web UI for %MODEL% on http://127.0.0.1:8080/
 start "" http://127.0.0.1:8080/
-qmx-server.exe -m "%MODEL%" --host 127.0.0.1 --port 8080 -c 2048 --kv16
+qmx-server.exe -m "%MODEL%" --host 127.0.0.1 --port 8080 --kv16
 pause
 """
 
@@ -74,7 +74,7 @@ if command -v xdg-open >/dev/null 2>&1; then
 elif command -v open >/dev/null 2>&1; then
     (sleep 1 && open http://127.0.0.1:8080/ >/dev/null 2>&1) &
 fi
-exec ./qmx-server -m "$MODEL" --host 127.0.0.1 --port 8080 -c 2048 --kv16
+exec ./qmx-server -m "$MODEL" --host 127.0.0.1 --port 8080 --kv16
 """
 
 

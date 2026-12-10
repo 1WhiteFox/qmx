@@ -139,6 +139,7 @@ int main(int argc, char **argv) {
             qmx_get_model_info(&srv.model, &info);
         }
     }
+    srv.requested_threads = (threads > 0) ? threads : 0;
     if (threads <= 0) {
         threads = qmx_recommend_threads(&srv.model);
     }

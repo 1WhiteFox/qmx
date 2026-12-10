@@ -248,6 +248,20 @@ static int tokenizer_build_indices(QmxTokenizer *tok) {
             is_sp = 1;
         }
 
+        if (!is_sp && s) {
+            size_t _dslen = strlen(s);
+            if (_dslen >= 9u &&
+                (unsigned char)(s)[0] == '<' &&
+                (unsigned char)(s)[1] == 0xEFu &&
+                (unsigned char)(s)[2] == 0xBDu &&
+                (unsigned char)(s)[3] == 0x9Cu &&
+                (unsigned char)(s)[_dslen - 4u] == 0xEFu &&
+                (unsigned char)(s)[_dslen - 3u] == 0xBDu &&
+                (unsigned char)(s)[_dslen - 2u] == 0x9Cu &&
+                (unsigned char)(s)[_dslen - 1u] == '>') {
+                is_sp = 1;
+            }
+        }
         if (is_sp && tok->special_count < QMX_MAX_SPECIAL_TOKENS) {
             tok->special_ids[tok->special_count++] = (int32_t)i;
         }

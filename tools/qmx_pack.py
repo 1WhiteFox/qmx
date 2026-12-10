@@ -874,11 +874,11 @@ def build_tokenizer_from_hf_json(tok_json_path: str, vocab_size: int, cfg_bos=No
         if 0 <= aid < vocab_size:
             id_to_raw[aid] = content
             str_to_id[content] = aid
-            if added.get("special", False):
+            if content and (added.get("special", False) or not added.get("normalized", False)):
                 special_contents.add(content)
-        if bos_id < 0 and content in ("<s>", "<|begin_of_text|>", "<bos>"):
+        if bos_id < 0 and content in ("<s>", "<|begin_of_text|>", "<bos>", "<\uff5cbegin\u2581of\u2581sentence\uff5c>"):
             bos_id = aid
-        elif content in ("</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>"):
+        elif content in ("</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>", "<\uff5cend\u2581of\u2581sentence\uff5c>"):
             if eos_id < 0:
                 eos_id = aid
         elif content in ("<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|end|>"):
@@ -1111,10 +1111,48 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
     tok_bytes = None
     tok_json_path = os.path.join(model_dir, "tokenizer.json")
     if os.path.exists(tok_json_path):
+        eff_bos = text_cfg.get("bos_token_id")
+        eff_eos = text_cfg.get("eos_token_id")
+        gen_cfg_path = os.path.join(model_dir, "generation_config.json")
+        if os.path.exists(gen_cfg_path):
+            try:
+                with open(gen_cfg_path, "r", encoding="utf-8") as gf:
+                    gcfg = json.load(gf)
+                gb = gcfg.get("bos_token_id")
+                ge = gcfg.get("eos_token_id")
+                if isinstance(gb, list) and gb:
+                    gb = gb[0]
+                if isinstance(ge, list) and ge:
+                    ge = ge[0]
+                if gb is not None and (eff_bos is None or eff_bos == eff_eos):
+                    eff_bos = gb
+                if eff_eos is None and ge is not None:
+                    eff_eos = ge
+            except Exception:
+                pass
+        tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+        if os.path.exists(tok_cfg_path):
+            try:
+                with open(tok_cfg_path, "r", encoding="utf-8") as tf:
+                    tcfg = json.load(tf)
+                bt = tcfg.get("bos_token")
+                if isinstance(bt, dict):
+                    bt = bt.get("content")
+                if isinstance(bt, str) and bt:
+                    with open(tok_json_path, "r", encoding="utf-8") as jf:
+                        tj = json.load(jf)
+                    tid_map = {}
+                    for at in tj.get("added_tokens", []):
+                        if isinstance(at, dict) and "content" in at and "id" in at:
+                            tid_map[at["content"]] = int(at["id"])
+                    if bt in tid_map and (eff_bos is None or eff_bos == eff_eos or tid_map[bt] != eff_bos):
+                        eff_bos = tid_map[bt]
+            except Exception:
+                pass
         tok_bytes = build_tokenizer_from_hf_json(
             tok_json_path, vocab_size,
-            cfg_bos=text_cfg.get("bos_token_id"),
-            cfg_eos=text_cfg.get("eos_token_id")
+            cfg_bos=eff_bos,
+            cfg_eos=eff_eos
         )
 
     def make_slice_loader(key: str, r0: int, r1: int):
@@ -1447,9 +1485,9 @@ def build_tokenizer_from_gguf(meta: dict, vocab_size: int) -> bytes:
     eff_vocab = max(vocab_size, n_tok)
     for i, s in enumerate(tokens):
         str_to_id[s] = i
-        if bos_id < 0 and s in ("<s>", "<|begin_of_text|>", "<bos>"):
+        if bos_id < 0 and s in ("<s>", "<|begin_of_text|>", "<bos>", "<\uff5cbegin\u2581of\u2581sentence\uff5c>"):
             bos_id = i
-        elif eos_id < 0 and s in ("</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>"):
+        elif eos_id < 0 and s in ("</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>", "<\uff5cend\u2581of\u2581sentence\uff5c>"):
             eos_id = i
         elif eot_id < 0 and s in ("<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|end|>"):
             eot_id = i

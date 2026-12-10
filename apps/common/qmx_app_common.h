@@ -54,8 +54,9 @@ typedef enum {
     QMX_CHAT_NONE   = 0,
     QMX_CHAT_LLAMA3 = 1,
     QMX_CHAT_CHATML = 2,
-    QMX_CHAT_GEMMA2 = 3,
-    QMX_CHAT_PHI3   = 4
+    QMX_CHAT_GEMMA2   = 3,
+    QMX_CHAT_PHI3     = 4,
+    QMX_CHAT_DEEPSEEK = 5
 } QmxChatTemplate;
 
 typedef struct {

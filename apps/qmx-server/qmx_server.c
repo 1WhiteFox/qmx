@@ -9,6 +9,7 @@
 
 #include "qmx_server.h"
 #include "qmx_webui.h"
+#include "../common/qmx_session.h"
 #include "../../plugins/qmx_plugin_http_reader.h"
 #include "../../plugins/qmx_plugin_json_grammar.h"
 #include <ctype.h>
@@ -537,6 +538,33 @@ static int format_chat_prompt(QmxChatTemplate tpl,
         return dyn_append_str(out, "<|assistant|>\n");
     }
 
+    if (tpl == QMX_CHAT_DEEPSEEK) {
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (strcmp(msgs[i].role, "system") == 0) {
+                if (dyn_append_str(out, msgs[i].content) != 0 ||
+                    dyn_append_str(out, "\n") != 0) return -1;
+            }
+        }
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (strcmp(msgs[i].role, "system") == 0) continue;
+            if (strcmp(msgs[i].role, "assistant") == 0) {
+                const char *ac = msgs[i].content;
+                const char *ct = strstr(ac, "</think>");
+                if (ct) {
+                    ac = ct + 8;
+                    while (*ac == '\n' || *ac == '\r') ac++;
+                }
+                if (dyn_append_str(out, "<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C>") != 0 ||
+                    dyn_append_str(out, ac) != 0 ||
+                    dyn_append_str(out, "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") != 0) return -1;
+            } else {
+                if (dyn_append_str(out, "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>") != 0 ||
+                    dyn_append_str(out, msgs[i].content) != 0) return -1;
+            }
+        }
+        return dyn_append_str(out, "<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C><think>\n");
+    }
+
     /* QMX_CHAT_NONE fallback */
     if (n_msgs == 1u) {
         return dyn_append_str(out, msgs[0].content);
@@ -800,7 +828,7 @@ static void handle_health(QmxServer *srv, qmx_srv_sock_t cli) {
                          "\",\"backend\":\"%s\",\"threads\":%d,\"kv_type\":\"%s\","
                          "\"mode\":\"%s\",\"arena_kb\":%.2f,\"vocab_size\":%u,\"max_seq_len\":%u,"
                          "\"requests_total\":%llu,\"completions_total\":%llu,"
-                         "\"kv_cache_hits\":%llu,\"kv_cache_reused_tokens\":%llu}",
+                         "\"kv_cache_hits\":%llu,\"kv_cache_reused_tokens\":%llu,\"prefill_think\":%s}",
                          bname, info.num_threads, kv_str,
                          info.stream_mode ? "STREAM" : "RAM",
                          (double)((float)stats.arena_used / 1024.0f),
@@ -808,7 +836,8 @@ static void handle_health(QmxServer *srv, qmx_srv_sock_t cli) {
                          (unsigned long long)srv->requests_total,
                          (unsigned long long)srv->completions_total,
                          (unsigned long long)srv->kv_cache_hits,
-                         (unsigned long long)srv->kv_cache_reused_tokens);
+                         (unsigned long long)srv->kv_cache_reused_tokens,
+                         (srv->chat_tpl == QMX_CHAT_DEEPSEEK) ? "true" : "false");
         if (m > 0 && dyn_append_mem(&out, buf, (size_t)m) == 0) {
             srv_send_json(cli, 200, "OK", out.data, out.len);
         }
@@ -933,6 +962,422 @@ static void handle_diagnostics(QmxServer *srv, qmx_srv_sock_t cli) {
         }
     }
     dyn_free(&out);
+}
+
+static const char *srv_backend_key(QmxBackend b) {
+    switch (b) {
+        case QMX_BACKEND_SCALAR:     return "scalar";
+        case QMX_BACKEND_P54C:       return "p54c";
+        case QMX_BACKEND_MMX:        return "mmx";
+        case QMX_BACKEND_3DNOW:      return "3dnow";
+        case QMX_BACKEND_SSE:        return "sse";
+        case QMX_BACKEND_SSE2:       return "sse2";
+        case QMX_BACKEND_SSE3:       return "sse3";
+        case QMX_BACKEND_SSSE3:      return "ssse3";
+        case QMX_BACKEND_SSE41:      return "sse4.1";
+        case QMX_BACKEND_SSE42:      return "sse4.2";
+        case QMX_BACKEND_AVX:        return "avx";
+        case QMX_BACKEND_AVX2:       return "avx2";
+        case QMX_BACKEND_AVX512:     return "avx512";
+        case QMX_BACKEND_NEON:       return "neon";
+        case QMX_BACKEND_NEON_DOT:   return "neon_dot";
+        case QMX_BACKEND_ARM_DSP:    return "arm_dsp";
+        case QMX_BACKEND_AUTO:       return "auto";
+        default:                     return "scalar";
+    }
+}
+
+static int srv_backend_avail(QmxBackend b) {
+    if (b == QMX_BACKEND_AUTO || b == QMX_BACKEND_SCALAR) return 1;
+    if (qmx_get_backend_ops(b) == &qmx_ops_scalar) return 0;
+    switch (b) {
+        case QMX_BACKEND_AVX512:   return qmx_cpu_has_avx512();
+        case QMX_BACKEND_AVX2:     return qmx_cpu_has_avx2();
+        case QMX_BACKEND_AVX:      return qmx_cpu_has_avx();
+        case QMX_BACKEND_SSE42:    return qmx_cpu_has_sse42();
+        case QMX_BACKEND_SSE41:    return qmx_cpu_has_sse41();
+        case QMX_BACKEND_SSSE3:    return qmx_cpu_has_ssse3();
+        case QMX_BACKEND_SSE3:     return qmx_cpu_has_sse3();
+        case QMX_BACKEND_SSE2:     return qmx_cpu_has_sse2();
+        case QMX_BACKEND_SSE:      return qmx_cpu_has_sse();
+        case QMX_BACKEND_MMX:      return qmx_cpu_has_mmx();
+        case QMX_BACKEND_3DNOW:    return qmx_cpu_has_3dnow();
+        case QMX_BACKEND_NEON_DOT: return qmx_cpu_has_neon_dot();
+        case QMX_BACKEND_NEON:     return qmx_cpu_has_neon();
+        case QMX_BACKEND_ARM_DSP:  return qmx_cpu_has_arm_dsp();
+        default:                   return 0;
+    }
+}
+
+static void srv_derive_model_id_str(const char *uri, const char *alias, char out[128]) {
+    if (alias && alias[0] != '\0') {
+        snprintf(out, 128u, "%s", alias);
+        return;
+    }
+    if (!uri || uri[0] == '\0') {
+        strcpy(out, "qmx-model");
+        return;
+    }
+    const char *base = uri;
+    const char *s1 = strrchr(uri, '/');
+    const char *s2 = strrchr(uri, '\\');
+    if (s1 && s1 + 1 > base) base = s1 + 1;
+    if (s2 && s2 + 1 > base) base = s2 + 1;
+    snprintf(out, 128u, "%s", base[0] ? base : "qmx-model");
+}
+
+static int srv_safe_model_filename(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    size_t len = strlen(name);
+    if (len < 5u || len > 240u) return 0;
+    if (strstr(name, "..") != NULL) return 0;
+    for (size_t i = 0u; i < len; i++) {
+        if (name[i] == '/' || name[i] == '\\' || name[i] == ':') return 0;
+    }
+    const char *ext = name + len - 4u;
+    return (ext[0] == '.' &&
+            (ext[1] == 'q' || ext[1] == 'Q') &&
+            (ext[2] == 'm' || ext[2] == 'M') &&
+            (ext[3] == 'x' || ext[3] == 'X'));
+}
+
+static void handle_runtime_config(QmxServer *srv, qmx_srv_sock_t cli) {
+    QmxModelInfo info;
+    QmxStats stats;
+    srv_lock_acquire(&srv->infer_lock);
+    qmx_get_model_info(&srv->model, &info);
+    qmx_get_stats(&srv->model, &stats);
+    const char *kv_str = (info.kv_type == QMX_KV_Q8) ? "q8"
+                       : ((info.kv_type == QMX_KV_FP16) ? "fp16" : "fp32");
+    char active_id[128];
+    char mdir[256];
+    snprintf(active_id, sizeof(active_id), "%s", srv->model_id);
+    snprintf(mdir, sizeof(mdir), "%s", srv->model_dir[0] ? srv->model_dir : ".");
+    QmxBackend req_b = srv->requested_backend;
+    int req_th = srv->requested_threads;
+    size_t max_ram_mb = srv->cfg.load_params.max_ram_bytes / (1024u * 1024u);
+    srv_lock_release(&srv->infer_lock);
+
+    DynStr out;
+    dyn_init(&out);
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"status\":\"ok\",\"version\":\"%s\",\"active_model\":\"",
+                     QMX_RUNTIME_VERSION_STR);
+    if (n <= 0 || dyn_append_mem(&out, buf, (size_t)n) != 0 ||
+        dyn_append_json_escaped(&out, active_id, strlen(active_id)) != 0) {
+        dyn_free(&out);
+        return;
+    }
+
+    int m = snprintf(buf, sizeof(buf),
+                     "\",\"backend\":\"%s\",\"backend_name\":\"%s\",\"requested_backend\":\"%s\","
+                     "\"threads\":%d,\"requested_threads\":%d,\"max_threads\":%d,"
+                     "\"ctx\":%u,\"orig_max_seq_len\":%u,\"kv_type\":\"%s\","
+                     "\"stream\":%s,\"max_ram_mb\":%zu,\"arena_kb\":%.2f,\"available_backends\":[",
+                     srv_backend_key(info.backend),
+                     info.backend_name ? info.backend_name : "Scalar",
+                     srv_backend_key(req_b),
+                     info.num_threads, req_th, QMX_MAX_THREADS,
+                     info.max_seq_len, info.orig_max_seq_len, kv_str,
+                     info.stream_mode ? "true" : "false",
+                     max_ram_mb, (double)((float)stats.arena_used / 1024.0f));
+    if (m <= 0 || dyn_append_mem(&out, buf, (size_t)m) != 0) {
+        dyn_free(&out);
+        return;
+    }
+
+    static const QmxBackend kOrder[] = {
+        QMX_BACKEND_AUTO, QMX_BACKEND_AVX512, QMX_BACKEND_AVX2, QMX_BACKEND_AVX,
+        QMX_BACKEND_SSE42, QMX_BACKEND_SSE41, QMX_BACKEND_SSSE3, QMX_BACKEND_SSE3,
+        QMX_BACKEND_SSE2, QMX_BACKEND_SSE, QMX_BACKEND_MMX, QMX_BACKEND_3DNOW,
+        QMX_BACKEND_NEON_DOT, QMX_BACKEND_NEON, QMX_BACKEND_ARM_DSP, QMX_BACKEND_SCALAR
+    };
+    int b_cnt = 0;
+    for (size_t i = 0u; i < sizeof(kOrder) / sizeof(kOrder[0]); i++) {
+        if (!srv_backend_avail(kOrder[i])) continue;
+        if (b_cnt > 0 && dyn_append_str(&out, ",") != 0) { dyn_free(&out); return; }
+        const char *bk = srv_backend_key(kOrder[i]);
+        if (dyn_append_str(&out, "\"") != 0 || dyn_append_str(&out, bk) != 0 || dyn_append_str(&out, "\"") != 0) {
+            dyn_free(&out);
+            return;
+        }
+        b_cnt++;
+    }
+    if (dyn_append_str(&out, "],\"models\":[") != 0) { dyn_free(&out); return; }
+
+    QmxSession *scan = (QmxSession *)calloc(1u, sizeof(QmxSession));
+    int m_cnt = 0;
+    int saw_active = 0;
+    if (scan) {
+        int found = qmx_session_scan_models(scan, mdir);
+        for (int i = 0; i < found; i++) {
+            if (strcmp(scan->models[i], active_id) == 0) saw_active = 1;
+            if (m_cnt > 0 && dyn_append_str(&out, ",") != 0) { free(scan); dyn_free(&out); return; }
+            if (dyn_append_str(&out, "\"") != 0 ||
+                dyn_append_json_escaped(&out, scan->models[i], strlen(scan->models[i])) != 0 ||
+                dyn_append_str(&out, "\"") != 0) {
+                free(scan);
+                dyn_free(&out);
+                return;
+            }
+            m_cnt++;
+        }
+        free(scan);
+    }
+    if (!saw_active && active_id[0] != '\0') {
+        if (m_cnt > 0 && dyn_append_str(&out, ",") != 0) { dyn_free(&out); return; }
+        if (dyn_append_str(&out, "\"") != 0 ||
+            dyn_append_json_escaped(&out, active_id, strlen(active_id)) != 0 ||
+            dyn_append_str(&out, "\"") != 0) {
+            dyn_free(&out);
+            return;
+        }
+    }
+    if (dyn_append_str(&out, "]}") == 0) {
+        srv_send_json(cli, 200, "OK", out.data, out.len);
+    }
+    dyn_free(&out);
+}
+
+static void handle_runtime_reload(QmxServer *srv, qmx_srv_sock_t cli,
+                                  const char *body, size_t body_len) {
+    if (!body || body_len == 0u) {
+        srv_send_error(cli, 400, "Bad Request", "Empty reload payload", "invalid_request_error");
+        return;
+    }
+    const char *end = body + body_len;
+    const char *root = json_skip_ws(body, end);
+    if (root >= end || *root != '{') {
+        srv_send_error(cli, 400, "Bad Request", "Expected JSON object", "invalid_request_error");
+        return;
+    }
+
+    srv_lock_acquire(&srv->infer_lock);
+
+    QmxModelInfo cur_info;
+    qmx_get_model_info(&srv->model, &cur_info);
+
+    char new_path[512];
+    snprintf(new_path, sizeof(new_path), "%s", srv->active_model_path);
+    int model_changed = 0;
+
+    const char *v_mod = json_find_key(root, end, "model");
+    if (v_mod && *v_mod == '"') {
+        DynStr ms;
+        dyn_init(&ms);
+        if (json_decode_string(v_mod, end, &ms) && ms.data && ms.len > 0u) {
+            if (strcmp(ms.data, srv->model_id) != 0) {
+                if (!srv_safe_model_filename(ms.data)) {
+                    dyn_free(&ms);
+                    srv_lock_release(&srv->infer_lock);
+                    srv_send_error(cli, 400, "Bad Request", "Invalid model filename", "invalid_request_error");
+                    return;
+                }
+                if (srv->model_dir[0] == '\0' || strcmp(srv->model_dir, ".") == 0) {
+                    snprintf(new_path, sizeof(new_path), "%s", ms.data);
+                } else {
+                    snprintf(new_path, sizeof(new_path), "%s/%s", srv->model_dir, ms.data);
+                }
+                model_changed = 1;
+            }
+        }
+        dyn_free(&ms);
+    }
+
+    QmxBackend new_backend = srv->requested_backend;
+    int backend_changed = 0;
+    const char *v_bk = json_find_key(root, end, "backend");
+    if (v_bk && *v_bk == '"') {
+        DynStr bs;
+        dyn_init(&bs);
+        if (json_decode_string(v_bk, end, &bs) && bs.data && bs.len > 0u) {
+            QmxBackend parsed = qmx_app_parse_backend(bs.data);
+            if (!srv_backend_avail(parsed)) {
+                dyn_free(&bs);
+                srv_lock_release(&srv->infer_lock);
+                srv_send_error(cli, 400, "Bad Request", "Requested ISA backend is not supported on this CPU", "invalid_request_error");
+                return;
+            }
+            if (parsed != new_backend) {
+                new_backend = parsed;
+                backend_changed = 1;
+            }
+        }
+        dyn_free(&bs);
+    }
+
+    int new_threads = srv->requested_threads;
+    const char *v_th = json_find_key(root, end, "threads");
+    if (v_th) {
+        char *ep = NULL;
+        long tv = strtol(v_th, &ep, 10);
+        if (ep != v_th && tv >= 0 && tv <= QMX_MAX_THREADS) {
+            new_threads = (int)tv;
+        }
+    }
+
+    uint32_t new_ctx = model_changed ? 0u : cur_info.max_seq_len;
+    const char *v_ctx = json_find_key(root, end, "ctx");
+    if (v_ctx) {
+        char *ep = NULL;
+        unsigned long cv = strtoul(v_ctx, &ep, 10);
+        if (ep != v_ctx && (cv == 0u || (cv >= 64u && cv <= 131072u))) {
+            new_ctx = (uint32_t)cv;
+        }
+    }
+
+    QmxKvType new_kv = cur_info.kv_type;
+    const char *v_kv = json_find_key(root, end, "kv_type");
+    if (v_kv && *v_kv == '"') {
+        DynStr ks;
+        dyn_init(&ks);
+        if (json_decode_string(v_kv, end, &ks) && ks.data) {
+            if (strcmp(ks.data, "fp16") == 0 || strcmp(ks.data, "f16") == 0) new_kv = QMX_KV_FP16;
+            else if (strcmp(ks.data, "q8") == 0 || strcmp(ks.data, "int8") == 0) new_kv = QMX_KV_Q8;
+            else if (strcmp(ks.data, "fp32") == 0 || strcmp(ks.data, "f32") == 0) new_kv = QMX_KV_FP32;
+        }
+        dyn_free(&ks);
+    }
+
+    int new_stream = cur_info.stream_mode ? 1 : 0;
+    const char *v_st = json_find_key(root, end, "stream");
+    if (v_st) {
+        if (strncmp(v_st, "true", 4) == 0) new_stream = 1;
+        else if (strncmp(v_st, "false", 5) == 0) new_stream = 0;
+    }
+
+    size_t new_max_ram = srv->cfg.load_params.max_ram_bytes;
+    const char *v_ram = json_find_key(root, end, "max_ram_mb");
+    if (v_ram) {
+        char *ep = NULL;
+        unsigned long long mb = strtoull(v_ram, &ep, 10);
+        if (ep != v_ram && mb <= 65536ull) {
+            new_max_ram = (size_t)(mb * 1024ULL * 1024ULL);
+        }
+    }
+
+    int need_full_reload = model_changed ||
+                           (new_ctx != cur_info.max_seq_len) ||
+                           (new_kv != cur_info.kv_type) ||
+                           (new_stream != (cur_info.stream_mode ? 1 : 0)) ||
+                           (new_max_ram != srv->cfg.load_params.max_ram_bytes);
+
+    if (!need_full_reload) {
+        if (backend_changed) {
+            srv->requested_backend = new_backend;
+            srv->cfg.load_params.backend = new_backend;
+            qmx_bind_backend_ops(&srv->model, new_backend);
+            if (new_backend == QMX_BACKEND_AUTO && cur_info.hidden_dim >= 256u) {
+                QmxBackend tuned = qmx_autotune_backend(cur_info.hidden_dim, cur_info.intermediate_dim);
+                if (tuned != srv->model.backend) qmx_bind_backend_ops(&srv->model, tuned);
+            }
+        }
+        srv->requested_threads = new_threads;
+        int eff_th = (new_threads > 0) ? new_threads : qmx_recommend_threads(&srv->model);
+        qmx_set_num_threads(&srv->model, eff_th);
+        srv_lock_release(&srv->infer_lock);
+        handle_runtime_config(srv, cli);
+        return;
+    }
+
+    /* Validate target local file before freeing current model */
+    if (strstr(new_path, "://") == NULL) {
+        FILE *probe = fopen(new_path, "rb");
+        if (!probe) {
+            srv_lock_release(&srv->infer_lock);
+            srv_send_error(cli, 404, "Not Found", "Selected .qmx cartridge file not found", "invalid_request_error");
+            return;
+        }
+        fclose(probe);
+    }
+
+    char old_path[512];
+    snprintf(old_path, sizeof(old_path), "%s", srv->active_model_path);
+    QmxLoadParams old_lp = srv->cfg.load_params;
+    QmxBackend old_req_b = srv->requested_backend;
+    int old_req_th = srv->requested_threads;
+
+    QmxLoadParams new_lp = old_lp;
+    new_lp.override_max_seq = new_ctx;
+    new_lp.backend          = new_backend;
+    new_lp.kv_type          = new_kv;
+    new_lp.force_stream     = new_stream;
+    new_lp.max_ram_bytes    = new_max_ram;
+
+    free(srv->kv_tokens);
+    srv->kv_tokens = NULL;
+    srv->kv_len    = 0;
+    srv->kv_cap    = 0;
+    if (srv->has_tok) {
+        qmx_tokenizer_free(&srv->tok);
+        srv->has_tok = 0;
+    }
+    qmx_free(&srv->model);
+
+    int load_rc = -1;
+    if (strstr(new_path, "://") != NULL) {
+        load_rc = qmx_app_load_uri_model_ex(new_path, &new_lp, srv->cfg.verify_crc,
+                                            &srv->model, &srv->tok, &srv->has_tok);
+    } else {
+        if (qmx_load_ex(&srv->model, new_path, 0u, 0u, &new_lp) == 0) {
+            QmxModelInfo ni;
+            qmx_get_model_info(&srv->model, &ni);
+            qmx_app_reload_tokenizer(&ni, new_path, 0u, NULL, &srv->tok, &srv->has_tok);
+            load_rc = 0;
+        }
+    }
+
+    if (load_rc != 0) {
+        /* Restore previous model */
+        if (strstr(old_path, "://") != NULL) {
+            (void)qmx_app_load_uri_model_ex(old_path, &old_lp, 0, &srv->model, &srv->tok, &srv->has_tok);
+        } else if (qmx_load_ex(&srv->model, old_path, 0u, 0u, &old_lp) == 0) {
+            QmxModelInfo oi;
+            qmx_get_model_info(&srv->model, &oi);
+            qmx_app_reload_tokenizer(&oi, old_path, 0u, NULL, &srv->tok, &srv->has_tok);
+        }
+        QmxModelInfo oi;
+        qmx_get_model_info(&srv->model, &oi);
+        int ocap = (oi.max_seq_len >= 16u) ? (int)oi.max_seq_len : 16;
+        srv->kv_tokens = (int *)malloc((size_t)ocap * sizeof(int));
+        srv->kv_cap    = srv->kv_tokens ? ocap : 0;
+        int eff_old = (old_req_th > 0) ? old_req_th : qmx_recommend_threads(&srv->model);
+        qmx_set_num_threads(&srv->model, eff_old);
+        srv->requested_backend = old_req_b;
+        srv->requested_threads = old_req_th;
+        srv_lock_release(&srv->infer_lock);
+        srv_send_error(cli, 500, "Internal Server Error", "Failed to load model with requested settings; previous model restored", "server_error");
+        return;
+    }
+
+    QmxModelInfo ni;
+    qmx_get_model_info(&srv->model, &ni);
+    if (new_backend == QMX_BACKEND_AUTO && ni.hidden_dim >= 256u) {
+        QmxBackend tuned = qmx_autotune_backend(ni.hidden_dim, ni.intermediate_dim);
+        if (tuned != ni.backend) {
+            qmx_bind_backend_ops(&srv->model, tuned);
+            qmx_get_model_info(&srv->model, &ni);
+        }
+    }
+    int eff_th = (new_threads > 0) ? new_threads : qmx_recommend_threads(&srv->model);
+    qmx_set_num_threads(&srv->model, eff_th);
+
+    snprintf(srv->active_model_path, sizeof(srv->active_model_path), "%s", new_path);
+    srv->cfg.load_params   = new_lp;
+    srv->requested_backend = new_backend;
+    srv->requested_threads = new_threads;
+    srv->chat_tpl          = qmx_app_detect_chat_template(srv->has_tok ? &srv->tok : NULL, srv->has_tok);
+    srv_derive_model_id_str(new_path, model_changed ? NULL : srv->cfg.model_alias, srv->model_id);
+    int ncap = (ni.max_seq_len >= 16u) ? (int)ni.max_seq_len : 16;
+    srv->kv_tokens = (int *)malloc((size_t)ncap * sizeof(int));
+    srv->kv_cap    = srv->kv_tokens ? ncap : 0;
+    srv->kv_len    = 0;
+    srv->kv_cache_hits = 0u;
+    srv->kv_cache_reused_tokens = 0u;
+
+    srv_lock_release(&srv->infer_lock);
+    handle_runtime_config(srv, cli);
 }
 
 static void handle_models(QmxServer *srv, qmx_srv_sock_t cli) {
@@ -1515,6 +1960,12 @@ static void srv_handle_client(QmxServer *srv, qmx_srv_sock_t cli) {
         srv_send_html(cli, (const char *)g_qmx_webui_html, sizeof(g_qmx_webui_html) - 1u);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         handle_health(srv, cli);
+    } else if (strcmp(method, "GET") == 0 &&
+               (strcmp(path, "/v1/runtime/config") == 0 || strcmp(path, "/api/config") == 0)) {
+        handle_runtime_config(srv, cli);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/runtime/reload") == 0 || strcmp(path, "/api/reload") == 0)) {
+        handle_runtime_reload(srv, cli, body, content_length);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/diagnostics") == 0 || strcmp(path, "/api/diag") == 0)) {
         handle_diagnostics(srv, cli);
@@ -1606,6 +2057,24 @@ int qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg) {
 
     srv->chat_tpl = qmx_app_detect_chat_template(srv->has_tok ? &srv->tok : NULL, srv->has_tok);
     derive_model_id(srv->cfg.model_uri, srv->cfg.model_alias, srv->model_id);
+    snprintf(srv->active_model_path, sizeof(srv->active_model_path), "%s", srv->cfg.model_uri);
+    srv->requested_backend = srv->cfg.load_params.backend;
+    srv->requested_threads = 0;
+    if (strstr(srv->cfg.model_uri, "://") == NULL) {
+        const char *s1 = strrchr(srv->cfg.model_uri, '/');
+        const char *s2 = strrchr(srv->cfg.model_uri, '\\');
+        const char *sep = (s1 && (!s2 || s1 > s2)) ? s1 : s2;
+        if (sep && sep > srv->cfg.model_uri) {
+            size_t dlen = (size_t)(sep - srv->cfg.model_uri);
+            if (dlen >= sizeof(srv->model_dir)) dlen = sizeof(srv->model_dir) - 1u;
+            memcpy(srv->model_dir, srv->cfg.model_uri, dlen);
+            srv->model_dir[dlen] = '\0';
+        } else {
+            strcpy(srv->model_dir, ".");
+        }
+    } else {
+        strcpy(srv->model_dir, ".");
+    }
 
     {
         QmxModelInfo info;

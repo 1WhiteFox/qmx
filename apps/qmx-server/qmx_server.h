@@ -40,6 +40,10 @@ typedef struct {
     QmxChatTemplate chat_tpl;
     QmxServerConfig cfg;
     char            model_id[128];
+    char            active_model_path[512];
+    char            model_dir[256];
+    QmxBackend      requested_backend;
+    int             requested_threads;
     uint16_t        bound_port;
     intptr_t        listen_fd;
     volatile int    stop_flag;
