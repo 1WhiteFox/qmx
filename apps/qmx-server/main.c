@@ -4,6 +4,7 @@
  */
 
 #include "qmx_server.h"
+#include "../common/qmx_session.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +99,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    char auto_model[256];
+    auto_model[0] = '\0';
     if (!cfg.model_uri) {
+        QmxSession *scan = (QmxSession *)calloc(1u, sizeof(QmxSession));
+        if (scan) {
+            if (qmx_session_scan_models(scan, ".") > 0) {
+                strncpy(auto_model, scan->models[0], sizeof(auto_model) - 1u);
+                auto_model[sizeof(auto_model) - 1u] = '\0';
+                cfg.model_uri = auto_model;
+                fprintf(stderr, "[QMX-Server] Auto-selected cartridge: %s\n", auto_model);
+            }
+            free(scan);
+        }
+    }
+    if (!cfg.model_uri) {
+        fprintf(stderr, "No .qmx model specified or found in current directory.\n");
         print_usage(argv[0]);
         return 1;
     }
@@ -133,6 +149,8 @@ int main(int argc, char **argv) {
             srv.cfg.host, (unsigned)srv.bound_port, srv.model_id,
             srv.model.ops ? srv.model.ops->name : "Scalar",
             info.num_threads, info.max_seq_len, (int)srv.chat_tpl);
+    fprintf(stderr, "[QMX-Server] Web UI ready: http://%s:%u/ (Ctrl+C to stop)\n",
+            srv.cfg.host, (unsigned)srv.bound_port);
     {
         char accel_st[128];
         qmx_accel_format_status(&srv.model, accel_st, sizeof(accel_st));

@@ -285,13 +285,43 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 6. GET / (Embedded Web UI) */
+    {
+        char *resp = http_roundtrip(srv.bound_port,
+                                    "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                                    NULL);
+        EXPECT(resp != NULL, "GET / returned embedded Web UI");
+        if (resp) {
+            EXPECT(strstr(resp, "200 OK") != NULL, "GET / status 200");
+            EXPECT(strstr(resp, "text/html") != NULL, "GET / Content-Type text/html");
+            EXPECT(strstr(resp, "QMX Runtime") != NULL, "GET / HTML contains QMX Runtime title");
+            free(resp);
+        }
+    }
+
+    /* 7. POST /v1/diagnostics (Hardware self-test endpoint) */
+    {
+        char *resp = http_roundtrip(srv.bound_port,
+                                    "POST /v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    NULL);
+        EXPECT(resp != NULL, "POST /v1/diagnostics returned response");
+        if (resp) {
+            EXPECT(strstr(resp, "200 OK") != NULL, "POST /v1/diagnostics status 200");
+            EXPECT(strstr(resp, "\"status\":\"ok\"") != NULL, "Diagnostics reports status ok");
+            EXPECT(strstr(resp, "\"step0_checksum\":") != NULL, "Diagnostics includes step0_checksum");
+            EXPECT(strstr(resp, "\"prefill_tps\":") != NULL && strstr(resp, "\"decode_tps\":") != NULL,
+                   "Diagnostics includes prefill_tps and decode_tps");
+            free(resp);
+        }
+    }
+
     qmx_server_stop(&srv);
     pthread_join(th, NULL);
     qmx_server_free(&srv);
     qmx_plugin_clear_all();
 
     if (g_failures == 0) {
-        printf("[PASS] QMX HTTP Server (/health, /v1/models, /v1/chat/completions JSON + SSE) passed!\n");
+        printf("[PASS] QMX HTTP Server (Web UI, /health, /v1/models, /v1/diagnostics, /v1/chat/completions JSON + SSE) passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] test_server had %d failure(s)\n", g_failures);

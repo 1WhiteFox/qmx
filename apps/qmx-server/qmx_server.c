@@ -8,6 +8,7 @@
 #endif
 
 #include "qmx_server.h"
+#include "qmx_webui.h"
 #include "../../plugins/qmx_plugin_http_reader.h"
 #include "../../plugins/qmx_plugin_json_grammar.h"
 #include <ctype.h>
@@ -42,6 +43,30 @@
 #define QMX_SRV_MAX_HEADER_BYTES 16384u
 #define QMX_SRV_DEFAULT_MAX_BODY (1024u * 1024u)
 #define QMX_SRV_IO_TIMEOUT_SEC   30
+
+#if defined(_WIN32)
+    #define QMX_SRV_OS_STR "Windows"
+#elif defined(__ANDROID__)
+    #define QMX_SRV_OS_STR "Android"
+#elif defined(__APPLE__)
+    #define QMX_SRV_OS_STR "macOS"
+#elif defined(__linux__)
+    #define QMX_SRV_OS_STR "Linux"
+#else
+    #define QMX_SRV_OS_STR "Unix"
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+    #define QMX_SRV_ARCH_STR "x86_64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    #define QMX_SRV_ARCH_STR "arm64"
+#elif defined(__arm__) || defined(_M_ARM)
+    #define QMX_SRV_ARCH_STR "armv7"
+#elif defined(__i386__) || defined(_M_IX86)
+    #define QMX_SRV_ARCH_STR "x86"
+#else
+    #define QMX_SRV_ARCH_STR "unknown"
+#endif
 
 typedef struct {
     char  *data;
@@ -671,6 +696,20 @@ static void srv_send_json(qmx_srv_sock_t cli, int status, const char *status_tex
     }
 }
 
+static void srv_send_html(qmx_srv_sock_t cli, const char *body, size_t body_len) {
+    char hdr[384];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/html; charset=utf-8\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Connection: close\r\n\r\n",
+                        body_len);
+    if (hlen > 0 && srv_send_all(cli, hdr, (size_t)hlen) == 0 && body_len > 0u) {
+        (void)srv_send_all(cli, body, body_len);
+    }
+}
+
 static void srv_send_error(qmx_srv_sock_t cli, int status, const char *status_text,
                            const char *msg, const char *err_type) {
     DynStr out;
@@ -734,27 +773,160 @@ static int srv_send_sse_chunk(qmx_srv_sock_t cli, const char *req_id, long creat
 
 static void handle_health(QmxServer *srv, qmx_srv_sock_t cli) {
     QmxModelInfo info;
+    QmxStats stats;
     qmx_get_model_info(&srv->model, &info);
+    qmx_get_stats(&srv->model, &stats);
     const char *bname = srv->model.ops ? srv->model.ops->name : "Scalar";
+    const char *kv_str = (info.kv_type == QMX_KV_Q8) ? "int8"
+                       : ((info.kv_type == QMX_KV_FP16) ? "fp16" : "fp32");
+    char accel_st[128];
+    qmx_accel_format_status(&srv->model, accel_st, sizeof(accel_st));
+
     DynStr out;
     dyn_init(&out);
-    char buf[512];
+    char buf[640];
     int n = snprintf(buf, sizeof(buf),
-                     "{\"status\":\"ok\",\"model\":\"");
+                     "{\"status\":\"ok\",\"version\":\"%s\",\"os\":\"%s\",\"arch\":\"%s\",\"model\":\"",
+                     QMX_RUNTIME_VERSION_STR, QMX_SRV_OS_STR, QMX_SRV_ARCH_STR);
     if (n > 0 &&
         dyn_append_mem(&out, buf, (size_t)n) == 0 &&
-        dyn_append_json_escaped(&out, srv->model_id, strlen(srv->model_id)) == 0) {
+        dyn_append_json_escaped(&out, srv->model_id, strlen(srv->model_id)) == 0 &&
+        dyn_append_str(&out, "\",\"accel\":\"") == 0 &&
+        dyn_append_json_escaped(&out, accel_st, strlen(accel_st)) == 0) {
         int m = snprintf(buf, sizeof(buf),
-                         "\",\"backend\":\"%s\",\"vocab_size\":%u,\"max_seq_len\":%u,"
+                         "\",\"backend\":\"%s\",\"threads\":%d,\"kv_type\":\"%s\","
+                         "\"mode\":\"%s\",\"arena_kb\":%.2f,\"vocab_size\":%u,\"max_seq_len\":%u,"
                          "\"requests_total\":%llu,\"completions_total\":%llu,"
                          "\"kv_cache_hits\":%llu,\"kv_cache_reused_tokens\":%llu}",
-                         bname, info.vocab_size, info.max_seq_len,
+                         bname, info.num_threads, kv_str,
+                         info.stream_mode ? "STREAM" : "RAM",
+                         (double)((float)stats.arena_used / 1024.0f),
+                         info.vocab_size, info.max_seq_len,
                          (unsigned long long)srv->requests_total,
                          (unsigned long long)srv->completions_total,
                          (unsigned long long)srv->kv_cache_hits,
                          (unsigned long long)srv->kv_cache_reused_tokens);
         if (m > 0 && dyn_append_mem(&out, buf, (size_t)m) == 0) {
             srv_send_json(cli, 200, "OK", out.data, out.len);
+        }
+    }
+    dyn_free(&out);
+}
+
+static void handle_diagnostics(QmxServer *srv, qmx_srv_sock_t cli) {
+    static const char *kDiagPrompt =
+        "The quick brown fox jumps over the lazy dog near the quiet river bank. "
+        "QMX Runtime hardware verification test.";
+
+    QmxModelInfo info;
+    QmxStats stats;
+    qmx_get_model_info(&srv->model, &info);
+    qmx_get_stats(&srv->model, &stats);
+    const char *bname = srv->model.ops ? srv->model.ops->name : "Scalar";
+    const char *kv_str = (info.kv_type == QMX_KV_Q8) ? "int8"
+                       : ((info.kv_type == QMX_KV_FP16) ? "fp16" : "fp32");
+    char accel_st[128];
+    qmx_accel_format_status(&srv->model, accel_st, sizeof(accel_st));
+
+    int max_ctx = (int)info.max_seq_len;
+    if (max_ctx < 16) max_ctx = 16;
+
+    int prompt_tokens[128];
+    int n_prompt = 0;
+    if (srv->has_tok) {
+        qmx_tokenizer_encode(&srv->tok, kDiagPrompt, prompt_tokens, &n_prompt, 128, 1);
+    } else {
+        size_t slen = strlen(kDiagPrompt);
+        if (slen > 128u) slen = 128u;
+        for (size_t i = 0u; i < slen; i++) prompt_tokens[i] = (unsigned char)kDiagPrompt[i];
+        n_prompt = (int)slen;
+    }
+    if (n_prompt <= 0) {
+        prompt_tokens[0] = 1;
+        n_prompt = 1;
+    }
+    int max_p = max_ctx / 2;
+    if (max_p < 4) max_p = 4;
+    if (n_prompt > max_p) n_prompt = max_p;
+
+    int gen_n = max_ctx - n_prompt;
+    if (gen_n > 32) gen_n = 32;
+    if (gen_n < 4) gen_n = 4;
+
+    srv_lock_acquire(&srv->infer_lock);
+    srv->kv_len = 0;
+    (void)qmx_accel_kv_truncate(&srv->model, 0);
+
+    QmxGenParams gp = qmx_gen_params_default();
+    gp.temp          = 0.0f;
+    gp.rep_penalty   = 1.0f;
+    gp.seed          = 42u;
+    gp.max_tokens    = gen_n;
+    gp.prefill_chunk = 32;
+
+    QmxGenState gen;
+    qmx_gen_init(&gen, &srv->model, srv->has_tok ? &srv->tok : NULL, &gp);
+    (void)qmx_gen_begin(&gen, prompt_tokens, n_prompt, &gp);
+
+    float t0 = qmx_app_time_ms();
+    float t_pf = t0;
+    int pf_marked = 0;
+    int diag_ok = 1;
+    QmxStepStatus st;
+    QmxStepResult res;
+    while ((st = qmx_step(&gen, &res)) > 0) {
+        if (st == QMX_STEP_PREFILL) {
+            if (res.prefill_done >= res.prefill_total) {
+                t_pf = qmx_app_time_ms();
+                pf_marked = 1;
+            }
+        } else if (st != QMX_STEP_TOKEN) {
+            break;
+        }
+    }
+    if (st == QMX_STEP_ERROR) diag_ok = 0;
+    float t1 = qmx_app_time_ms();
+    if (!pf_marked) t_pf = t1;
+
+    srv->kv_len = 0;
+    (void)qmx_accel_kv_truncate(&srv->model, 0);
+    srv_lock_release(&srv->infer_lock);
+
+    QmxFloatBits fb;
+    fb.f = gen.step0_checksum;
+    if ((fb.u & 0x7F800000u) == 0x7F800000u) diag_ok = 0;
+
+    float pf_ms  = t_pf - t0;
+    float dec_ms = t1 - t_pf;
+    float pf_tps  = (pf_ms  > 0.001f && gen.prefill_tokens > 0u) ? ((float)gen.prefill_tokens * 1000.0f / pf_ms)  : 0.0f;
+    float dec_tps = (dec_ms > 0.001f && gen.decode_tokens  > 0u) ? ((float)gen.decode_tokens  * 1000.0f / dec_ms) : 0.0f;
+
+    DynStr out;
+    dyn_init(&out);
+    char buf[768];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"status\":\"%s\",\"version\":\"%s\",\"os\":\"%s\",\"arch\":\"%s\",\"model\":\"",
+                     diag_ok ? "ok" : "error", QMX_RUNTIME_VERSION_STR, QMX_SRV_OS_STR, QMX_SRV_ARCH_STR);
+    if (n > 0 &&
+        dyn_append_mem(&out, buf, (size_t)n) == 0 &&
+        dyn_append_json_escaped(&out, srv->model_id, strlen(srv->model_id)) == 0 &&
+        dyn_append_str(&out, "\",\"accel\":\"") == 0 &&
+        dyn_append_json_escaped(&out, accel_st, strlen(accel_st)) == 0) {
+        int m = snprintf(buf, sizeof(buf),
+                         "\",\"backend\":\"%s\",\"threads\":%d,\"kv_type\":\"%s\","
+                         "\"mode\":\"%s\",\"ctx\":%u,\"arena_kb\":%.2f,"
+                         "\"prefill_tokens\":%u,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,"
+                         "\"decode_tokens\":%u,\"decode_ms\":%.2f,\"decode_tps\":%.2f,"
+                         "\"step0_checksum\":%.6f}",
+                         bname, info.num_threads, kv_str,
+                         info.stream_mode ? "STREAM" : "RAM",
+                         info.max_seq_len,
+                         (double)((float)stats.arena_used / 1024.0f),
+                         gen.prefill_tokens, (double)pf_ms, (double)pf_tps,
+                         gen.decode_tokens, (double)dec_ms, (double)dec_tps,
+                         (double)gen.step0_checksum);
+        if (m > 0 && dyn_append_mem(&out, buf, (size_t)m) == 0) {
+            srv_send_json(cli, diag_ok ? 200 : 500, diag_ok ? "OK" : "Internal Server Error", out.data, out.len);
         }
     }
     dyn_free(&out);
@@ -1287,8 +1459,13 @@ static void srv_handle_client(QmxServer *srv, qmx_srv_sock_t cli) {
 
     if (strcmp(method, "OPTIONS") == 0) {
         srv_send_json(cli, 204, "No Content", "", 0u);
+    } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
+        srv_send_html(cli, (const char *)g_qmx_webui_html, sizeof(g_qmx_webui_html) - 1u);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         handle_health(srv, cli);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/diagnostics") == 0 || strcmp(path, "/api/diag") == 0)) {
+        handle_diagnostics(srv, cli);
     } else if (strcmp(method, "GET") == 0 &&
                (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
         handle_models(srv, cli);
