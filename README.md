@@ -1,72 +1,135 @@
-# qmx
+# **qmx (Quantized Model eXchange)**
 
-[Русская версия](README_RU.md)
+Russian version: README\_RU.md \| Full Benchmarks: BENCHMARKS.md \| License: Apache-2.0 (LICENSE)  
+\|---\|  
+One pure-C99 inference engine with zero external dependencies that runs an LLM on a \$2 2007 STM32 microcontroller (64 KB Flash, 20 KB SRAM, no FPU — hitting 47–59 tok/s with live hardware GPIO/ADC function calling), on 1990s Pentium / Win98 / MS-DOS retro machines, AND on modern AVX-512 / ARM64 laptops (running Qwen3-4B and Phi-3-mini faster than AVX2 llama.cpp on decode — complete with a built-in offline Web UI in a single binary).
 
-qmx (Quantized Model eXchange) is a zero-dependency C99 inference runtime, embeddable SDK, and binary model format (.qmx) for quantized transformer LLMs.
+Born as the ideological successor to Tunguzka-LLM (a retro Socket 7 inference experiment), qmx has grown into a unified C99 virtual machine, embeddable SDK, hardware-aligned .qmx v1.1 binary format, and lightweight OpenAI-compatible local studio.
 
-It is an ideological successor to Tunguzka-LLM — growing out of a retro Socket 7 inference engine into a single C99 codebase that runs models from ~15K parameters on bare-metal microcontrollers up to 4B models (Qwen3-4B, Phi-3-mini, Gemma-2/3, SmolLM2) on modern x86 and ARM CPUs.
+# **Why another LLM runtime?**
 
-## What it does and why
+Local LLM runtimes usually split into two extremes: massive multi-dependency frameworks built exclusively for modern workstations/servers, or toy single-purpose scripts. qmx asks a simple engineering question: how far can one clean, zero-dependency C99 core stretch when the container format, memory subsystem, and execution engine are designed from day one for both bare-metal silicon and modern SIMD?
 
-Most LLM runtimes focus either on multi-gigabyte desktop/server setups or small single-purpose demos. qmx tests how far one self-contained C99 core with no external libraries can stretch across both ends:
+What is inside:
 
-- Binary format (.qmx v1.1): stores 16x32 tiled quantized weights, an embedded BPE tokenizer, and a compact Layer Recipe VM bytecode for the transformer block.
-- Three memory modes: RAM/mmap for desktop speed, Zero-Copy XIP from Flash/ROM with an external static arena (0 malloc, 0 stdio for MCUs), and adaptive streaming over a generic QmxReader callback to run gigabyte models inside a strict RAM cap.
-- 23 ISA backends: Scalar C99, Pentium P54C/MMX, AMD 3DNow!, SSE through AVX-512 VNNI, ARM NEON / NEON-DotProd, ARM-DSP, MCU32, and Cortex-M0 through Cortex-M55.
-- Embeddable SDK: compiles to libqmx.a or a single amalgamated pair (dist/qmx.h + dist/qmx.c), with two reference clients (qmx CLI and qmx-term 80x25 TUI) built on a non-blocking qmx_step() API.
-- Pure-NumPy packer: tools/qmx_pack.py converts HuggingFace SafeTensors (BF16/F16/F32) and llama2.c .bin files directly into .qmx without PyTorch.
+* **The .qmx v1.1 Cartridge Format** — 64-bit payload and tokenizer offsets (addressing up to 256 TB), end-to-end IEEE CRC32 verification, hardware-aligned Tile-Major 16x32 layout (mapping cleanly to AVX-512/AVX2/NEON, 32-bit Cortex-M loops, and GPU warps), 6 quantization profiles (from 1-bit Binary and 1.58-bit BitNet up to Q4\_ROW32 / Q8\_ROW32), an embedded O(N log N) BPE tokenizer, and a compact Layer Recipe VM bytecode (17 opcodes with automatic peephole fusion).  
+* **Three Memory Modes in One Codebase:**  
+  * **RAM / mmap** — full-speed resident execution on desktops, laptops, and phones.  
+  * **Zero-Copy XIP from Flash/ROM** — true 0-malloc, 0-stdio, 0-libm execution using an external static arena (a 15.5K micro-model fits in 10.56 KB Flash and 6.50 KB SRAM).  
+  * **Double-Buffer Streaming (QmxReader)** — adaptive chunked weight streaming from disk, SPI Flash, or even over HTTP Range while generating. Runs 4B models inside a strict 256 MB RAM cap.  
+* **23 ISA Backends with Auto-Detection & Runtime Auto-Tuner:** Scalar C99, Intel Pentium P54C, MMX, AMD K6-2 3DNow\!, SSE through SSE4.2, AVX, AVX2 (FMA3/F16C), AVX-512 VNNI, ARM NEON, ARMv8.2-A NEON-DotProd (SDOT), ARM-DSP, MCU32, and Cortex-M0 through Cortex-M55. Every backend is verified for bit-accurate parity.  
+* **Four Ready-to-Use Apps \+ Embedded Offline Web UI:**  
+  * **qmx-server** — zero-dependency OpenAI-compatible HTTP server (/v1/chat/completions, SSE streaming, Prefix KV-Cache Reuse for 100x+ TTFT speedup, strict JSON mode) with an embedded offline Web UI: streaming chat with collapsible \<think\> reasoning blocks, Markdown/code rendering, live telemetry badges, and a 1-click Hardware Diagnostics tab.  
+  * **qmx** — fast CLI runner with auto-tuned threads and INI profiles.  
+  * **qmx-term** — adaptive UTF-8 terminal UI (plus classic 80x25 retro mode for MS-DOS and Windows 98).  
+  * **qmx-ppl** — batched perplexity evaluator for WikiText-2 and custom corpora.  
+* **Modular Plugin System (Plugin ABI v1.1):** supports both dynamic .so/.dll loading and zero-malloc static linking. Ships with an RFC 8259 JSON grammar sampler with a 256-bit first-byte prefilter (json\_grammar), a zero-dep HTTP/1.1 Range streaming reader (http\_reader), a layer profiler, a token ban filter, and the hardware-agnostic Accelerator Plugin ABI v1.1 (include/qmx\_accel.h) ready for external GPU/NPU backends.  
+* **Pure-NumPy Packer (No PyTorch Required):** tools/qmx\_pack.py converts HuggingFace SafeTensors (F32/F16/BF16), GGUF v2/v3, and llama2.c checkpoints directly into .qmx, supporting \--imatrix importance calibration and independent \--lm-head-quant. tools/qmx\_forge.py can also glue a runtime binary and a .qmx cartridge into a single-click standalone executable.
 
-## Performance overview
+# **Quick Start for Testers (Zero Compilation)**
 
-In local tests on an AMD Ryzen 7 H 255 (Windows x64, FP16 KV-cache), qmx scales across the full target range:
+Want to try qmx or benchmark your own hardware right away without touching a compiler?
 
-- Micro-model (~15.5K params, 0-malloc MCU XIP): fits in ~10.6 KB Flash and ~6.8 KB SRAM.
-- Compact models (260K to 0.5B): from ~188 tok/s on Qwen2.5-0.5B up to 40K+ tok/s on TinyStories-260K.
-- 4B models (Qwen3-4B, Phi-3-mini): ~22–26 tok/s decode in RAM mode, approaching the DRAM bandwidth ceiling and edging out an AVX2 llama.cpp build on decode (while remaining slower on prompt prefill). In streaming mode, 4B models still run inside a strict 256 MB RAM budget.
+* Download a prebuilt tester bundle from GitHub Releases (qmx-win64-x86\_64.zip for Windows, qmx-linux-x86\_64.tar.gz for Linux x64, qmx-linux-arm64.tar.gz for Raspberry Pi / Orange Pi / ARM64, or qmx-retro-win98-i586.zip for retro PCs).  
+* Drop any .qmx cartridge (for example, Qwen2.5-0.5B or Qwen3-4B) into the extracted folder.  
+* Launch the local studio:  
+  * **Windows:** double-click start\_webui.bat — your browser opens automatically at http\://127.0.0.1:8080/.  
+  * **Linux:** run ./start\_webui.sh.  
+* Open the **Diagnostics** tab \-\> click **Run Test** \-\> **Copy Report** and share your hardware results on GitHub Issues or Telegram. Real-world reports across diverse CPUs and OSes directly guide the final v1.4.0 Stable release.
 
-Detailed benchmark tables, exact hardware/software flags, and methodology notes will be published in a separate file.
+# **Performance & Footprint Highlights**
 
-## Quick start
+Measured on an AMD Ryzen 7 H 255 (Windows 10 x64, 8 threads, FP16 KV-cache) and a physical STM32F103C8T6 Blue Pill board @ 72 MHz:
 
-Build the CLI, TUI, and static library:
+| Model / Platform | Params / Quant | RAM Decode | Stream / XIP (RAM) | Highlight |
+| :---- | :---- | :---- | :---- | :---- |
+| STM32F103 Blue Pill (Live Hardware) | 24K / Q4\_R32 QAT | 47.3 – 59.2 tok/s | 0 heap (64.7 KB Flash) | Cortex-M3 @ 72 MHz, no FPU, GPIO \+ ADC tools |
+| MCU Micro-Model (test\_xip\_15k) | 15.5K / Q4\_SYM | PASS (XIP) | 10.56 KB Flash / 6.50 KB SRAM | 0 malloc / 0 stdio / 0 libm |
+| TinyStories-260K (Win64) | 0.26M / Q4\_ROW32 | 41,554 tok/s | 9,766 tok/s (161.8 KB) | 3.3x lower RAM footprint |
+| TinyStories-15M (SIMD FP16) | 15M / Q4\_ROW32 | 5,444 tok/s | 23.6 tok/s (1.39 MB) | 1.41 MB arena, FlashAttention |
+| SmolLM2-135M-Instruct | 135M / Q4\_ROW32 | 521.9 tok/s | 60.4 tok/s (32 MB) | Bit-exact RAM vs Stream parity |
+| Qwen2.5-0.5B-Instruct | 0.50B / Q4\_ROW32 | 188.2 – 189.1 tok/s | 27.15 tok/s (128 MB) | GQA 7:1 \+ QKV Bias, EN/RU |
+| Phi-3-mini-4k-instruct | 3.82B / Q4\_ROW32 | 26.1 – 26.2 tok/s | 2.40 tok/s (256 MB) | 101.6 tok/s Prefill |
+| Qwen3-4B (Win64) | 4.02B / Q4\_ROW32 | 23.5 – 25.2 tok/s | 7.53 tok/s (256 MB) | Faster than AVX2 llama.cpp (20.49 tok/s) on decode |
 
-```bash
-make host
+* **Prefix KV-Cache Reuse in qmx-server:** repeated system prompts (367 tokens, Qwen2.5-0.5B) drop from 2,724 ms to 21.8 ms — over 100x faster TTFT.  
+* **Full benchmark tables, exact flags, and head-to-head comparisons:** see BENCHMARKS.md.
+
+# **Building from Source & Packing Models**
+
+No sprawling build systems — just a straightforward Makefile and pure C99:
+
+```
+# Build all 4 apps (qmx, qmx-term, qmx-ppl, qmx-server), shared plugins, and run 15 test suites
+make host plugins
 make test
-make amalgamate
+
+# Strict sanitizer sweep (ASan + UBSan + LSan + 1500+ mutation fuzzer) and 0-malloc MCU check
+make test-san
+make test-mcu-nomalloc
+
+# Build and verify single-file SDK amalgamation (dist/qmx.h + dist/qmx.c)
+make test-amalgamate
+
+# Optional cross-builds
+make win64
+make win98
+make dos-multi
+make android-arm64
 ```
 
-Pack a model:
+Convert models to .qmx using only Python 3 \+ NumPy:
 
-```bash
-# Quick test with TinyStories-260K
+```
+# Quick test: fetch and pack TinyStories-260K
 python3 tools/qmx_forge.py --fetch stories260k -q q4_r32 -m stories260k.qmx
 
-# Or convert a HuggingFace model (local folder or repo ID)
+# Convert from HuggingFace (local directory or repo ID) with compact lm_head
 python3 tools/qmx_pack.py --hf Qwen/Qwen3-4B -o qwen3_4b.qmx -q q4_r32 --lm-head-quant q4_r32
+
+# Direct GGUF v2/v3 import with --imatrix calibration
+python3 tools/qmx_pack.py --gguf model.gguf --imatrix imatrix.dat -q q4_r32 -o model.qmx
 ```
 
-Run:
+Run from the terminal:
 
-```bash
-# CLI
-./qmx -m stories260k.qmx -p "Once upon a time" -n 64
+```
+# Local Web Studio + OpenAI API server (auto-selects .qmx in current folder if -m is omitted)
+./qmx-server -m qwen3_4b.qmx --port 8080 -c 2048 --kv16
 
-# Low-RAM streaming (256 MB cap)
+# Fast CLI inference with CRC32 verification
+./qmx -m qwen3_4b.qmx -p "Explain RoPE in three sentences." -n 128 --kv16 --verify-crc
+
+# Low-RAM streaming (4B model inside a strict 256 MB cap)
 ./qmx -m qwen3_4b.qmx -p "Hello" -n 64 -j 8 --kv16 --stream --max-ram 256
 
-# 80x25 terminal UI
-./qmx-term -m stories260k.qmx
+# Interactive terminal UI (adaptive UTF-8 / retro 80x25)
+./qmx-term -m qwen25_05b_q4_r32.qmx --kv16
+
+# Batched perplexity evaluation
+./qmx-ppl -m qwen25_05b_q4_r32.qmx -f wikitext2.txt -c 512 --kv16
+
+# Attach an external accelerator plugin (Plugin ABI v1.1)
+./qmx -m test_q4.qmx -p "Hello" --plugin build/plugins/libqmx_mock_accel.so --accel mock --accel-opts "mode=full,layers=all"
 ```
 
-For embedding examples, see examples/minimal_step.c and tests/test_xip_15k.c.
+# **Embedding the C99 SDK**
 
-## Disclaimer and AI disclosure
+Link libqmx.a or drop the amalgamated dist/qmx.h \+ dist/qmx.c pair (generated via make amalgamate) straight into your C/C++ project.
 
-I work in a non-CS field (BI & BA) and build this purely as a hobby in my free time. The code is provided as-is, with no guarantees or ongoing support commitments.
+* Non-blocking step-by-step API (qmx\_step()) and custom QmxReader example: examples/minimal\_step.c.  
+* Zero-heap (0-malloc / 0-stdio / 0-libm) Flash/ROM XIP example: tests/test\_xip\_15k.c.
 
-AI usage: The overall idea (continuing Tunguzka-LLM), runtime architecture, .qmx format, and streaming/XIP design are mine, while AI wrote the majority of the C99, SIMD/ASM, and Python code under my direction and testing.
+# **What's Next**
 
-## License
+v1.4.0-rc1 is currently undergoing real-hardware field testing ahead of the v1.4.0 Stable tag. The next major milestone is the companion repository **GPA (Graphics Parent Accelerator)** — a universal GPU/NPU engine plugged into QMX via Plugin ABI v1.1, scaling from legacy non-unified shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) all the way to Vulkan, ROCm, CUDA, and embedded ARM64 NPUs without adding a single graphics dependency to the QMX core.
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+# **Disclaimer & AI Disclosure**
+
+I come from a non-CS background (Business Informatics / BI & BA), but I have always been passionate about hardware, and qmx is strictly a hobby and research playground built in my free time. The code is provided AS-IS, with no warranties or ongoing support commitments.
+
+AI usage: The overarching idea (continuing Tunguzka-LLM), runtime architecture, .qmx format, streaming/XIP design, engineering direction, and real-hardware testing are mine, while AI wrote most of the C99, SIMD/assembly, and Python implementation under my direction, review, and sanitizer/test verification.
+
+# **License**
+
+Licensed under the Apache License, Version 2.0. See LICENSE for details.
