@@ -87,6 +87,7 @@ plugins: $(HEADERS)
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_token_ban.c -o build/plugins/libqmx_token_ban.so
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_json_grammar.c -o build/plugins/libqmx_json_grammar.so
 > $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_http_reader.c -o build/plugins/libqmx_http_reader.so
+> $(CC) $(CFLAGS_STD) -O3 -fPIC -shared -DQMX_PLUGIN_SHARED plugins/plugin_mock_accel.c -lm -o build/plugins/libqmx_mock_accel.so
 
 host: cli term ppl server
 
@@ -208,6 +209,8 @@ test: host plugins
 > ./build/host/test_http_reader test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_server.c apps/qmx-server/qmx_server.c plugins/plugin_json_grammar.c plugins/plugin_http_reader.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_server
 > ./build/host/test_server test_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_accel.c plugins/plugin_mock_accel.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_accel
+> ./build/host/test_accel test_q4.qmx build/plugins
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_profiles.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_profiles
 > ./build/host/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_session.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_session
@@ -246,6 +249,8 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_http_reader test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_server.c apps/qmx-server/qmx_server.c plugins/plugin_json_grammar.c plugins/plugin_http_reader.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_server
 > ./build/san/test_server test_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_accel.c plugins/plugin_mock_accel.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_accel
+> ./build/san/test_accel test_q4.qmx build/plugins
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_profiles.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_profiles
 > ./build/san/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_session.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_session

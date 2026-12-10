@@ -440,7 +440,7 @@ static int ma_bind_model(void *plugin_ctx,
         if (dst->data == NULL && mv->reader && mv->reader->read && src->data_size > 0u) {
             dst->owned_data = malloc(src->data_size);
             if (!dst->owned_data ||
-                mv->reader->read(mv->reader->ctx, src->data_file_offset, dst->owned_data, src->data_size) != src->data_size) {
+                mv->reader->read(mv->reader->ctx, src->data_file_offset, dst->owned_data, src->data_size) != 0) {
                 ma_free_inst(inst);
                 return -1;
             }
@@ -450,7 +450,7 @@ static int ma_bind_model(void *plugin_ctx,
             mv->reader && mv->reader->read && src->scales_size > 0u) {
             dst->owned_scales = malloc(src->scales_size);
             if (!dst->owned_scales ||
-                mv->reader->read(mv->reader->ctx, src->scales_file_offset, dst->owned_scales, src->scales_size) != src->scales_size) {
+                mv->reader->read(mv->reader->ctx, src->scales_file_offset, dst->owned_scales, src->scales_size) != 0) {
                 ma_free_inst(inst);
                 return -1;
             }
@@ -803,7 +803,7 @@ static int ma_exec_lm_head(void *plugin_ctx, QmxAccelInstance raw_inst,
         memcpy(normed, x_vec, (size_t)dim * sizeof(float));
     }
 
-    const MockTensor *w_cls = ma_find_tensor(inst, 0xFFFFu, QMX_TID_CLASSIFIER);
+    const MockTensor *w_cls = ma_find_tensor(inst, 0xFFFFu, QMX_TID_LM_HEAD);
     if (!w_cls && (h->flags & QMX_FLAG_SHARED_CLASSIFIER) != 0u) {
         w_cls = ma_find_tensor(inst, 0xFFFFu, QMX_TID_TOKEN_EMB);
     }
