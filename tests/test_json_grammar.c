@@ -181,14 +181,154 @@ static void test_e2e_generation(const char *path) {
     qmx_free(&m);
 }
 
+static void test_json_schema_validation_and_bpe(void) {
+    const char *tool_schema =
+        "{"
+        "  \"type\": \"object\","
+        "  \"properties\": {"
+        "    \"action\": {\"type\": \"string\", \"enum\": [\"led_on\", \"led_off\", \"temp\"]},"
+        "    \"pin\": {\"type\": \"integer\"},"
+        "    \"ok\": {\"type\": \"boolean\"},"
+        "    \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}},"
+        "    \"meta\": {\"type\": \"object\", \"properties\": {\"code\": {\"enum\": [1, 10, 200]}}, \"required\": [\"code\"], \"additionalProperties\": false}"
+        "  },"
+        "  \"required\": [\"action\", \"ok\"],"
+        "  \"additionalProperties\": false"
+        "}";
+
+    /* Valid cases */
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"ok\":true}", tool_schema, 0) == 1,
+           "Schema: minimal required object valid");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"temp\",\"pin\":13,\"ok\":false,\"tags\":[\"mcu\",\"adc\"],\"meta\":{\"code\":10}}",
+               tool_schema, 0) == 1,
+           "Schema: full nested object with array & numeric enum valid");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_off\",\"ok\":true,\"meta\":{\"code\":1}}",
+               tool_schema, 0) == 1,
+           "Schema: prefix-overlapping numeric enum (1 vs 10) valid");
+
+    /* Invalid cases */
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\"}", tool_schema, 0) == 0,
+           "Schema: reject missing required key 'ok'");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"reboot\",\"ok\":true}", tool_schema, 0) == 0,
+           "Schema: reject value outside enum");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"pin\":13.5,\"ok\":true}", tool_schema, 0) == 0,
+           "Schema: reject float for integer property");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"ok\":\"yes\"}", tool_schema, 0) == 0,
+           "Schema: reject string for boolean property");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"ok\":true,\"extra\":1}", tool_schema, 0) == 0,
+           "Schema: reject unknown key when additionalProperties=false");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"action\":\"led_off\",\"ok\":true}", tool_schema, 0) == 0,
+           "Schema: reject duplicate property key");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"ok\":true,\"tags\":[123]}", tool_schema, 0) == 0,
+           "Schema: reject wrong array item type");
+    EXPECT(qmx_plugin_json_grammar_validate_text_schema(
+               "{\"action\":\"led_on\",\"ok\":true,\"meta\":{\"code\":99}}", tool_schema, 0) == 0,
+           "Schema: reject nested numeric enum mismatch");
+
+    /* BPE token-level logit masking under strict schema */
+    const char *vocab[] = {
+        "<unk>", "<s>", "</s>",
+        "{\"", "action", "\":\"", "led_on", "reboot", "\",\"", "ok", "\":", "true", "}", "extra"
+    };
+    uint32_t vsz = (uint32_t)(sizeof(vocab) / sizeof(vocab[0]));
+    uint32_t offsets[16];
+    uint8_t pool[256];
+    uint32_t ppos = 0u;
+    for (uint32_t i = 0; i < vsz; i++) {
+        offsets[i] = ppos;
+        size_t sl = strlen(vocab[i]);
+        memcpy(pool + ppos, vocab[i], sl + 1u);
+        ppos += (uint32_t)(sl + 1u);
+    }
+    while ((ppos & 3u) != 0u) pool[ppos++] = 0u;
+    QmxTokenizerHeader th = { QMX_TOKENIZER_MAGIC, vsz, 0u, 16u, 1, 2, -1, 1u };
+    QMX_ALIGNED(16) uint8_t buf[512];
+    size_t pos = 0;
+    memcpy(buf + pos, &th, sizeof(th)); pos += sizeof(th);
+    memcpy(buf + pos, offsets, vsz * sizeof(uint32_t)); pos += vsz * sizeof(uint32_t);
+    memcpy(buf + pos, &ppos, sizeof(ppos)); pos += sizeof(ppos);
+    memcpy(buf + pos, pool, ppos); pos += ppos;
+
+    QmxTokenizer tok;
+    EXPECT(qmx_tokenizer_load_from_memory(&tok, buf, pos) == 0, "Load BPE tokenizer for json_schema test");
+    qmx_plugin_clear_all();
+    qmx_plugin_json_grammar_init(&tok);
+    EXPECT(qmx_plugin_json_grammar_set_schema(tool_schema) == 0, "Parse tool_schema");
+    EXPECT(qmx_plugin_register(qmx_plugin_json_grammar_desc()) == 0, "Register json_grammar with schema");
+
+    int recent[16];
+    int recent_cnt = 1;
+    recent[0] = 1;
+    float logits[16];
+
+    /* Step 0: '{"' allowed, 'extra' masked */
+    for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+    qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+    EXPECT(logits[3] > 0.0f && logits[13] < -1e20f, "Schema BPE step 0: allow open-key and mask extra");
+    recent[recent_cnt++] = 3;
+
+    /* Step 1: 'action' allowed, 'extra' masked */
+    for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+    qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+    EXPECT(logits[4] > 0.0f && logits[13] < -1e20f, "Schema BPE step 1: allow 'action' and mask 'extra'");
+    recent[recent_cnt++] = 4;
+
+    /* Step 2: '":"' */
+    for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+    qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+    EXPECT(logits[5] > 0.0f, "Schema BPE step 2: allow key-val separator");
+    recent[recent_cnt++] = 5;
+
+    /* Step 3: enum 'led_on' allowed, 'reboot' masked */
+    for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+    qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+    EXPECT(logits[6] > 0.0f && logits[7] < -1e20f, "Schema BPE step 3: allow enum 'led_on', mask 'reboot'");
+    recent[recent_cnt++] = 6;
+
+    /* Step 4: '","' allowed, '}' masked because required 'ok' not emitted yet */
+    for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+    qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+    EXPECT(logits[8] > 0.0f && logits[12] < -1e20f, "Schema BPE step 4: mask '}' while required 'ok' missing");
+    recent[recent_cnt++] = 8;
+
+    /* Steps 5..8: 'ok' -> '":' -> 'true' -> '}' */
+    int rest[4] = { 9, 10, 11, 12 };
+    for (int r = 0; r < 4; r++) {
+        for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+        qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+        EXPECT(logits[rest[r]] > 0.0f, "Schema BPE remaining valid token kept");
+        recent[recent_cnt++] = rest[r];
+    }
+
+    /* Final step: complete -> ONLY EOS allowed */
+    for (uint32_t i = 0; i < vsz; i++) logits[i] = 1.0f;
+    qmx_plugin_run_samplers(logits, vsz, recent, recent_cnt);
+    EXPECT(qmx_plugin_json_grammar_is_complete() == 1 && logits[2] > 0.0f && logits[12] < -1e20f,
+           "Schema BPE final: complete and only EOS unmasked");
+
+    EXPECT(qmx_plugin_unregister("json_grammar") == 0, "Unregister json_grammar after schema BPE");
+    qmx_tokenizer_free(&tok);
+}
+
 int main(int argc, char **argv) {
     const char *path = (argc > 1) ? argv[1] : "test_q4.qmx";
     test_json_validator_cases();
     test_bpe_multichar_filtering();
+    test_json_schema_validation_and_bpe();
     test_e2e_generation(path);
 
     if (g_failures == 0) {
-        printf("[PASS] JSON Grammar Sampler Plugin (RFC 8259 PDA, BPE multi-char, E2E) passed!\n");
+        printf("[PASS] JSON Grammar Sampler Plugin (RFC 8259 PDA, json_schema, BPE multi-char, E2E) passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] test_json_grammar had %d failure(s)\n", g_failures);

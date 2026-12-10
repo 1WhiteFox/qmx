@@ -315,6 +315,44 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 8. POST /v1/chat/completions with response_format: json_schema */
+    {
+        const char *sc_str =
+            "{\"type\":\"object\",\"properties\":{\"cmd\":{\"enum\":[\"on\",\"off\"]},\"ok\":{\"type\":\"boolean\"}},"
+            "\"required\":[\"cmd\",\"ok\"],\"additionalProperties\":false}";
+        char sbody[1024];
+        snprintf(sbody, sizeof(sbody),
+                 "{\"model\":\"qmx\",\"temperature\":0.0,\"max_tokens\":32,"
+                 "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"alopix\",\"strict\":true,\"schema\":%s}},"
+                 "\"messages\":[{\"role\":\"user\",\"content\":\"cmd:\"}]}",
+                 sc_str);
+        char req[1536];
+        snprintf(req, sizeof(req),
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Host: 127.0.0.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 strlen(sbody), sbody);
+
+        char *resp = http_roundtrip(srv.bound_port, req, NULL);
+        EXPECT(resp != NULL, "POST /v1/chat/completions (json_schema) returned response");
+        if (resp) {
+            EXPECT(strstr(resp, "200 OK") != NULL, "json_schema response status 200");
+            const char *b = strstr(resp, "\r\n\r\n");
+            if (b) {
+                char content[512];
+                EXPECT(extract_json_content_field(b + 4, content, sizeof(content)) == 0,
+                       "Extracted content from json_schema completion");
+                if (strstr(b + 4, "\"finish_reason\":\"stop\"") != NULL) {
+                    EXPECT(qmx_plugin_json_grammar_validate_text_schema(content, sc_str, 1) == 1,
+                           "Stop-terminated json_schema response strictly satisfies schema");
+                }
+            }
+            free(resp);
+        }
+    }
+
     qmx_server_stop(&srv);
     pthread_join(th, NULL);
     qmx_server_free(&srv);

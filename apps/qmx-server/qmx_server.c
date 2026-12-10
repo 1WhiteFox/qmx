@@ -960,8 +960,10 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
     }
 
     QmxGenParams gp = srv->cfg.default_gen;
-    int stream_mode = 0;
-    int json_mode   = 0;
+    int stream_mode   = 0;
+    int json_mode     = 0;
+    int schema_strict = 0;
+    char *schema_buf  = NULL;
 
     const char *v_temp = json_find_key(root, end, "temperature");
     if (v_temp) {
@@ -1017,9 +1019,41 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
             if (rf_type && *rf_type == '"') {
                 DynStr rft;
                 dyn_init(&rft);
-                if (json_decode_string(rf_type, rf_end, &rft) &&
-                    rft.data && strcmp(rft.data, "json_object") == 0) {
-                    json_mode = 1;
+                if (json_decode_string(rf_type, rf_end, &rft) && rft.data) {
+                    if (strcmp(rft.data, "json_object") == 0) {
+                        json_mode = 1;
+                    } else if (strcmp(rft.data, "json_schema") == 0) {
+                        const char *js_obj = json_find_key(v_rf, rf_end, "json_schema");
+                        const char *sch_p = NULL;
+                        const char *sch_end = NULL;
+                        if (js_obj && *js_obj == '{') {
+                            const char *js_end = json_skip_value(js_obj, rf_end);
+                            if (js_end) {
+                                const char *st_p = json_find_key(js_obj, js_end, "strict");
+                                if (st_p && strncmp(st_p, "true", 4) == 0) schema_strict = 1;
+                                sch_p = json_find_key(js_obj, js_end, "schema");
+                                if (sch_p && *sch_p == '{') sch_end = json_skip_value(sch_p, js_end);
+                            }
+                        } else {
+                            sch_p = json_find_key(v_rf, rf_end, "schema");
+                            if (sch_p && *sch_p == '{') sch_end = json_skip_value(sch_p, rf_end);
+                        }
+                        if (!sch_p || !sch_end || sch_end <= sch_p) {
+                            dyn_free(&rft);
+                            srv_send_error(cli, 400, "Bad Request", "Missing or invalid json_schema.schema object", "invalid_request_error");
+                            return;
+                        }
+                        size_t slen = (size_t)(sch_end - sch_p);
+                        schema_buf = (char *)malloc(slen + 1u);
+                        if (!schema_buf) {
+                            dyn_free(&rft);
+                            srv_send_error(cli, 500, "Internal Server Error", "Out of memory", "server_error");
+                            return;
+                        }
+                        memcpy(schema_buf, sch_p, slen);
+                        schema_buf[slen] = '\0';
+                        json_mode = 2;
+                    }
                 }
                 dyn_free(&rft);
             }
@@ -1036,6 +1070,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         if (parse_messages_array(v_msgs, end, &msgs, &n_msgs) != 0 || n_msgs == 0u) {
             free_messages(msgs, n_msgs);
             dyn_free(&prompt_str);
+            free(schema_buf);
             srv_send_error(cli, 400, "Bad Request", "Invalid or empty 'messages' array", "invalid_request_error");
             return;
         }
@@ -1043,6 +1078,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         free_messages(msgs, n_msgs);
         if (fmt_rc != 0) {
             dyn_free(&prompt_str);
+            free(schema_buf);
             srv_send_error(cli, 500, "Internal Server Error", "Out of memory formatting prompt", "server_error");
             return;
         }
@@ -1052,6 +1088,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
             !json_decode_string(v_prompt, end, &prompt_str) ||
             !prompt_str.data || prompt_str.len == 0u) {
             dyn_free(&prompt_str);
+            free(schema_buf);
             srv_send_error(cli, 400, "Bad Request", "Missing 'messages' or 'prompt'", "invalid_request_error");
             return;
         }
@@ -1067,6 +1104,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
     int *prompt_tokens = (int *)malloc((size_t)tok_cap * sizeof(int));
     if (!prompt_tokens) {
         dyn_free(&prompt_str);
+        free(schema_buf);
         srv_send_error(cli, 500, "Internal Server Error", "Out of memory", "server_error");
         return;
     }
@@ -1121,7 +1159,17 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
     int registered_jg = 0;
     if (json_mode && srv->has_tok) {
         qmx_plugin_json_grammar_init(&srv->tok);
-        qmx_plugin_json_grammar_set_root_mode(QMX_JSON_ROOT_OBJECT);
+        if (json_mode == 2 && schema_buf) {
+            if (qmx_plugin_json_grammar_set_schema_ex(schema_buf, schema_strict) != 0) {
+                srv_lock_release(&srv->infer_lock);
+                free(schema_buf);
+                free(prompt_tokens);
+                srv_send_error(cli, 400, "Bad Request", "Unsupported or malformed json_schema", "invalid_request_error");
+                return;
+            }
+        } else {
+            qmx_plugin_json_grammar_set_root_mode(QMX_JSON_ROOT_OBJECT);
+        }
         if (qmx_plugin_register(qmx_plugin_json_grammar_desc()) == 0) {
             registered_jg = 1;
         }
@@ -1332,6 +1380,7 @@ static void handle_chat_completions(QmxServer *srv, qmx_srv_sock_t cli,
         (void)qmx_plugin_unregister("json_grammar");
     }
     srv_lock_release(&srv->infer_lock);
+    free(schema_buf);
     free(prompt_tokens);
 }
 
