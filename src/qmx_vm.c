@@ -531,6 +531,132 @@ static void quantize_head_q8(const float * QMX_RESTRICT vec, int8_t * QMX_RESTRI
 }
 
 typedef struct {
+    QmxModel            *model;
+    const QmxBackendOps *ops;
+    const QmxTensor     *w;
+    const float         *base_scales;
+    float * const       *dst_batch;
+    int8_t * const      *xq_batch;
+    int16_t * const     *xq16_batch;
+    int8_t * const      *xq_eo_batch;
+    int32_t * const     *xsums_batch;
+    float * const       *xscales_batch;
+    int                  batch_size;
+    int                  accumulate;
+    uint64_t             pay_base;
+    uint32_t             orig_rows;
+    uint32_t             orig_cols;
+    uint32_t             n_tr;
+    uint32_t             n_tc;
+    size_t               tile_bytes;
+    size_t               sc_tile_bytes;
+    uint32_t             chunk_tr;
+    uint8_t             *data_base;
+    size_t               data_stride;
+    uint8_t             *scales_base;
+    size_t               scales_stride;
+    volatile uint32_t    next_tr;
+    uint32_t             th_reads[64];
+    uint64_t             th_bytes[64];
+} QmxStreamParJob;
+
+static void exec_stream_parallel_job(void *raw_ctx, int tid, int n_threads) {
+    QmxStreamParJob *pj = (QmxStreamParJob *)raw_ctx;
+    (void)n_threads;
+    QmxModel *model = pj->model;
+    const QmxBackendOps *ops = pj->ops;
+    const QmxTensor *w = pj->w;
+    uint8_t *my_data   = pj->data_base + (size_t)tid * pj->data_stride;
+    uint8_t *my_scales = pj->scales_base ? (pj->scales_base + (size_t)tid * pj->scales_stride) : NULL;
+    int use_eo = (ops->matmul_tiled_eo != NULL && pj->xq_eo_batch != NULL && pj->xsums_batch != NULL);
+    int use_batch = (pj->batch_size >= 2 && ops->matmul_tiled_batch != NULL &&
+                     (ops->prepare_act_eo == NULL || (pj->xq_eo_batch != NULL && pj->xsums_batch != NULL)));
+    uint32_t local_reads = 0u;
+    uint64_t local_bytes = 0u;
+
+    for (;;) {
+        uint32_t tr_start = qmx_atomic_fetch_add_u32(&pj->next_tr, pj->chunk_tr);
+        if (tr_start >= pj->n_tr) break;
+        uint32_t chunk_tr = pj->n_tr - tr_start;
+        if (chunk_tr > pj->chunk_tr) chunk_tr = pj->chunk_tr;
+
+        uint32_t tile_idx = tr_start * pj->n_tc;
+        uint32_t chunk_tiles = chunk_tr * pj->n_tc;
+        uint32_t r_base = tr_start * QMX_TILE_ROWS;
+        uint32_t sub_rows = pj->orig_rows - r_base;
+        if (sub_rows > chunk_tr * QMX_TILE_ROWS) sub_rows = chunk_tr * QMX_TILE_ROWS;
+
+        size_t d_bytes = (size_t)chunk_tiles * pj->tile_bytes;
+        uint64_t d_pos = pj->pay_base + w->data_offset + (uint64_t)tile_idx * (uint64_t)pj->tile_bytes;
+        const float *chunk_scales = NULL;
+        int ok = 1;
+
+        if (pj->base_scales != NULL) {
+            if (model->reader.read(model->reader.ctx, d_pos, my_data, d_bytes) != 0) {
+                ok = 0;
+            } else {
+                local_reads += 1u;
+                local_bytes += (uint64_t)d_bytes;
+                chunk_scales = (const float *)((const uint8_t *)pj->base_scales + (size_t)tile_idx * pj->sc_tile_bytes);
+            }
+        } else {
+            size_t s_bytes = (size_t)chunk_tiles * pj->sc_tile_bytes;
+            uint64_t s_pos = pj->pay_base + w->scales_offset + (uint64_t)tile_idx * (uint64_t)pj->sc_tile_bytes;
+            if (!my_scales ||
+                model->reader.read(model->reader.ctx, s_pos, my_scales, s_bytes) != 0 ||
+                model->reader.read(model->reader.ctx, d_pos, my_data, d_bytes) != 0) {
+                ok = 0;
+            } else {
+                local_reads += 2u;
+                local_bytes += (uint64_t)s_bytes + (uint64_t)d_bytes;
+                chunk_scales = (const float *)my_scales;
+            }
+        }
+
+        if (!ok) {
+            if (!pj->accumulate) {
+                for (int b = 0; b < pj->batch_size; b++) {
+                    memset(pj->dst_batch[b] + r_base, 0, (size_t)sub_rows * sizeof(float));
+                }
+            }
+            continue;
+        }
+
+        QmxTensor sub_w;
+        memset(&sub_w, 0, sizeof(sub_w));
+        sub_w.data       = my_data;
+        sub_w.scales     = chunk_scales;
+        sub_w.rows       = sub_rows;
+        sub_w.cols       = pj->orig_cols;
+        sub_w.quant_type = w->quant_type;
+        sub_w.tile_rows  = QMX_TILE_ROWS;
+
+        float *chunk_dst[QMX_PREFILL_MAX_BATCH];
+        for (int b = 0; b < pj->batch_size; b++) chunk_dst[b] = pj->dst_batch[b] + r_base;
+
+        if (use_batch) {
+            ops->matmul_tiled_batch(chunk_dst, pj->xq_batch, pj->xq_eo_batch, pj->xsums_batch, pj->xscales_batch,
+                                    pj->batch_size, &sub_w, pj->accumulate);
+        } else {
+            for (int b = 0; b < pj->batch_size; b++) {
+                if (use_eo && pj->xq_eo_batch[b] != NULL && pj->xsums_batch[b] != NULL) {
+                    ops->matmul_tiled_eo(chunk_dst[b], pj->xq_batch[b], pj->xq_eo_batch[b],
+                                         pj->xsums_batch[b], pj->xscales_batch[b], &sub_w, pj->accumulate);
+                } else {
+                    ops->matmul_tiled(chunk_dst[b], pj->xq_batch[b], pj->xq16_batch[b],
+                                      pj->xscales_batch[b], &sub_w, pj->accumulate);
+                }
+            }
+        }
+    }
+
+    if (tid >= 0 && tid < 64) {
+        pj->th_reads[tid] = local_reads;
+        pj->th_bytes[tid] = local_bytes;
+    }
+}
+
+typedef struct {
     QmxModel    *model;
     QmxMatmulJob mm_job;
     int          cur_read_ok;
@@ -611,6 +737,79 @@ static void qmx_model_matmul_batch(QmxModel *model,
     }
 
     if (n_tc <= cap) {
+        if (model->reader_thread_safe && model->pool != NULL && model->num_threads >= 2 &&
+            model->reader.read != NULL && tile_bytes > 0u && n_tr >= 2u) {
+            int par_th = model->num_threads;
+            int pool_n = qmx_pool_size(model->pool);
+            if (par_th > pool_n) par_th = pool_n;
+            if (par_th > 64) par_th = 64;
+            if ((uint32_t)par_th > n_tr) par_th = (int)n_tr;
+
+            size_t data_total_bytes = (size_t)s->stream_tile_cap * 512u;
+            size_t scales_total_bytes = (size_t)s->stream_tile_cap * 32u;
+            size_t data_stride = 0u;
+            size_t scales_stride = 0u;
+            uint32_t tiles_per_th = 0u;
+
+            while (par_th >= 2) {
+                data_stride = (data_total_bytes / (size_t)par_th) & ~(size_t)(QMX_CACHE_ALIGN - 1u);
+                uint32_t t_cap = (uint32_t)(data_stride / tile_bytes);
+                if (base_scales == NULL) {
+                    scales_stride = (scales_total_bytes / (size_t)par_th) & ~(size_t)(QMX_CACHE_ALIGN - 1u);
+                    uint32_t s_cap = (sc_tile_bytes > 0u) ? (uint32_t)(scales_stride / sc_tile_bytes) : 0u;
+                    if (s_cap < t_cap) t_cap = s_cap;
+                }
+                if (t_cap >= n_tc) {
+                    tiles_per_th = t_cap;
+                    break;
+                }
+                par_th--;
+            }
+
+            if (par_th >= 2 && tiles_per_th >= n_tc) {
+                uint32_t max_tr = tiles_per_th / n_tc;
+                uint32_t bal_tr = (n_tr + (uint32_t)par_th - 1u) / (uint32_t)par_th;
+                if (bal_tr < 1u) bal_tr = 1u;
+                uint32_t chunk_tr = (max_tr < bal_tr) ? max_tr : bal_tr;
+                if (chunk_tr < 1u) chunk_tr = 1u;
+
+                QmxStreamParJob pj;
+                memset(&pj, 0, sizeof(pj));
+                pj.model         = model;
+                pj.ops           = ops;
+                pj.w             = w;
+                pj.base_scales   = base_scales;
+                pj.dst_batch     = dst_batch;
+                pj.xq_batch      = xq_batch;
+                pj.xq16_batch    = xq16_batch;
+                pj.xq_eo_batch   = xq_eo_batch;
+                pj.xsums_batch   = xsums_batch;
+                pj.xscales_batch = xscales_batch;
+                pj.batch_size    = batch_size;
+                pj.accumulate    = accumulate;
+                pj.pay_base      = pay_base;
+                pj.orig_rows     = orig_rows;
+                pj.orig_cols     = orig_cols;
+                pj.n_tr          = n_tr;
+                pj.n_tc          = n_tc;
+                pj.tile_bytes    = tile_bytes;
+                pj.sc_tile_bytes = sc_tile_bytes;
+                pj.chunk_tr      = chunk_tr;
+                pj.data_base     = s->stream_data_buf;
+                pj.data_stride   = data_stride;
+                pj.scales_base   = (base_scales == NULL) ? (uint8_t *)s->stream_scales_buf : NULL;
+                pj.scales_stride = scales_stride;
+                pj.next_tr       = 0u;
+
+                qmx_pool_run(model->pool, par_th, exec_stream_parallel_job, &pj);
+                for (int t = 0; t < par_th; t++) {
+                    model->disk_reads      += pj.th_reads[t];
+                    model->disk_bytes_read += pj.th_bytes[t];
+                }
+                return;
+            }
+        }
+
         uint32_t rows_per_chunk = cap / n_tc;
         if (rows_per_chunk == 0u) rows_per_chunk = 1u;
 

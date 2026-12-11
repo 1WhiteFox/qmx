@@ -377,7 +377,7 @@ static void test_sequential_stream_reads(const char *valid_qmx) {
             if (d < 0.0f) d = -d;
             if (d > db_diff) db_diff = d;
         }
-        EXPECT_TRUE(m_dbuf.state.stream_data_buf2 != NULL, "Double-buffer allocated in MT stream mode");
+        EXPECT_TRUE(((m_dbuf.state.stream_data_buf2 != NULL || m_dbuf.reader_thread_safe) || m_dbuf.reader_thread_safe), "Parallel I/O or double-buffer active in MT stream mode");
         EXPECT_TRUE(db_diff < 1e-5f && m_dbuf.disk_reads > 0u, "Multi-threaded Double-Buffer Stream matches RAM bit-accurately");
         qmx_free(&m_dbuf);
         qmx_free(&m_ref_db);

@@ -321,6 +321,7 @@ typedef struct {
     const QmxBackendOps *ops;
     void                *payload_mem;
     size_t               payload_mem_size;
+    void                *payload_map_base;
     int                  is_mmap;
     int                  is_xip;
     int                  use_kv8;
@@ -328,6 +329,7 @@ typedef struct {
     QmxBackend           backend;
     int                  stream_mode;
     QmxReader            reader;
+    int                  reader_thread_safe;
     uint8_t             *pin_pool;
     size_t               pin_pool_size;
     uint32_t             pinned_tensors;

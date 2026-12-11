@@ -132,7 +132,7 @@ win64:
     mkdir -p build/win64 && \
     for s in $(CORE_SRCS); do \
       base=$$(basename $$s .c); \
-      $(WIN64_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -c $$s -o build/win64/$$base.o || exit 1; \
+      $(WIN64_CC) $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -c $$s -o build/win64/$$base.o || exit 1; \
     done && \
     for s in $(KERNEL_SRCS); do \
       base=$$(basename $$s .c); \

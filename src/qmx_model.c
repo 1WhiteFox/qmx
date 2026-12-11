@@ -16,13 +16,37 @@
 #endif
 #include <string.h>
 
+#if !defined(QMX_NO_STDIO) && (defined(__unix__) || defined(__APPLE__))
+    #define QMX_HAS_PREAD 1
+    #include <fcntl.h>
+    #include <unistd.h>
+    #include <errno.h>
+#else
+    #define QMX_HAS_PREAD 0
+#endif
+
+#if !defined(QMX_NO_STDIO) && defined(_WIN32)
+    #define QMX_HAS_WIN32_PREAD 1
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+    #define QMX_WIN32_EV_POOL 32
+#else
+    #define QMX_HAS_WIN32_PREAD 0
+#endif
+
 #if defined(QMX_USE_MMAP) && !defined(QMX_NO_MMAP) && !defined(QMX_NO_STDIO) && (defined(__unix__) || defined(__APPLE__))
     #define QMX_HAS_MMAP 1
     #include <sys/mman.h>
-    #include <fcntl.h>
-    #include <unistd.h>
 #else
     #define QMX_HAS_MMAP 0
+#endif
+
+#if defined(QMX_USE_MMAP) && !defined(QMX_NO_MMAP) && !defined(QMX_NO_STDIO) && defined(_WIN32)
+    #define QMX_HAS_WIN32_MMAP 1
+#else
+    #define QMX_HAS_WIN32_MMAP 0
 #endif
 
 #define QMX_DESC_BATCH 16u
@@ -71,6 +95,7 @@ typedef struct {
     uint32_t  emb_cache_cap;
     int       pin_all_scales_in_arena;
     int       use_double_buf;
+    int       use_parallel_io;
     size_t    stream_extra_bytes;
 } QmxLayoutPlan;
 
@@ -844,7 +869,8 @@ static int qmx_plan_stream(QmxLayoutPlan *plan, int want_stream, size_t max_ram_
     int pin_all_scales_in_arena = 0;
     int use_double_buf = 0;
 #if defined(QMX_ENABLE_THREADS) && !defined(QMX_NO_THREADS) && !defined(QMX_NO_MALLOC)
-    if (want_stream && !is_external && (max_ram_bytes == 0u || max_ram_bytes >= 16u * 1024u * 1024u)) {
+    if (want_stream && !is_external && !plan->use_parallel_io &&
+        (max_ram_bytes == 0u || max_ram_bytes >= 16u * 1024u * 1024u)) {
         use_double_buf = 1;
     }
 #else
@@ -871,7 +897,7 @@ static int qmx_plan_stream(QmxLayoutPlan *plan, int want_stream, size_t max_ram_
             if (dyn_cap > plan->max_matrix_tiles) dyn_cap = plan->max_matrix_tiles;
             if (dyn_cap > stream_tile_cap) stream_tile_cap = dyn_cap;
         } else if (max_ram_bytes == 0u) {
-            uint32_t big_cap = use_double_buf ? 8192u : 16384u;
+            uint32_t big_cap = 16384u;
             if (plan->payload_size_64 >= 64ULL * 1024ULL * 1024ULL) {
                 stream_tile_cap = (plan->max_matrix_tiles < big_cap) ? plan->max_matrix_tiles : big_cap;
             } else if (plan->max_matrix_tiles < stream_tile_cap) {
@@ -886,6 +912,10 @@ static int qmx_plan_stream(QmxLayoutPlan *plan, int want_stream, size_t max_ram_
 
     if (pin_all_scales_in_arena && max_ram_bytes > 0u &&
         plan->all_scales_bytes64 > (uint64_t)(max_ram_bytes / 2u)) {
+        pin_all_scales_in_arena = 0;
+    }
+    if (pin_all_scales_in_arena && max_ram_bytes == 0u &&
+        plan->all_scales_bytes64 > 32ULL * 1024ULL * 1024ULL) {
         pin_all_scales_in_arena = 0;
     }
     if (pin_all_scales_in_arena && sizeof(size_t) < 8u && plan->all_scales_bytes64 > 0x10000000ULL) {
@@ -1015,7 +1045,7 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
             (plan.payload_size_64 + (uint64_t)plan.base_arena_bytes > (uint64_t)p.max_ram_bytes)) {
             want_stream = 1;
         }
-#if QMX_HAS_MMAP || !defined(QMX_NO_MALLOC)
+#if QMX_HAS_MMAP || QMX_HAS_WIN32_MMAP || !defined(QMX_NO_MALLOC)
         int fits_va = (sizeof(size_t) >= 8u) || (plan.payload_size_64 <= 0x40000000ULL);
         if (!want_stream && fits_va) {
 #if QMX_HAS_MMAP
@@ -1030,9 +1060,43 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
 #if defined(POSIX_MADV_WILLNEED)
                         (void)posix_madvise(mapped, (size_t)plan.payload_size_64, POSIX_MADV_WILLNEED);
 #endif
+                        model->payload_map_base = mapped;
                         model->payload_mem = mapped;
                         model->payload_mem_size = (size_t)plan.payload_size_64;
                         model->is_mmap = 1;
+                    }
+                }
+            }
+#elif QMX_HAS_WIN32_MMAP
+            if (src->mmap_path != NULL && plan.payload_size_64 > 0u) {
+                uint64_t abs_pay_off = src->mmap_base_offset + plan.payload_offset_64;
+                SYSTEM_INFO si;
+                GetSystemInfo(&si);
+                uint64_t gran = (si.dwAllocationGranularity > 0u) ? (uint64_t)si.dwAllocationGranularity : 65536ULL;
+                uint64_t map_off = (abs_pay_off / gran) * gran;
+                uint64_t delta   = abs_pay_off - map_off;
+                uint64_t map_len64 = delta + plan.payload_size_64;
+                if (abs_pay_off >= src->mmap_base_offset &&
+                    map_len64 >= plan.payload_size_64 &&
+                    (sizeof(size_t) >= 8u || map_len64 <= 0x7FFFFFFFULL)) {
+                    HANDLE hf = CreateFileA(src->mmap_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        HANDLE hm = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+                        if (hm != NULL) {
+                            void *mapped = MapViewOfFile(hm, FILE_MAP_READ,
+                                                         (DWORD)(map_off >> 32),
+                                                         (DWORD)(map_off & 0xFFFFFFFFULL),
+                                                         (SIZE_T)map_len64);
+                            CloseHandle(hm);
+                            if (mapped != NULL) {
+                                model->payload_map_base = mapped;
+                                model->payload_mem      = (uint8_t *)mapped + (size_t)delta;
+                                model->payload_mem_size = (size_t)plan.payload_size_64;
+                                model->is_mmap          = 1;
+                            }
+                        }
+                        CloseHandle(hf);
                     }
                 }
             }
@@ -1062,6 +1126,7 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     }
 
     model->stream_mode = want_stream;
+    plan.use_parallel_io = (src->mmap_path != NULL && (QMX_HAS_PREAD || QMX_HAS_WIN32_PREAD)) ? 1 : 0;
     if (qmx_plan_stream(&plan, want_stream, p.max_ram_bytes, p.arena_buf != NULL) != 0) { qmx_free(model); return -1; }
 
     if (model->stream_mode) {
@@ -1492,14 +1557,113 @@ typedef struct {
     uint64_t size;
     uint64_t cur_pos;
     int      pos_valid;
+    int      has_native_io;
+#if QMX_HAS_PREAD
+    int      fd;
+#elif QMX_HAS_WIN32_PREAD
+    HANDLE   hfile;
+    HANDLE   ev_pool[QMX_WIN32_EV_POOL];
+    volatile LONG ev_mask;
+#endif
 } QmxFileReaderCtx;
+
+#if QMX_HAS_WIN32_PREAD
+static int qmx_win32_acquire_ev(QmxFileReaderCtx *fc, HANDLE *out_ev) {
+    for (int tries = 0; tries < 64; tries++) {
+        LONG old_m = InterlockedCompareExchange(&fc->ev_mask, 0, 0);
+        uint32_t avail = ~(uint32_t)old_m;
+        if (avail == 0u) break;
+        int idx = 0;
+        while (idx < QMX_WIN32_EV_POOL && ((avail >> idx) & 1u) == 0u) idx++;
+        if (idx < QMX_WIN32_EV_POOL) {
+            LONG new_m = (LONG)((uint32_t)old_m | (1u << idx));
+            if (InterlockedCompareExchange(&fc->ev_mask, new_m, old_m) == old_m) {
+                *out_ev = fc->ev_pool[idx];
+                return idx;
+            }
+        }
+    }
+    return -1;
+}
+
+static void qmx_win32_release_ev(QmxFileReaderCtx *fc, int idx) {
+    uint32_t bit = 1u << idx;
+    for (;;) {
+        LONG old_m = InterlockedCompareExchange(&fc->ev_mask, 0, 0);
+        LONG new_m = (LONG)((uint32_t)old_m & ~bit);
+        if (InterlockedCompareExchange(&fc->ev_mask, new_m, old_m) == old_m) break;
+    }
+}
+#endif
 
 static int qmx_file_reader_read(void *ctx, uint64_t offset, void *dst, size_t size) {
     QmxFileReaderCtx *fc = (QmxFileReaderCtx *)ctx;
-    if (!fc || !fc->fp) return -1;
+    if (!fc) return -1;
     if (!qmx_range_valid64(offset, (uint64_t)size, fc->size)) return -1;
     if (size == 0u) return 0;
     uint64_t abs_off = fc->base_offset + offset;
+
+#if QMX_HAS_PREAD
+    if (fc->has_native_io) {
+        uint8_t *out_p = (uint8_t *)dst;
+        size_t rem = size;
+        uint64_t cur = abs_off;
+        while (rem > 0u) {
+            ssize_t got = pread(fc->fd, out_p, rem, (off_t)cur);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (got == 0) return -1;
+            out_p += (size_t)got;
+            cur   += (uint64_t)got;
+            rem   -= (size_t)got;
+        }
+        return 0;
+    }
+#elif QMX_HAS_WIN32_PREAD
+    if (fc->has_native_io) {
+        HANDLE ev = NULL;
+        int ev_idx = qmx_win32_acquire_ev(fc, &ev);
+        int temp_ev = 0;
+        if (ev_idx < 0) {
+            ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            if (!ev) return -1;
+            temp_ev = 1;
+        }
+        uint8_t *out_p = (uint8_t *)dst;
+        size_t rem = size;
+        uint64_t cur = abs_off;
+        int rc = 0;
+        while (rem > 0u) {
+            DWORD want = (rem > 0x40000000u) ? (DWORD)0x40000000u : (DWORD)rem;
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset     = (DWORD)(cur & 0xFFFFFFFFULL);
+            ov.OffsetHigh = (DWORD)(cur >> 32);
+            ov.hEvent     = ev;
+            DWORD nread = 0;
+            BOOL ok = ReadFile(fc->hfile, out_p, want, &nread, &ov);
+            if (!ok) {
+                if (GetLastError() == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(fc->hfile, &ov, &nread, TRUE);
+                }
+            }
+            if (!ok || nread == 0u) {
+                rc = -1;
+                break;
+            }
+            out_p += (size_t)nread;
+            cur   += (uint64_t)nread;
+            rem   -= (size_t)nread;
+        }
+        if (temp_ev) CloseHandle(ev);
+        else qmx_win32_release_ev(fc, ev_idx);
+        return rc;
+    }
+#endif
+
+    if (!fc->fp) return -1;
     if (!fc->pos_valid || fc->cur_pos != abs_off) {
         if (qmx_fseek64(fc->fp, (int64_t)abs_off, SEEK_SET) != 0) {
             fc->pos_valid = 0;
@@ -1519,6 +1683,27 @@ static int qmx_file_reader_read(void *ctx, uint64_t offset, void *dst, size_t si
 static void qmx_file_reader_close(void *ctx) {
     QmxFileReaderCtx *fc = (QmxFileReaderCtx *)ctx;
     if (!fc) return;
+#if QMX_HAS_PREAD
+    if (fc->has_native_io && fc->fd >= 0) {
+        close(fc->fd);
+        fc->fd = -1;
+        fc->has_native_io = 0;
+    }
+#elif QMX_HAS_WIN32_PREAD
+    if (fc->has_native_io) {
+        if (fc->hfile && fc->hfile != INVALID_HANDLE_VALUE) {
+            CloseHandle(fc->hfile);
+            fc->hfile = INVALID_HANDLE_VALUE;
+        }
+        for (int i = 0; i < QMX_WIN32_EV_POOL; i++) {
+            if (fc->ev_pool[i]) {
+                CloseHandle(fc->ev_pool[i]);
+                fc->ev_pool[i] = NULL;
+            }
+        }
+        fc->has_native_io = 0;
+    }
+#endif
     if (fc->fp) fclose(fc->fp);
 #ifndef QMX_NO_MALLOC
     free(fc);
@@ -1617,14 +1802,66 @@ int qmx_load_ex(QmxModel *model, const char *path, uint64_t base_offset, uint64_
         src.reader.close(src.reader.ctx);
     }
 
-    if (rc == 0 && model->stream_mode && model->state.stream_tile_cap >= 2048u && init_vbuf < 1048576u) {
-        FILE *f2 = fopen(path, "rb");
-        if (f2) {
-            setvbuf(f2, NULL, _IOFBF, 1048576u);
-            QmxFileReaderCtx *active_fc = (QmxFileReaderCtx *)model->reader.ctx;
-            fclose(active_fc->fp);
-            active_fc->fp = f2;
-            active_fc->pos_valid = 0;
+    if (rc == 0 && model->stream_mode && model->reader.read == qmx_file_reader_read && model->reader.ctx != NULL) {
+        QmxFileReaderCtx *active_fc = (QmxFileReaderCtx *)model->reader.ctx;
+        int upgraded = 0;
+#if QMX_HAS_PREAD
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+#if defined(POSIX_FADV_SEQUENTIAL) && !defined(__APPLE__)
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+            active_fc->fd = fd;
+            active_fc->has_native_io = 1;
+            if (active_fc->fp) {
+                fclose(active_fc->fp);
+                active_fc->fp = NULL;
+            }
+            model->reader_thread_safe = 1;
+            upgraded = 1;
+        }
+#elif QMX_HAS_WIN32_PREAD
+        HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
+                                NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            int ev_ok = 1;
+            for (int ei = 0; ei < QMX_WIN32_EV_POOL; ei++) {
+                active_fc->ev_pool[ei] = CreateEventA(NULL, TRUE, FALSE, NULL);
+                if (!active_fc->ev_pool[ei]) {
+                    ev_ok = 0;
+                    break;
+                }
+            }
+            if (ev_ok) {
+                active_fc->hfile = hf;
+                active_fc->ev_mask = 0;
+                active_fc->has_native_io = 1;
+                if (active_fc->fp) {
+                    fclose(active_fc->fp);
+                    active_fc->fp = NULL;
+                }
+                model->reader_thread_safe = 1;
+                upgraded = 1;
+            } else {
+                for (int ei = 0; ei < QMX_WIN32_EV_POOL; ei++) {
+                    if (active_fc->ev_pool[ei]) {
+                        CloseHandle(active_fc->ev_pool[ei]);
+                        active_fc->ev_pool[ei] = NULL;
+                    }
+                }
+                CloseHandle(hf);
+            }
+        }
+#endif
+        if (!upgraded && model->state.stream_tile_cap >= 2048u && init_vbuf < 1048576u) {
+            FILE *f2 = fopen(path, "rb");
+            if (f2) {
+                setvbuf(f2, NULL, _IOFBF, 1048576u);
+                if (active_fc->fp) fclose(active_fc->fp);
+                active_fc->fp = f2;
+                active_fc->pos_valid = 0;
+            }
         }
     }
     return rc;
@@ -1784,8 +2021,13 @@ void qmx_free(QmxModel *model) {
     }
     memset(&model->reader, 0, sizeof(model->reader));
     if (model->payload_mem && !model->is_xip) {
-#if QMX_HAS_MMAP
-        if (model->is_mmap) munmap(model->payload_mem, model->payload_mem_size);
+#if QMX_HAS_WIN32_MMAP
+        if (model->is_mmap) UnmapViewOfFile(model->payload_map_base ? model->payload_map_base : model->payload_mem);
+#ifndef QMX_NO_MALLOC
+        else free(model->payload_mem);
+#endif
+#elif QMX_HAS_MMAP
+        if (model->is_mmap) munmap(model->payload_map_base ? model->payload_map_base : model->payload_mem, model->payload_mem_size);
 #ifndef QMX_NO_MALLOC
         else free(model->payload_mem);
 #endif
@@ -1794,4 +2036,5 @@ void qmx_free(QmxModel *model) {
 #endif
     }
     model->payload_mem = NULL;
+    model->payload_map_base = NULL;
 }

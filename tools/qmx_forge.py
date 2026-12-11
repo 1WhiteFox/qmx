@@ -153,7 +153,7 @@ def prepare_retro_dist(dist_dir: str, exe_path: str, qmx_path: str, cfg_bytes: b
     with open(bat_bench, "w", encoding="ascii") as f:
         f.write("@ECHO OFF\r\n")
         f.write("CLS\r\n")
-        f.write("ECHO === QMX Runtime 1.4.0 Benchmark ===\r\n")
+        f.write("ECHO === QMX Runtime 1.4.1 Benchmark ===\r\n")
         f.write(f'{exe_name} -m {os.path.basename(qmx_path)} -p "Once upon a time" -n 128 -b auto\r\n')
         f.write("PAUSE\r\n")
 
