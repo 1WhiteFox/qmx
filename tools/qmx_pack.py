@@ -1291,20 +1291,54 @@ _GGUF_SCALAR_FMTS = {
     GGUF_VAL_FLOAT64: ("<d", 8, np.float64),
 }
 
-GGML_TYPE_F32  = 0
-GGML_TYPE_F16  = 1
-GGML_TYPE_Q4_0 = 2
-GGML_TYPE_Q4_1 = 3
-GGML_TYPE_Q8_0 = 8
-GGML_TYPE_BF16 = 30
+GGML_TYPE_F32    = 0
+GGML_TYPE_F16    = 1
+GGML_TYPE_Q4_0   = 2
+GGML_TYPE_Q4_1   = 3
+GGML_TYPE_Q5_0   = 6
+GGML_TYPE_Q5_1   = 7
+GGML_TYPE_Q8_0   = 8
+GGML_TYPE_Q2_K   = 10
+GGML_TYPE_Q3_K   = 11
+GGML_TYPE_Q4_K   = 12
+GGML_TYPE_Q5_K   = 13
+GGML_TYPE_Q6_K   = 14
+GGML_TYPE_Q8_K   = 15
+GGML_TYPE_IQ4_NL = 20
+GGML_TYPE_IQ4_XS = 23
+GGML_TYPE_BF16   = 30
 
 _GGML_TYPE_SPEC = {
-    GGML_TYPE_F32:  ("F32",  1,  4),
-    GGML_TYPE_F16:  ("F16",  1,  2),
-    GGML_TYPE_BF16: ("BF16", 1,  2),
-    GGML_TYPE_Q4_0: ("Q4_0", 32, 18),
-    GGML_TYPE_Q4_1: ("Q4_1", 32, 20),
-    GGML_TYPE_Q8_0: ("Q8_0", 32, 34),
+    GGML_TYPE_F32:    ("F32",    1,   4),
+    GGML_TYPE_F16:    ("F16",    1,   2),
+    GGML_TYPE_BF16:   ("BF16",   1,   2),
+    GGML_TYPE_Q4_0:   ("Q4_0",   32,  18),
+    GGML_TYPE_Q4_1:   ("Q4_1",   32,  20),
+    GGML_TYPE_Q5_0:   ("Q5_0",   32,  22),
+    GGML_TYPE_Q5_1:   ("Q5_1",   32,  24),
+    GGML_TYPE_Q8_0:   ("Q8_0",   32,  34),
+    GGML_TYPE_Q2_K:   ("Q2_K",   256, 84),
+    GGML_TYPE_Q3_K:   ("Q3_K",   256, 110),
+    GGML_TYPE_Q4_K:   ("Q4_K",   256, 144),
+    GGML_TYPE_Q5_K:   ("Q5_K",   256, 176),
+    GGML_TYPE_Q6_K:   ("Q6_K",   256, 210),
+    GGML_TYPE_Q8_K:   ("Q8_K",   256, 292),
+    GGML_TYPE_IQ4_NL: ("IQ4_NL", 32,  18),
+    GGML_TYPE_IQ4_XS: ("IQ4_XS", 256, 136),
+}
+
+_IQ4_NL_LUT = np.array(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
+    dtype=np.float32,
+)
+
+_GGML_TYPE_NAMES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1",
+    8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K",
+    14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
+    19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+    24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
+    30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
 }
 
 
@@ -1372,6 +1406,137 @@ def _ggml_dequantize(raw: bytes, ggml_type: int, shape: tuple) -> np.ndarray:
         hi = ((qs >> 4) & 0x0F).astype(np.float32)
         vals = np.concatenate((lo, hi), axis=1) * sc + mn
         return vals.reshape(shape)
+    if ggml_type == GGML_TYPE_Q5_0:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 22)
+        d = np.ascontiguousarray(blk[:, :2]).view(np.float16).astype(np.float32)
+        qh = np.ascontiguousarray(blk[:, 2:6]).view(np.uint32)
+        qs = blk[:, 6:22]
+        bits = np.arange(16, dtype=np.uint32).reshape(1, 16)
+        xh0 = (((qh >> bits) & 1) << 4).astype(np.int32)
+        xh1 = (((qh >> (bits + 16)) & 1) << 4).astype(np.int32)
+        lo = ((qs & 0x0F).astype(np.int32) | xh0) - 16
+        hi = (((qs >> 4) & 0x0F).astype(np.int32) | xh1) - 16
+        vals = np.concatenate((lo, hi), axis=1).astype(np.float32) * d
+        return vals.reshape(shape)
+    if ggml_type == GGML_TYPE_Q5_1:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 24)
+        d = np.ascontiguousarray(blk[:, :2]).view(np.float16).astype(np.float32)
+        mn = np.ascontiguousarray(blk[:, 2:4]).view(np.float16).astype(np.float32)
+        qh = np.ascontiguousarray(blk[:, 4:8]).view(np.uint32)
+        qs = blk[:, 8:24]
+        bits = np.arange(16, dtype=np.uint32).reshape(1, 16)
+        xh0 = (((qh >> bits) & 1) << 4).astype(np.int32)
+        xh1 = (((qh >> (bits + 16)) & 1) << 4).astype(np.int32)
+        lo = ((qs & 0x0F).astype(np.int32) | xh0).astype(np.float32)
+        hi = (((qs >> 4) & 0x0F).astype(np.int32) | xh1).astype(np.float32)
+        vals = np.concatenate((lo, hi), axis=1) * d + mn
+        return vals.reshape(shape)
+    if ggml_type == GGML_TYPE_Q2_K:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 84)
+        nb = blk.shape[0]
+        scales = blk[:, :16]
+        qs = blk[:, 16:80].reshape(nb, 2, 1, 32)
+        d = np.ascontiguousarray(blk[:, 80:82]).view(np.float16).astype(np.float32)
+        dmin = np.ascontiguousarray(blk[:, 82:84]).view(np.float16).astype(np.float32)
+        shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4, 1)
+        q = ((qs >> shifts) & 0x03).reshape(nb, 16, 16).astype(np.float32)
+        dl = (d * (scales & 0x0F).astype(np.float32))[:, :, None]
+        ml = (dmin * (scales >> 4).astype(np.float32))[:, :, None]
+        return (dl * q - ml).reshape(shape)
+    if ggml_type == GGML_TYPE_Q3_K:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 110)
+        nb = blk.shape[0]
+        hmask = blk[:, :32]
+        qs = blk[:, 32:96].reshape(nb, 2, 1, 32)
+        sc_raw = blk[:, 96:108]
+        d = np.ascontiguousarray(blk[:, 108:110]).view(np.float16).astype(np.float32)
+        s0 = (sc_raw[:, 0:4] & 0x0F) | ((sc_raw[:, 8:12] & 0x03) << 4)
+        s1 = (sc_raw[:, 4:8] & 0x0F) | (((sc_raw[:, 8:12] >> 2) & 0x03) << 4)
+        s2 = (sc_raw[:, 0:4] >> 4)   | (((sc_raw[:, 8:12] >> 4) & 0x03) << 4)
+        s3 = (sc_raw[:, 4:8] >> 4)   | (((sc_raw[:, 8:12] >> 6) & 0x03) << 4)
+        sc = np.concatenate((s0, s1, s2, s3), axis=1).astype(np.int32) - 32
+        shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4, 1)
+        q_low = ((qs >> shifts) & 0x03).reshape(nb, 16, 16).astype(np.int32)
+        h_bits = np.arange(8, dtype=np.uint8).reshape(1, 8, 1)
+        q_hi = (((hmask[:, None, :] >> h_bits) & 1).reshape(nb, 16, 16).astype(np.int32) << 2) - 4
+        q = (q_low + q_hi).astype(np.float32)
+        dl = (d * sc.astype(np.float32))[:, :, None]
+        return (dl * q).reshape(shape)
+    if ggml_type == GGML_TYPE_Q4_K:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 144)
+        nb = blk.shape[0]
+        d = np.ascontiguousarray(blk[:, 0:2]).view(np.float16).astype(np.float32)
+        dmin = np.ascontiguousarray(blk[:, 2:4]).view(np.float16).astype(np.float32)
+        sc_raw = blk[:, 4:16]
+        qs = blk[:, 16:144].reshape(nb, 4, 32)
+        sc_lo = sc_raw[:, 0:4] & 0x3F
+        mn_lo = sc_raw[:, 4:8] & 0x3F
+        sc_hi = (sc_raw[:, 8:12] & 0x0F) | ((sc_raw[:, 0:4] >> 6) << 4)
+        mn_hi = (sc_raw[:, 8:12] >> 4)   | ((sc_raw[:, 4:8] >> 6) << 4)
+        sc = np.concatenate((sc_lo, sc_hi), axis=1).astype(np.float32)
+        mn = np.concatenate((mn_lo, mn_hi), axis=1).astype(np.float32)
+        q = np.stack((qs & 0x0F, qs >> 4), axis=2).reshape(nb, 8, 32).astype(np.float32)
+        dl = (d * sc)[:, :, None]
+        ml = (dmin * mn)[:, :, None]
+        return (dl * q - ml).reshape(shape)
+    if ggml_type == GGML_TYPE_Q5_K:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 176)
+        nb = blk.shape[0]
+        d = np.ascontiguousarray(blk[:, 0:2]).view(np.float16).astype(np.float32)
+        dmin = np.ascontiguousarray(blk[:, 2:4]).view(np.float16).astype(np.float32)
+        sc_raw = blk[:, 4:16]
+        qh = blk[:, 16:48]
+        qs = blk[:, 48:176].reshape(nb, 4, 32)
+        sc_lo = sc_raw[:, 0:4] & 0x3F
+        mn_lo = sc_raw[:, 4:8] & 0x3F
+        sc_hi = (sc_raw[:, 8:12] & 0x0F) | ((sc_raw[:, 0:4] >> 6) << 4)
+        mn_hi = (sc_raw[:, 8:12] >> 4)   | ((sc_raw[:, 4:8] >> 6) << 4)
+        sc = np.concatenate((sc_lo, sc_hi), axis=1).astype(np.float32)
+        mn = np.concatenate((mn_lo, mn_hi), axis=1).astype(np.float32)
+        q_low = np.stack((qs & 0x0F, qs >> 4), axis=2).reshape(nb, 8, 32)
+        h_bits = np.arange(8, dtype=np.uint8).reshape(1, 8, 1)
+        q_hi = ((qh[:, None, :] >> h_bits) & 1) << 4
+        q = (q_low + q_hi).astype(np.float32)
+        dl = (d * sc)[:, :, None]
+        ml = (dmin * mn)[:, :, None]
+        return (dl * q - ml).reshape(shape)
+    if ggml_type == GGML_TYPE_Q6_K:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
+        nb = blk.shape[0]
+        ql = blk[:, :128].reshape(nb, 2, 64)
+        qh = blk[:, 128:192].reshape(nb, 2, 32)
+        sc = blk[:, 192:208].view(np.int8).astype(np.float32)
+        d = np.ascontiguousarray(blk[:, 208:210]).view(np.float16).astype(np.float32)
+        q1 = ((ql[:, :, 0:32]  & 0x0F) | (((qh >> 0) & 0x03) << 4)).astype(np.int32) - 32
+        q2 = ((ql[:, :, 32:64] & 0x0F) | (((qh >> 2) & 0x03) << 4)).astype(np.int32) - 32
+        q3 = ((ql[:, :, 0:32]  >> 4)   | (((qh >> 4) & 0x03) << 4)).astype(np.int32) - 32
+        q4 = ((ql[:, :, 32:64] >> 4)   | (((qh >> 6) & 0x03) << 4)).astype(np.int32) - 32
+        q = np.concatenate((q1, q2, q3, q4), axis=2).reshape(nb, 16, 16).astype(np.float32)
+        dl = (d * sc)[:, :, None]
+        return (dl * q).reshape(shape)
+    if ggml_type == GGML_TYPE_Q8_K:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 292)
+        d = np.ascontiguousarray(blk[:, :4]).view(np.float32)
+        qs = blk[:, 4:260].view(np.int8).astype(np.float32)
+        return (qs * d).reshape(shape)
+    if ggml_type == GGML_TYPE_IQ4_NL:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
+        d = np.ascontiguousarray(blk[:, :2]).view(np.float16).astype(np.float32)
+        qs = blk[:, 2:18]
+        vals = np.concatenate((_IQ4_NL_LUT[qs & 0x0F], _IQ4_NL_LUT[qs >> 4]), axis=1) * d
+        return vals.reshape(shape)
+    if ggml_type == GGML_TYPE_IQ4_XS:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 136)
+        nb = blk.shape[0]
+        d = np.ascontiguousarray(blk[:, 0:2]).view(np.float16).astype(np.float32)
+        sh = np.ascontiguousarray(blk[:, 2:4]).view(np.uint16)
+        sl = blk[:, 4:8]
+        qs = blk[:, 8:136].reshape(nb, 8, 16)
+        ls_l = np.stack((sl & 0x0F, sl >> 4), axis=2).reshape(nb, 8).astype(np.int32)
+        ls_h = (((sh >> (2 * np.arange(8, dtype=np.uint16).reshape(1, 8))) & 0x03) << 4).astype(np.int32)
+        dl = (d * ((ls_l | ls_h) - 32).astype(np.float32))[:, :, None]
+        vals = np.concatenate((_IQ4_NL_LUT[qs & 0x0F], _IQ4_NL_LUT[qs >> 4]), axis=2)
+        return (dl * vals).reshape(shape)
     raise ValueError(f"Unsupported GGML tensor type ID: {ggml_type}")
 
 
@@ -1423,9 +1588,12 @@ class NativeGGUF:
             return None
         ggml_type = info["type"]
         if ggml_type not in _GGML_TYPE_SPEC:
+            tname = _GGML_TYPE_NAMES.get(ggml_type, f"type_{ggml_type}")
             raise ValueError(
-                f"Unsupported GGUF tensor type {ggml_type} for '{name}' "
-                f"(supported: F32=0, F16=1, Q4_0=2, Q4_1=3, Q8_0=8, BF16=30)"
+                f"Unsupported GGUF tensor quantization '{tname}' (id={ggml_type}) in '{name}'. "
+                f"Ultra-low-bit codebook types (IQ1/IQ2/IQ3/TQ/MXFP4) are intentionally not re-quantized "
+                f"to avoid double quality loss. Please use BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M, IQ4_XS, "
+                f"or pack directly from HuggingFace SafeTensors (--hf)."
             )
         _, blk_elems, blk_bytes = _GGML_TYPE_SPEC[ggml_type]
         shape = info["shape"]
@@ -1485,7 +1653,7 @@ def build_tokenizer_from_gguf(meta: dict, vocab_size: int) -> bytes:
     eff_vocab = max(vocab_size, n_tok)
     for i, s in enumerate(tokens):
         str_to_id[s] = i
-        if bos_id < 0 and s in ("<s>", "<|begin_of_text|>", "<bos>", "<\uff5cbegin\u2581of\u2581sentence\uff5c>"):
+        if (bos_id < 0 or bos_id == eos_id) and s in ("<s>", "<|begin_of_text|>", "<bos>", "<\uff5cbegin\u2581of\u2581sentence\uff5c>"):
             bos_id = i
         elif eos_id < 0 and s in ("</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>", "<\uff5cend\u2581of\u2581sentence\uff5c>"):
             eos_id = i
@@ -1588,9 +1756,44 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
             return meta[f"llama.{suffix}"]
         return default
 
+    split_cnt = int(meta.get("split.count", 1) or 1)
+    if split_cnt > 1:
+        raise RuntimeError(
+            f"GGUF '{gguf_path}' is a multi-part split file (part "
+            f"{int(meta.get('split.no', 0) or 0) + 1}/{split_cnt}). "
+            f"Merge shards first with 'llama-gguf-split --merge' or pack directly from HuggingFace (--hf)."
+        )
+
+    gtype = str(meta.get("general.type", "")).lower()
+    if gtype == "mmproj" or "clip" in arch or "mmproj" in os.path.basename(gguf_path).lower():
+        raise RuntimeError(
+            f"GGUF '{gguf_path}' is a multimodal projector (mmproj/clip), not a standalone LLM cartridge."
+        )
+
     emb_shape = g.tensor_shape("token_embd.weight")
     if emb_shape is None or len(emb_shape) != 2:
+        if "mtp" in os.path.basename(gguf_path).lower() or any("mtp" in k for k in g.tensors):
+            raise RuntimeError(
+                f"GGUF '{gguf_path}' is an auxiliary MTP (Multi-Token Prediction) sidecar file, "
+                f"not a standalone LLM model."
+            )
         raise RuntimeError(f"GGUF '{gguf_path}' is missing 2D tensor 'token_embd.weight'")
+
+    unsupported = {}
+    for tname, tinfo in g.tensors.items():
+        if tname in ("token_embd.weight", "output.weight", "output_norm.weight", "output_norm.bias") or tname.startswith("blk."):
+            tid = tinfo["type"]
+            if tid not in _GGML_TYPE_SPEC:
+                label = _GGML_TYPE_NAMES.get(tid, f"id={tid}")
+                unsupported[label] = unsupported.get(label, 0) + 1
+    if unsupported:
+        summary = ", ".join(f"{k} ({v} tensors)" for k, v in sorted(unsupported.items()))
+        raise RuntimeError(
+            f"GGUF '{gguf_path}' uses unsupported tensor quantization(s): {summary}. "
+            f"Re-quantizing ultra-low-bit codebook types (IQ1/IQ2/IQ3/TQ/MXFP4) into QMX degrades quality. "
+            f"Recommended GGUF sources: BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M, Q3_K_M, Q2_K, IQ4_XS/NL "
+            f"(including Unsloth UD-Q4_K/Q5_K/Q6_K/Q8_K/IQ4_*), or pack directly with --hf."
+        )
 
     vocab_size = int(emb_shape[0])
     dim = int(mget("embedding_length", emb_shape[1]))
@@ -1598,7 +1801,15 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
     n_layers = int(mget("block_count", 0))
     n_heads = int(mget("attention.head_count", 0))
     n_kv_heads = int(mget("attention.head_count_kv", n_heads))
-    head_dim = int(mget("attention.key_length", dim // n_heads if n_heads > 0 else 0))
+    raw_key_len = mget("attention.key_length", None)
+    if raw_key_len is not None and int(raw_key_len) > 0:
+        head_dim = int(raw_key_len)
+    else:
+        qs0 = g.tensor_shape("blk.0.attn_q.weight")
+        if qs0 is not None and n_heads > 0 and (int(qs0[0]) % n_heads) == 0:
+            head_dim = int(qs0[0]) // n_heads
+        else:
+            head_dim = dim // n_heads if n_heads > 0 else 0
     rotary_dim = int(mget("rope.dimension_count", head_dim))
     if rotary_dim <= 0 or rotary_dim > head_dim:
         rotary_dim = head_dim
@@ -2258,7 +2469,7 @@ def inspect_qmx(path: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="QMX Forge v1.4.0-rc2: Package & Inspect .qmx v1.1 Cartridges")
+    parser = argparse.ArgumentParser(description="QMX Forge v1.4.0: Package & Inspect .qmx v1.1 Cartridges")
     parser.add_argument("--info", type=str, help="Inspect an existing .qmx cartridge")
     parser.add_argument("--hf", type=str, help="HuggingFace repo ID or local model directory")
     parser.add_argument("--gguf", type=str, help="Direct import from GGUF v2/v3 file (F32/F16/BF16/Q8_0/Q4_0/Q4_1)")

@@ -30,7 +30,7 @@ extern "C" {
 #define QMX_VERSION_1_0         0x0100u
 #define QMX_VERSION_1_1         0x0101u
 #define QMX_VERSION             QMX_VERSION_1_1
-#define QMX_RUNTIME_VERSION_STR "1.4.0-rc2"
+#define QMX_RUNTIME_VERSION_STR "1.4.0"
 
 #define QMX_CACHE_ALIGN         64u
 #define QMX_SECTOR_ALIGN        512u

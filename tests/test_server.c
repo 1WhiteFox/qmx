@@ -353,6 +353,47 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 9. GET /v1/runtime/config & POST /v1/runtime/reload (live settings + path traversal guard) */
+    {
+        char *rcfg = http_roundtrip(srv.bound_port,
+                                    "GET /v1/runtime/config HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                                    NULL);
+        EXPECT(rcfg != NULL && strstr(rcfg, "200 OK") != NULL &&
+               strstr(rcfg, "\"available_backends\":") != NULL &&
+               strstr(rcfg, "\"models\":") != NULL,
+               "GET /v1/runtime/config returns backends & models list");
+        free(rcfg);
+
+        const char *rbody = "{\"backend\":\"scalar\",\"threads\":1,\"ctx\":96,\"kv_type\":\"fp16\",\"stream\":false}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "POST /v1/runtime/reload HTTP/1.1\r\n"
+                 "Host: 127.0.0.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 strlen(rbody), rbody);
+        char *rrel = http_roundtrip(srv.bound_port, req, NULL);
+        EXPECT(rrel != NULL && strstr(rrel, "200 OK") != NULL &&
+               strstr(rrel, "\"ctx\":96") != NULL &&
+               strstr(rrel, "\"kv_type\":\"fp16\"") != NULL,
+               "POST /v1/runtime/reload applies ctx=96 & kv=fp16 live");
+        free(rrel);
+
+        const char *bad_body = "{\"model\":\"../secret.qmx\"}";
+        snprintf(req, sizeof(req),
+                 "POST /v1/runtime/reload HTTP/1.1\r\n"
+                 "Host: 127.0.0.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 strlen(bad_body), bad_body);
+        char *rbad = http_roundtrip(srv.bound_port, req, NULL);
+        EXPECT(rbad != NULL && strstr(rbad, "400 Bad Request") != NULL,
+               "POST /v1/runtime/reload blocks path traversal");
+        free(rbad);
+    }
+
     qmx_server_stop(&srv);
     pthread_join(th, NULL);
     qmx_server_free(&srv);

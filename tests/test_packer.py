@@ -344,12 +344,280 @@ def test_safetensors_fd_cleanup():
             pass
 
 
+def test_ggml_kquants_and_iq4_bit_exact():
+    rng = np.random.default_rng(1337)
+    lut = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+
+    def f16_f32(b2: bytes) -> float:
+        return float(np.frombuffer(b2, dtype=np.float16)[0])
+
+    def make_f16(v: float) -> bytes:
+        return np.float16(v).tobytes()
+
+    def get_scale_min_k4(j: int, sc: bytes):
+        if j < 4:
+            return sc[j] & 63, sc[j + 4] & 63
+        return (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4), (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)
+
+    # 1. Q5_0 (2 blocks = 64 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d_b = make_f16(rng.uniform(-0.5, 0.5))
+        qh_b = rng.integers(0, 256, size=4, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=16, dtype=np.uint8).tobytes()
+        raw += d_b + qh_b + qs_b
+        d = f16_f32(d_b)
+        qh = struct.unpack("<I", qh_b)[0]
+        blk = [0.0] * 32
+        for j in range(16):
+            xh0 = ((qh >> j) << 4) & 0x10
+            xh1 = (qh >> (j + 12)) & 0x10
+            blk[j] = (((qs_b[j] & 0x0F) | xh0) - 16) * d
+            blk[j + 16] = (((qs_b[j] >> 4) | xh1) - 16) * d
+        ref.extend(blk)
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q5_0, (2, 32))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-6), "Q5_0 mismatch"
+
+    # 2. Q5_1 (2 blocks = 64 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d_b = make_f16(rng.uniform(-0.5, 0.5))
+        m_b = make_f16(rng.uniform(-0.2, 0.2))
+        qh_b = rng.integers(0, 256, size=4, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=16, dtype=np.uint8).tobytes()
+        raw += d_b + m_b + qh_b + qs_b
+        d, m = f16_f32(d_b), f16_f32(m_b)
+        qh = struct.unpack("<I", qh_b)[0]
+        blk = [0.0] * 32
+        for j in range(16):
+            xh0 = ((qh >> j) << 4) & 0x10
+            xh1 = (qh >> (j + 12)) & 0x10
+            blk[j] = ((qs_b[j] & 0x0F) | xh0) * d + m
+            blk[j + 16] = ((qs_b[j] >> 4) | xh1) * d + m
+        ref.extend(blk)
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q5_1, (2, 32))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-6), "Q5_1 mismatch"
+
+    # 3. Q2_K (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        sc_b = rng.integers(0, 256, size=16, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=64, dtype=np.uint8).tobytes()
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        dm_b = make_f16(rng.uniform(0.01, 0.2))
+        raw += sc_b + qs_b + d_b + dm_b
+        d, dm = f16_f32(d_b), f16_f32(dm_b)
+        is_idx = 0
+        for n in range(0, 256, 128):
+            qoff = (n // 128) * 32
+            shift = 0
+            for _j in range(4):
+                sc = sc_b[is_idx]; is_idx += 1
+                dl, ml = d * (sc & 0xF), dm * (sc >> 4)
+                for l in range(16):
+                    ref.append(dl * ((qs_b[qoff + l] >> shift) & 3) - ml)
+                sc = sc_b[is_idx]; is_idx += 1
+                dl, ml = d * (sc & 0xF), dm * (sc >> 4)
+                for l in range(16):
+                    ref.append(dl * ((qs_b[qoff + l + 16] >> shift) & 3) - ml)
+                shift += 2
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q2_K, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "Q2_K mismatch"
+
+    # 4. Q3_K (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        hm_b = rng.integers(0, 256, size=32, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=64, dtype=np.uint8).tobytes()
+        sc_b = rng.integers(0, 256, size=12, dtype=np.uint8).tobytes()
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        raw += hm_b + qs_b + sc_b + d_b
+        d_all = f16_f32(d_b)
+        a0, a1, tmp = struct.unpack("<III", sc_b)
+        km1, km2 = 0x03030303, 0x0F0F0F0F
+        u2 = ((a0 >> 4) & km2) | (((tmp >> 4) & km1) << 4)
+        u3 = ((a1 >> 4) & km2) | (((tmp >> 6) & km1) << 4)
+        u0 = (a0 & km2) | (((tmp >> 0) & km1) << 4)
+        u1 = (a1 & km2) | (((tmp >> 2) & km1) << 4)
+        scales = struct.unpack("<16b", struct.pack("<IIII", u0, u1, u2, u3))
+        m_bit = 1
+        is_idx = 0
+        for n in range(0, 256, 128):
+            qoff = (n // 128) * 32
+            shift = 0
+            for _j in range(4):
+                dl = d_all * (scales[is_idx] - 32); is_idx += 1
+                for l in range(16):
+                    ref.append(dl * (((qs_b[qoff + l] >> shift) & 3) - (0 if (hm_b[l] & m_bit) else 4)))
+                dl = d_all * (scales[is_idx] - 32); is_idx += 1
+                for l in range(16):
+                    ref.append(dl * (((qs_b[qoff + l + 16] >> shift) & 3) - (0 if (hm_b[l + 16] & m_bit) else 4)))
+                shift += 2
+                m_bit <<= 1
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q3_K, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "Q3_K mismatch"
+
+    # 5. Q4_K (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        dm_b = make_f16(rng.uniform(0.01, 0.2))
+        sc_b = rng.integers(0, 256, size=12, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=128, dtype=np.uint8).tobytes()
+        raw += d_b + dm_b + sc_b + qs_b
+        d, dm = f16_f32(d_b), f16_f32(dm_b)
+        is_idx = 0
+        for j in range(0, 256, 64):
+            qoff = (j // 64) * 32
+            s1, m1 = get_scale_min_k4(is_idx, sc_b)
+            s2, m2 = get_scale_min_k4(is_idx + 1, sc_b)
+            d1, mn1 = d * s1, dm * m1
+            d2, mn2 = d * s2, dm * m2
+            for l in range(32):
+                ref.append(d1 * (qs_b[qoff + l] & 0xF) - mn1)
+            for l in range(32):
+                ref.append(d2 * (qs_b[qoff + l] >> 4) - mn2)
+            is_idx += 2
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q4_K, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "Q4_K mismatch"
+
+    # 6. Q5_K (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        dm_b = make_f16(rng.uniform(0.01, 0.2))
+        sc_b = rng.integers(0, 256, size=12, dtype=np.uint8).tobytes()
+        qh_b = rng.integers(0, 256, size=32, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=128, dtype=np.uint8).tobytes()
+        raw += d_b + dm_b + sc_b + qh_b + qs_b
+        d, dm = f16_f32(d_b), f16_f32(dm_b)
+        is_idx = 0
+        u1, u2 = 1, 2
+        for j in range(0, 256, 64):
+            qoff = (j // 64) * 32
+            s1, m1 = get_scale_min_k4(is_idx, sc_b)
+            s2, m2 = get_scale_min_k4(is_idx + 1, sc_b)
+            d1, mn1 = d * s1, dm * m1
+            d2, mn2 = d * s2, dm * m2
+            for l in range(32):
+                ref.append(d1 * ((qs_b[qoff + l] & 0xF) + (16 if (qh_b[l] & u1) else 0)) - mn1)
+            for l in range(32):
+                ref.append(d2 * ((qs_b[qoff + l] >> 4) + (16 if (qh_b[l] & u2) else 0)) - mn2)
+            is_idx += 2
+            u1 <<= 2
+            u2 <<= 2
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q5_K, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "Q5_K mismatch"
+
+    # 7. Q6_K (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        ql_b = rng.integers(0, 256, size=128, dtype=np.uint8).tobytes()
+        qh_b = rng.integers(0, 256, size=64, dtype=np.uint8).tobytes()
+        sc_b = rng.integers(-128, 128, size=16, dtype=np.int8).tobytes()
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        raw += ql_b + qh_b + sc_b + d_b
+        d = f16_f32(d_b)
+        sc = struct.unpack("<16b", sc_b)
+        blk = [0.0] * 256
+        for n in range(0, 256, 128):
+            c = n // 128
+            qlo, qho, sco = c * 64, c * 32, c * 8
+            for l in range(32):
+                is_off = l // 16
+                q1 = ((ql_b[qlo + l] & 0xF) | (((qh_b[qho + l] >> 0) & 3) << 4)) - 32
+                q2 = ((ql_b[qlo + l + 32] & 0xF) | (((qh_b[qho + l] >> 2) & 3) << 4)) - 32
+                q3 = ((ql_b[qlo + l] >> 4) | (((qh_b[qho + l] >> 4) & 3) << 4)) - 32
+                q4 = ((ql_b[qlo + l + 32] >> 4) | (((qh_b[qho + l] >> 6) & 3) << 4)) - 32
+                blk[n + l + 0] = d * sc[sco + is_off + 0] * q1
+                blk[n + l + 32] = d * sc[sco + is_off + 2] * q2
+                blk[n + l + 64] = d * sc[sco + is_off + 4] * q3
+                blk[n + l + 96] = d * sc[sco + is_off + 6] * q4
+        ref.extend(blk)
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q6_K, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "Q6_K mismatch"
+
+    # 8. Q8_K (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d = float(np.float32(rng.uniform(-0.3, 0.3)))
+        qs_arr = rng.integers(-128, 128, size=256, dtype=np.int8)
+        bsums = np.zeros(16, dtype=np.int16)
+        raw += struct.pack("<f", d) + qs_arr.tobytes() + bsums.tobytes()
+        ref.extend((qs_arr.astype(np.float32) * d).tolist())
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_Q8_K, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-6), "Q8_K mismatch"
+
+    # 9. IQ4_NL (2 blocks = 64 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        qs_b = rng.integers(0, 256, size=16, dtype=np.uint8).tobytes()
+        raw += d_b + qs_b
+        d = f16_f32(d_b)
+        blk = [0.0] * 32
+        for j in range(16):
+            blk[j] = d * lut[qs_b[j] & 0xF]
+            blk[j + 16] = d * lut[qs_b[j] >> 4]
+        ref.extend(blk)
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_IQ4_NL, (2, 32))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "IQ4_NL mismatch"
+
+    # 10. IQ4_XS (2 blocks = 512 elems)
+    raw = bytearray()
+    ref = []
+    for _ in range(2):
+        d_b = make_f16(rng.uniform(0.01, 0.2))
+        sh = int(rng.integers(0, 65536))
+        sl_b = rng.integers(0, 256, size=4, dtype=np.uint8).tobytes()
+        qs_b = rng.integers(0, 256, size=128, dtype=np.uint8).tobytes()
+        raw += d_b + struct.pack("<H", sh) + sl_b + qs_b
+        d = f16_f32(d_b)
+        for ib in range(8):
+            ls = ((sl_b[ib // 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)
+            dl = d * (ls - 32)
+            qoff = ib * 16
+            blk = [0.0] * 32
+            for j in range(16):
+                blk[j] = dl * lut[qs_b[qoff + j] & 0xF]
+                blk[j + 16] = dl * lut[qs_b[qoff + j] >> 4]
+            ref.extend(blk)
+    got = pack._ggml_dequantize(bytes(raw), pack.GGML_TYPE_IQ4_XS, (2, 256))
+    assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "IQ4_XS mismatch"
+
+
 def main():
     test_imatrix_weighted_error_reduction()
     test_imatrix_formats_and_aliases()
     test_gguf_import_all_types_and_e2e()
+    test_ggml_kquants_and_iq4_bit_exact()
+    # Pre-flight fallback check: unsupported IQ2_XXS tensor fails fast with clear hint
+    with tempfile.TemporaryDirectory() as td:
+        bad_gguf = os.path.join(td, "bad_iq2.gguf")
+        def _gstr(text: str) -> bytes:
+            b = text.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        with open(bad_gguf, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 1, 1))
+            f.write(_gstr("general.architecture") + struct.pack("<I", pack.GGUF_VAL_STRING) + _gstr("llama"))
+            f.write(_gstr("token_embd.weight") + struct.pack("<I2QIQ", 2, 256, 2, 16, 0))
+            f.write(b"\x00" * 64)
+        try:
+            pack.load_gguf(bad_gguf)
+            raise AssertionError("Expected RuntimeError for unsupported IQ2_XXS GGUF")
+        except RuntimeError as e:
+            assert "IQ2_XXS" in str(e) and "Q4_K_M" in str(e), f"Unexpected error message: {e}"
     test_safetensors_fd_cleanup()
-    print("[PASS] Packer imatrix + GGUF (F32/F16/BF16/Q8_0/Q4_0, imatrix.gguf, e2e CRC) tests passed!")
+    print("[PASS] Packer imatrix + GGUF (F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K..Q8_K/IQ4_NL/IQ4_XS, e2e CRC) tests passed!")
 
 
 if __name__ == "__main__":

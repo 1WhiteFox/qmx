@@ -52,7 +52,7 @@ Want to try qmx or benchmark your own hardware right away without touching a com
 
   * **Linux:** run ./start_webui.sh.
 
-* Open the **Diagnostics** tab -> click **Run Test** -> **Copy Report** and share your hardware results on GitHub Issues or Telegram. Real-world reports across diverse CPUs and OSes directly guide the final v1.4.0 Stable release.
+* Open the **Diagnostics** tab -> click **Run Test** -> **Copy Report** to verify numerical parity (`step0_checksum`) and measure Prefill/Decode speed on your CPU. Full GGUF import (`Q2_K`–`Q8_K`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, `IQ4_NL`/`IQ4_XS`, Unsloth `UD-*`) and DeepSeek-R1 `<think>` templates are built into `tools/qmx_pack.py`.
 
 ## Performance & Footprint Highlights
 
@@ -141,7 +141,7 @@ Link libqmx.a or drop the amalgamated dist/qmx.h + dist/qmx.c pair (generated vi
 
 ## What's Next
 
-v1.4.0-rc1 is currently undergoing real-hardware field testing ahead of the v1.4.0 Stable tag. The next major milestone is the companion repository **GPA (Graphics Parent Accelerator)** — a universal GPU/NPU engine plugged into QMX via Plugin ABI v1.1, scaling from legacy non-unified shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) all the way to Vulkan, ROCm, CUDA, and embedded ARM64 NPUs without adding a single graphics dependency to the QMX core.
+v1.4.0 Stable is out with full GGUF K-quant/IQ4 import, DeepSeek-R1 support, embedded Web UI, and native Windows/Linux release bundles. The next major milestone is the companion repository **GPA (Graphics Parent Accelerator)** — a universal GPU/NPU engine plugged into QMX via Plugin ABI v1.1, scaling from legacy non-unified shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) all the way to Vulkan, ROCm, CUDA, and embedded ARM64 NPUs without adding a single graphics dependency to the QMX core.
 
 ## Disclaimer & AI Disclosure
 
