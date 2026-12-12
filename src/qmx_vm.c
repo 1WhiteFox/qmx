@@ -24,6 +24,60 @@
     #define QMX_FLASH_BLOCK   64u
 #endif
 
+static inline uint32_t vm_layer_head_dim(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? (uint32_t)m->layer_cfg[l].head_dim : m->head_dim;
+}
+
+static inline uint32_t vm_layer_rotary_dim(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? (uint32_t)m->layer_cfg[l].rotary_dim : m->rotary_dim;
+}
+
+static inline uint32_t vm_layer_num_kv_heads(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? (uint32_t)m->layer_cfg[l].num_kv_heads : (uint32_t)m->header.num_kv_heads;
+}
+
+static inline uint32_t vm_layer_q_dim(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? m->layer_cfg[l].q_dim : m->q_dim;
+}
+
+static inline uint32_t vm_layer_kv_dim(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? m->layer_cfg[l].kv_dim : m->kv_dim;
+}
+
+static inline size_t vm_layer_kv_off(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? m->layer_cfg[l].kv_off
+                        : ((size_t)l * (size_t)m->header.max_seq_len * (size_t)m->kv_dim);
+}
+
+static inline size_t vm_layer_kv_scale_off(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? m->layer_cfg[l].kv_scale_off
+                        : ((size_t)l * (size_t)m->header.max_seq_len * (size_t)m->header.num_kv_heads);
+}
+
+static inline int vm_layer_is_kv_shared(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? (int)m->layer_cfg[l].is_kv_shared : 0;
+}
+
+static inline uint32_t vm_layer_rope_profile(const QmxModel *m, uint32_t l) {
+    return m->layer_cfg ? (uint32_t)m->layer_cfg[l].rope_profile_id : 0u;
+}
+
+static inline int vm_layer_rope_split_half(const QmxModel *m, uint32_t l, uint8_t inst_flags) {
+    if (m->layer_cfg) {
+        uint8_t rf = m->layer_cfg[l].rope_flags;
+        if ((rf & QMX_ROPE_PROF_SPLIT_HALF) != 0u) return 1;
+        if ((rf & QMX_ROPE_PROF_INTERLEAVED) != 0u) return 0;
+    }
+    return ((inst_flags & 1u) != 0u) || ((m->header.flags & QMX_FLAG_ROPE_SPLIT_HALF) != 0u);
+}
+
+static inline uint32_t vm_layer_swa_window(const QmxModel *m, uint32_t l) {
+    if (m->layer_cfg) return m->layer_cfg[l].swa_window;
+    if (m->sliding_window == 0u) return 0u;
+    if (m->swa_pattern >= 2u && (((l + 1u) % (uint32_t)m->swa_pattern) == 0u)) return 0u;
+    return m->sliding_window;
+}
+
 static int qmx_stream_read_bytes(QmxModel *model, uint64_t rel_off, void *dst, size_t len) {
     if (!model->reader.read) return -1;
     if (model->reader.read(model->reader.ctx, rel_off, dst, len) != 0) return -1;
@@ -1157,16 +1211,21 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
     int src_start = n_sink + shift;
 
     uint32_t n_layers = h->num_layers;
-    uint32_t n_kv_heads = h->num_kv_heads;
-    uint32_t head_size = model->head_dim;
-    uint32_t rotary_dim = model->rotary_dim;
-    uint32_t half_rot = rotary_dim / 2u;
-    uint32_t kv_dim = model->kv_dim;
-    int split_half = (h->flags & QMX_FLAG_ROPE_SPLIT_HALF) != 0;
+    uint32_t rope_stride = (model->max_rotary_dim > 0u ? model->max_rotary_dim : model->rotary_dim) / 2u;
+    uint32_t n_rp = model->num_rope_profiles ? (uint32_t)model->num_rope_profiles : 1u;
 
-    for (uint32_t idx = 0; idx < half_rot; idx++) {
-        float val = -(float)shift * s->rope_inv_freq[idx];
-        qmx_sincosf(val, &s->rope_sin[idx], &s->rope_cos[idx]);
+    for (uint32_t p = 0u; p < n_rp; p++) {
+        uint32_t p_rot = (model->has_rope_profiles && model->rope_profiles[p].rotary_dim > 0u)
+                       ? (uint32_t)model->rope_profiles[p].rotary_dim
+                       : model->rotary_dim;
+        uint32_t p_half = p_rot / 2u;
+        const float *inv_f = s->rope_inv_freq + (size_t)p * rope_stride;
+        float *p_sin = s->rope_sin + (size_t)p * rope_stride;
+        float *p_cos = s->rope_cos + (size_t)p * rope_stride;
+        for (uint32_t idx = 0u; idx < p_half; idx++) {
+            float val = -(float)shift * inv_f[idx];
+            qmx_sincosf(val, &p_sin[idx], &p_cos[idx]);
+        }
     }
 
 #if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
@@ -1185,9 +1244,19 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
             continue;
         }
 #endif
-        size_t loff = (size_t)l * h->max_seq_len * kv_dim;
+        if (vm_layer_is_kv_shared(model, l)) continue;
+        uint32_t n_kv_heads = vm_layer_num_kv_heads(model, l);
+        uint32_t head_size  = vm_layer_head_dim(model, l);
+        uint32_t rotary_dim = vm_layer_rotary_dim(model, l);
+        uint32_t kv_dim     = vm_layer_kv_dim(model, l);
+        int      split_half = vm_layer_rope_split_half(model, l, 0u);
+        uint32_t rp         = vm_layer_rope_profile(model, l);
+        const float *rcos   = s->rope_cos + (size_t)rp * rope_stride;
+        const float *rsin   = s->rope_sin + (size_t)rp * rope_stride;
+        size_t loff         = vm_layer_kv_off(model, l);
+
         if (model->kv_type == QMX_KV_Q8) {
-            size_t soff_base = (size_t)l * h->max_seq_len * n_kv_heads;
+            size_t soff_base = vm_layer_kv_scale_off(model, l);
             memmove(s->key_cache_q8 + loff + (size_t)n_sink * kv_dim,
                     s->key_cache_q8 + loff + (size_t)src_start * kv_dim,
                     (size_t)tail_keep * kv_dim * sizeof(int8_t));
@@ -1211,7 +1280,7 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
                         tmp_k[kh * head_size + i] = (float)k_q8[kh * head_size + i] * sc;
                     }
                 }
-                qmx_rope_apply_partial(tmp_k, NULL, s->rope_cos, s->rope_sin, kv_dim, 0, head_size, rotary_dim, split_half);
+                qmx_rope_apply_partial(tmp_k, NULL, rcos, rsin, kv_dim, 0, head_size, rotary_dim, split_half);
                 for (uint32_t kh = 0; kh < n_kv_heads; kh++) {
                     quantize_head_q8(tmp_k + kh * head_size, k_q8 + kh * head_size, &ks[kh], head_size);
                 }
@@ -1230,7 +1299,7 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
                 uint16_t *k_f16 = s->key_cache_f16 + loff + (size_t)t * kv_dim;
                 if (ops->f16_to_f32) ops->f16_to_f32(tmp_k, k_f16, kv_dim);
                 else qmx_f16_to_f32_scalar(tmp_k, k_f16, kv_dim);
-                qmx_rope_apply_partial(tmp_k, NULL, s->rope_cos, s->rope_sin, kv_dim, 0, head_size, rotary_dim, split_half);
+                qmx_rope_apply_partial(tmp_k, NULL, rcos, rsin, kv_dim, 0, head_size, rotary_dim, split_half);
                 if (ops->f32_to_f16) ops->f32_to_f16(k_f16, tmp_k, kv_dim);
                 else qmx_f32_to_f16_scalar(k_f16, tmp_k, kv_dim);
             }
@@ -1243,7 +1312,7 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
                     (size_t)tail_keep * kv_dim * sizeof(float));
             for (int t = n_sink; t < keep; t++) {
                 float *k_vec = s->key_cache + loff + (size_t)t * kv_dim;
-                qmx_rope_apply_partial(k_vec, NULL, s->rope_cos, s->rope_sin, kv_dim, 0, head_size, rotary_dim, split_half);
+                qmx_rope_apply_partial(k_vec, NULL, rcos, rsin, kv_dim, 0, head_size, rotary_dim, split_half);
             }
         }
     }
@@ -1303,11 +1372,12 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
     const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
 
     uint32_t n_heads = h->num_heads;
-    uint32_t n_kv_heads = h->num_kv_heads;
-    uint32_t head_size = model->head_dim;
-    uint32_t kv_dim = model->kv_dim;
+    uint32_t n_kv_heads = vm_layer_num_kv_heads(model, aj->layer_idx);
+    uint32_t head_size = vm_layer_head_dim(model, aj->layer_idx);
+    uint32_t kv_dim = vm_layer_kv_dim(model, aj->layer_idx);
     uint32_t kv_mul = n_heads / n_kv_heads;
-    size_t loff = (size_t)aj->layer_idx * h->max_seq_len * kv_dim;
+    size_t loff = vm_layer_kv_off(model, aj->layer_idx);
+    size_t soff_base = vm_layer_kv_scale_off(model, aj->layer_idx);
     float attn_cap = model->attn_softcap;
     float inv_cap = (attn_cap > 0.0f) ? (1.0f / attn_cap) : 0.0f;
     int t_start = aj->t_start;
@@ -1364,7 +1434,7 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 for (uint32_t k = 0; k < blen; k++) {
                     int t = tb + (int)k;
                     const int8_t *k8 = s->key_cache_q8 + loff + (size_t)t * kv_dim + kv_head_off;
-                    float k_sc = s->key_scales[((size_t)aj->layer_idx * h->max_seq_len + (size_t)t) * n_kv_heads + kv_h] * inv_sqrt_head;
+                    float k_sc = s->key_scales[soff_base + (size_t)t * n_kv_heads + kv_h] * inv_sqrt_head;
                     for (uint32_t g = 0; g < g_cnt; g++) {
                         const int8_t  *g_xq   = q_xq + g * q_stride;
                         const int16_t *g_xq16 = q_xq16 + g * q_stride;
@@ -1408,7 +1478,7 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 for (uint32_t k = 0; k < blen; k++) {
                     int t = tb + (int)k;
                     const int8_t *v8 = s->value_cache_q8 + loff + (size_t)t * kv_dim + kv_head_off;
-                    float v_sc = s->value_scales[((size_t)aj->layer_idx * h->max_seq_len + (size_t)t) * n_kv_heads + kv_h];
+                    float v_sc = s->value_scales[soff_base + (size_t)t * n_kv_heads + kv_h];
                     for (uint32_t i = 0; i < head_size; i++) v_f32[i] = (float)v8[i];
                     for (uint32_t g = 0; g < g_cnt; g++) {
                         ops->saxpy_f32(xbs[g], scores[g][k] * v_sc, v_f32, head_size);
@@ -1582,38 +1652,38 @@ static void run_causal_attention(QmxModel *model, uint32_t layer_idx, int pos,
     QmxRunState *s = &model->state;
     const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
     uint32_t n_heads = h->num_heads;
-    uint32_t n_kv_heads = h->num_kv_heads;
-    uint32_t head_size = model->head_dim;
-    uint32_t kv_dim = model->kv_dim;
-    size_t loff = (size_t)layer_idx * h->max_seq_len * kv_dim;
+    uint32_t n_kv_heads = vm_layer_num_kv_heads(model, layer_idx);
+    uint32_t head_size = vm_layer_head_dim(model, layer_idx);
+    uint32_t kv_dim = vm_layer_kv_dim(model, layer_idx);
+    size_t loff = vm_layer_kv_off(model, layer_idx);
+    size_t soff_base = vm_layer_kv_scale_off(model, layer_idx);
 
-    if (model->kv_type == QMX_KV_Q8) {
-        size_t soff = ((size_t)layer_idx * h->max_seq_len + (size_t)pos) * n_kv_heads;
-        int8_t *k_dst = s->key_cache_q8 + loff + (size_t)pos * kv_dim;
-        int8_t *v_dst = s->value_cache_q8 + loff + (size_t)pos * kv_dim;
-        for (uint32_t kh = 0; kh < n_kv_heads; kh++) {
-            quantize_head_q8(k_src + kh * head_size, k_dst + kh * head_size, &s->key_scales[soff + kh], head_size);
-            quantize_head_q8(v_src + kh * head_size, v_dst + kh * head_size, &s->value_scales[soff + kh], head_size);
-        }
-    } else if (model->kv_type == QMX_KV_FP16) {
-        uint16_t *k_dst = s->key_cache_f16 + loff + (size_t)pos * kv_dim;
-        uint16_t *v_dst = s->value_cache_f16 + loff + (size_t)pos * kv_dim;
-        if (ops->f32_to_f16) {
-            ops->f32_to_f16(k_dst, k_src, kv_dim);
-            ops->f32_to_f16(v_dst, v_src, kv_dim);
-        } else {
-            qmx_f32_to_f16_scalar(k_dst, k_src, kv_dim);
-            qmx_f32_to_f16_scalar(v_dst, v_src, kv_dim);
+    if (!vm_layer_is_kv_shared(model, layer_idx)) {
+        if (model->kv_type == QMX_KV_Q8) {
+            size_t soff = soff_base + (size_t)pos * n_kv_heads;
+            int8_t *k_dst = s->key_cache_q8 + loff + (size_t)pos * kv_dim;
+            int8_t *v_dst = s->value_cache_q8 + loff + (size_t)pos * kv_dim;
+            for (uint32_t kh = 0; kh < n_kv_heads; kh++) {
+                quantize_head_q8(k_src + kh * head_size, k_dst + kh * head_size, &s->key_scales[soff + kh], head_size);
+                quantize_head_q8(v_src + kh * head_size, v_dst + kh * head_size, &s->value_scales[soff + kh], head_size);
+            }
+        } else if (model->kv_type == QMX_KV_FP16) {
+            uint16_t *k_dst = s->key_cache_f16 + loff + (size_t)pos * kv_dim;
+            uint16_t *v_dst = s->value_cache_f16 + loff + (size_t)pos * kv_dim;
+            if (ops->f32_to_f16) {
+                ops->f32_to_f16(k_dst, k_src, kv_dim);
+                ops->f32_to_f16(v_dst, v_src, kv_dim);
+            } else {
+                qmx_f32_to_f16_scalar(k_dst, k_src, kv_dim);
+                qmx_f32_to_f16_scalar(v_dst, v_src, kv_dim);
+            }
         }
     }
 
-    int use_swa = (model->sliding_window > 0u);
-    if (use_swa && model->swa_pattern >= 2u && (((layer_idx + 1u) % (uint32_t)model->swa_pattern) == 0u)) {
-        use_swa = 0;
-    }
+    uint32_t swa_w = vm_layer_swa_window(model, layer_idx);
     int t_start = 0;
-    if (use_swa && pos >= (int)model->sliding_window) {
-        t_start = pos - (int)model->sliding_window + 1;
+    if (swa_w > 0u && pos >= (int)swa_w) {
+        t_start = pos - (int)swa_w + 1;
     }
     uint32_t att_len = (uint32_t)(pos - t_start + 1);
     uint32_t kv_mul = n_heads / n_kv_heads;
@@ -1646,12 +1716,12 @@ static void run_causal_attention(QmxModel *model, uint32_t layer_idx, int pos,
 
 static inline float *vm_resolve_slot(QmxModel *model, float *b_slots[][8], int b,
                                      uint16_t slot, uint32_t layer_idx, int p_b) {
-    if (model->kv_type == QMX_KV_FP32) {
+    if (model->kv_type == QMX_KV_FP32 && !vm_layer_is_kv_shared(model, layer_idx)) {
         if (slot == QMX_BUF_K) {
-            return model->state.key_cache + ((size_t)layer_idx * model->header.max_seq_len + (size_t)p_b) * model->kv_dim;
+            return model->state.key_cache + vm_layer_kv_off(model, layer_idx) + (size_t)p_b * vm_layer_kv_dim(model, layer_idx);
         }
         if (slot == QMX_BUF_V) {
-            return model->state.value_cache + ((size_t)layer_idx * model->header.max_seq_len + (size_t)p_b) * model->kv_dim;
+            return model->state.value_cache + vm_layer_kv_off(model, layer_idx) + (size_t)p_b * vm_layer_kv_dim(model, layer_idx);
         }
     }
     return b_slots[b][slot];
@@ -1984,12 +2054,8 @@ static void qmx_vm_exec_chunk(QmxModel *model,
     uint32_t dim = h->hidden_dim;
     uint32_t inter_dim = h->intermediate_dim;
     uint32_t n_layers = h->num_layers;
-    uint32_t head_size = model->head_dim;
-    uint32_t rotary_dim = model->rotary_dim;
-    uint32_t q_dim = model->q_dim;
-    uint32_t kv_dim = model->kv_dim;
+    uint32_t rope_stride = (model->max_rotary_dim > 0u ? model->max_rotary_dim : model->rotary_dim) / 2u;
     float eps = (h->rms_norm_eps > 1e-9f && h->rms_norm_eps < 1e-1f) ? h->rms_norm_eps : 1e-5f;
-    float inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
 
 #if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
     model->accel_hidden_on_device = 0u;
@@ -2044,6 +2110,11 @@ static void qmx_vm_exec_chunk(QmxModel *model,
         }
 
         const QmxTensor * const *layer_tensors = model->recipe_tensors + (size_t)l * h->recipe_count;
+        uint32_t head_size     = vm_layer_head_dim(model, l);
+        uint32_t rotary_dim    = vm_layer_rotary_dim(model, l);
+        uint32_t q_dim         = vm_layer_q_dim(model, l);
+        uint32_t kv_dim        = vm_layer_kv_dim(model, l);
+        float    inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
 
         for (uint32_t pc = 0; pc < h->recipe_count; pc++) {
             const QmxInstruction *inst = &model->recipe[pc];
@@ -2120,6 +2191,15 @@ static void qmx_vm_exec_chunk(QmxModel *model,
 
                 case QMX_OP_QUANT_ACT: {
                     uint32_t qcols = model->recipe_quant_cols[pc];
+                    if (model->layer_cfg != NULL) {
+                        for (uint32_t look = pc + 1u; look < h->recipe_count; look++) {
+                            uint8_t lop = model->recipe[look].op;
+                            if (lop == QMX_OP_MATMUL || lop == QMX_OP_MATMUL_ADD) {
+                                if (layer_tensors[look] != NULL) qcols = layer_tensors[look]->cols;
+                                break;
+                            }
+                        }
+                    }
                     for (int b = 0; b < B; b++) {
                         ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], qcols);
                         if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
@@ -2333,11 +2413,13 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
 
                 case QMX_OP_ROPE: {
-                    int split_half = ((inst->flags & 1u) != 0) || ((h->flags & QMX_FLAG_ROPE_SPLIT_HALF) != 0);
+                    int split_half = vm_layer_rope_split_half(model, l, inst->flags);
+                    uint32_t rp    = vm_layer_rope_profile(model, l);
+                    size_t r_off   = (size_t)rp * (size_t)rope_stride;
                     for (int b = 0; b < B; b++) {
                         float *q_ptr = vm_resolve_slot(model, b_slots, b, sb, l, base_pos + b);
                         float *k_ptr = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
-                        qmx_rope_apply_partial(q_ptr, k_ptr, b_cos[b], b_sin[b],
+                        qmx_rope_apply_partial(q_ptr, k_ptr, b_cos[b] + r_off, b_sin[b] + r_off,
                                                q_dim, kv_dim, head_size, rotary_dim, split_half);
                     }
                     break;
@@ -2529,11 +2611,21 @@ static float *qmx_forward_internal(QmxModel *model, int token, int pos, int comp
     if (token < 0 || (uint32_t)token >= h->vocab_size) token = 0;
     if (pos < 0 || (uint32_t)pos >= h->max_seq_len) pos = (int)h->max_seq_len - 1;
 
-    uint32_t half_rot = model->rotary_dim / 2u;
+    uint32_t rope_stride = (model->max_rotary_dim > 0u ? model->max_rotary_dim : model->rotary_dim) / 2u;
+    uint32_t n_rp = model->num_rope_profiles ? (uint32_t)model->num_rope_profiles : 1u;
     qmx_load_token_embedding(model, s->slots[QMX_BUF_X], token);
-    for (uint32_t idx = 0; idx < half_rot; idx++) {
-        float val = (float)pos * s->rope_inv_freq[idx];
-        qmx_sincosf(val, &s->rope_sin[idx], &s->rope_cos[idx]);
+    for (uint32_t p = 0u; p < n_rp; p++) {
+        uint32_t p_rot = (model->has_rope_profiles && model->rope_profiles[p].rotary_dim > 0u)
+                       ? (uint32_t)model->rope_profiles[p].rotary_dim
+                       : model->rotary_dim;
+        uint32_t p_half = p_rot / 2u;
+        const float *inv_f = s->rope_inv_freq + (size_t)p * rope_stride;
+        float *p_sin = s->rope_sin + (size_t)p * rope_stride;
+        float *p_cos = s->rope_cos + (size_t)p * rope_stride;
+        for (uint32_t idx = 0u; idx < p_half; idx++) {
+            float val = (float)pos * inv_f[idx];
+            qmx_sincosf(val, &p_sin[idx], &p_cos[idx]);
+        }
     }
 
     float   *b_slots[1][8];
@@ -2645,8 +2737,10 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
 #ifndef QMX_NO_MALLOC
     uint32_t dim = h->hidden_dim;
     uint32_t inter_dim = h->intermediate_dim;
-    uint32_t half_rot = model->rotary_dim / 2u;
-    uint32_t kv_dim = model->kv_dim;
+    uint32_t rope_stride = (model->max_rotary_dim > 0u ? model->max_rotary_dim : model->rotary_dim) / 2u;
+    uint32_t n_rp = model->num_rope_profiles ? (uint32_t)model->num_rope_profiles : 1u;
+    uint32_t half_rot = rope_stride * n_rp;
+    uint32_t kv_dim = (model->max_kv_dim > model->kv_dim) ? model->max_kv_dim : model->kv_dim;
     uint32_t att_buf_dim = model->att_buf_dim;
     uint32_t kv_slot_d = (kv_dim > dim) ? kv_dim : dim;
 
@@ -2787,9 +2881,18 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
             qmx_load_token_embedding(model, b_slots[b][QMX_BUF_X], tok);
 
             int p_b = base_pos + b;
-            for (uint32_t idx = 0; idx < half_rot; idx++) {
-                float val = (float)p_b * s->rope_inv_freq[idx];
-                qmx_sincosf(val, &b_sin[b][idx], &b_cos[b][idx]);
+            for (uint32_t p = 0u; p < n_rp; p++) {
+                uint32_t p_rot = (model->has_rope_profiles && model->rope_profiles[p].rotary_dim > 0u)
+                               ? (uint32_t)model->rope_profiles[p].rotary_dim
+                               : model->rotary_dim;
+                uint32_t p_half = p_rot / 2u;
+                const float *inv_f = s->rope_inv_freq + (size_t)p * rope_stride;
+                float *p_sin = b_sin[b] + (size_t)p * rope_stride;
+                float *p_cos = b_cos[b] + (size_t)p * rope_stride;
+                for (uint32_t idx = 0u; idx < p_half; idx++) {
+                    float val = (float)p_b * inv_f[idx];
+                    qmx_sincosf(val, &p_sin[idx], &p_cos[idx]);
+                }
             }
         }
 

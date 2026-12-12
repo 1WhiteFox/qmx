@@ -66,8 +66,17 @@ typedef struct {
     uint8_t         has_critical_ext;
     uint8_t         has_model_meta;
     QmxExtModelMeta model_meta;
-    uint8_t         has_moe;
-    QmxExtMoEConfig moe_cfg;
+    uint8_t           has_moe;
+    QmxExtMoEConfig   moe_cfg;
+    uint8_t           has_rope_profiles;
+    uint8_t           num_rope_profiles;
+    QmxExtRopeProfile rope_profiles[QMX_MAX_ROPE_PROFILES];
+    uint8_t           has_layer_desc;
+    uint64_t          layer_desc_off64;
+    uint32_t          max_head_dim;
+    uint32_t          max_rotary_dim;
+    uint32_t          max_kv_dim;
+    size_t            kv_cache_bytes;
     uint64_t  payload_offset_64;
     uint64_t  payload_size_64;
     uint32_t  orig_max_seq_len;
@@ -167,7 +176,8 @@ static int qmx_normalize_kv_type(int kv_mode) {
 
 static uint32_t qmx_slot_capacity(const QmxModel *model, uint16_t slot) {
     const QmxHeader *h = &model->header;
-    uint32_t kv_cap = (model->kv_dim > h->hidden_dim) ? model->kv_dim : h->hidden_dim;
+    uint32_t eff_kv = (model->max_kv_dim > model->kv_dim) ? model->max_kv_dim : model->kv_dim;
+    uint32_t kv_cap = (eff_kv > h->hidden_dim) ? eff_kv : h->hidden_dim;
     switch (slot) {
         case QMX_BUF_X:
         case QMX_BUF_XB2:
@@ -335,8 +345,6 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
     const QmxHeader *h = &model->header;
     uint32_t dim = h->hidden_dim;
     uint32_t inter_dim = h->intermediate_dim;
-    uint32_t q_dim = model->q_dim;
-    uint32_t kv_dim = model->kv_dim;
     uint32_t head_size = model->head_dim;
 
     model->tok_emb_tensor        = qmx_find_tensor(model, 0xFFFFu, QMX_TID_TOKEN_EMB);
@@ -386,10 +394,10 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
 
         switch (inst->op) {
             case QMX_OP_ROPE:
-                if (q_dim > src_cap || kv_dim > dst_cap) return -1;
+                if (model->att_buf_dim > src_cap || model->max_kv_dim > dst_cap) return -1;
                 break;
             case QMX_OP_ATTN:
-                if (q_dim > src_cap || q_dim > dst_cap) return -1;
+                if (model->att_buf_dim > src_cap || model->att_buf_dim > dst_cap) return -1;
                 break;
             case QMX_OP_SWIGLU:
             case QMX_OP_GEGLU:
@@ -429,7 +437,8 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                     return -1;
                 }
             } else if (inst->op == QMX_OP_QK_NORM) {
-                if (!w || w->quant_type != QMX_QUANT_FP32 || (w->cols != head_size && w->cols != dst_cap)) {
+                uint32_t l_head = model->layer_cfg ? (uint32_t)model->layer_cfg[l].head_dim : head_size;
+                if (!w || w->quant_type != QMX_QUANT_FP32 || (w->cols != l_head && w->cols != dst_cap)) {
                     return -1;
                 }
             } else if (inst->op == QMX_OP_SUBNORM) {
@@ -627,13 +636,11 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
     return 0;
 }
 
-static void init_rope_inv_freq(QmxModel *model) {
-    const QmxHeader *h = &model->header;
-    QmxRunState *s = &model->state;
-    uint32_t dim = h->hidden_dim;
-    uint32_t rot_dim = model->rotary_dim;
-
-    float theta = (h->rope_theta > 1.0f) ? h->rope_theta : 10000.0f;
+static void init_rope_inv_freq_one(float *dst, uint32_t rot_dim, float theta,
+                                   uint8_t scale_type, float scale_factor,
+                                   uint32_t orig_max_seq_len) {
+    if (rot_dim < 2u) return;
+    if (!(theta > 1.0f)) theta = 10000.0f;
     float log_theta = 9.210340371976184f;
     if (theta >= 490000.0f && theta <= 510000.0f) {
         log_theta = 13.122363377404328f;
@@ -650,20 +657,12 @@ static void init_rope_inv_freq(QmxModel *model) {
         log_theta = (float)e * 0.6931471805599453f + ln_x;
     }
 
-    uint8_t scale_type = (h->version >= QMX_VERSION_1_1) ? h->rope_scale_type : QMX_ROPE_SCALE_NONE;
-    if (scale_type == QMX_ROPE_SCALE_NONE && (h->flags & QMX_FLAG_LLAMA3_ROPE_SCALE) != 0) {
-        scale_type = QMX_ROPE_SCALE_LLAMA3;
-    }
-    float scale_factor = (h->version >= QMX_VERSION_1_1 && h->rope_scale_factor > 0.0f)
-                       ? h->rope_scale_factor
-                       : ((dim <= 3072u) ? 32.0f : 8.0f);
-
     for (uint32_t hd = 0, idx = 0; hd < rot_dim; hd += 2u, idx++) {
         float freq = qmx_expf(-(float)hd * (log_theta / (float)rot_dim));
         if (freq > 0.0f) {
-            if (scale_type == QMX_ROPE_SCALE_LINEAR) {
+            if (scale_type == QMX_ROPE_SCALE_LINEAR && scale_factor > 0.0f) {
                 freq /= scale_factor;
-            } else if (scale_type == QMX_ROPE_SCALE_LLAMA3) {
+            } else if (scale_type == QMX_ROPE_SCALE_LLAMA3 && scale_factor > 0.0f) {
                 float wavelen = 6.283185307179586f / freq;
                 if (wavelen > 8192.0f) {
                     freq /= scale_factor;
@@ -672,8 +671,8 @@ static void init_rope_inv_freq(QmxModel *model) {
                     freq = (1.0f - smooth) * (freq / scale_factor) + smooth * freq;
                 }
             } else if (scale_type == QMX_ROPE_SCALE_YARN && scale_factor > 1.0f) {
-                float orig_ctx = (model->orig_max_seq_len > 0u)
-                               ? ((float)model->orig_max_seq_len / scale_factor)
+                float orig_ctx = (orig_max_seq_len > 0u)
+                               ? ((float)orig_max_seq_len / scale_factor)
                                : 2048.0f;
                 if (orig_ctx < 256.0f) orig_ctx = 256.0f;
                 float wavelen = 6.283185307179586f / freq;
@@ -689,8 +688,36 @@ static void init_rope_inv_freq(QmxModel *model) {
                 }
             }
         }
-        s->rope_inv_freq[idx] = freq;
+        dst[idx] = freq;
     }
+}
+
+static void init_rope_inv_freq(QmxModel *model) {
+    const QmxHeader *h = &model->header;
+    QmxRunState *s = &model->state;
+    uint32_t dim = h->hidden_dim;
+    uint32_t stride = model->max_rotary_dim / 2u;
+
+    if (model->has_rope_profiles && model->num_rope_profiles > 0u) {
+        for (uint32_t p = 0u; p < (uint32_t)model->num_rope_profiles; p++) {
+            const QmxExtRopeProfile *rp = &model->rope_profiles[p];
+            uint32_t rot = (rp->rotary_dim > 0u) ? (uint32_t)rp->rotary_dim : model->rotary_dim;
+            float sf = (rp->scale_factor > 0.0f) ? rp->scale_factor : 1.0f;
+            init_rope_inv_freq_one(s->rope_inv_freq + (size_t)p * stride, rot,
+                                   rp->theta, rp->scale_type, sf, model->orig_max_seq_len);
+        }
+        return;
+    }
+
+    uint8_t scale_type = (h->version >= QMX_VERSION_1_1) ? h->rope_scale_type : QMX_ROPE_SCALE_NONE;
+    if (scale_type == QMX_ROPE_SCALE_NONE && (h->flags & QMX_FLAG_LLAMA3_ROPE_SCALE) != 0) {
+        scale_type = QMX_ROPE_SCALE_LLAMA3;
+    }
+    float scale_factor = (h->version >= QMX_VERSION_1_1 && h->rope_scale_factor > 0.0f)
+                       ? h->rope_scale_factor
+                       : ((dim <= 3072u) ? 32.0f : 8.0f);
+    init_rope_inv_freq_one(s->rope_inv_freq, model->rotary_dim, h->rope_theta,
+                           scale_type, scale_factor, model->orig_max_seq_len);
 }
 
 static int qmx_parse_ext_tlv(const QmxSource *src, uint64_t ext_off64, uint64_t ext_sz64, QmxLayoutPlan *plan) {
@@ -733,6 +760,32 @@ static int qmx_parse_ext_tlv(const QmxSource *src, uint64_t ext_off64, uint64_t 
             }
             plan->moe_cfg = mc;
             plan->has_moe = 1u;
+            handled = 1;
+        } else if (ch.tag == (uint16_t)QMX_TAG_ROPE_PROFILES) {
+            if (ch.size < (uint32_t)sizeof(QmxExtRopeProfile) ||
+                (ch.size % (uint32_t)sizeof(QmxExtRopeProfile)) != 0u) {
+                return -1;
+            }
+            uint32_t cnt = ch.size / (uint32_t)sizeof(QmxExtRopeProfile);
+            if (cnt == 0u || cnt > QMX_MAX_ROPE_PROFILES) return -1;
+            for (uint32_t i = 0u; i < cnt; i++) {
+                QmxExtRopeProfile rp;
+                if (qmx_src_read(src, val_off + (uint64_t)i * sizeof(rp), &rp, sizeof(rp)) != 0) return -1;
+                if (!(rp.theta > 1.0f && rp.theta < 1e12f) ||
+                    rp.scale_type > QMX_ROPE_SCALE_YARN ||
+                    (rp.rotary_dim > 0u && (rp.rotary_dim > 512u || (rp.rotary_dim % 2u) != 0u))) {
+                    return -1;
+                }
+                plan->rope_profiles[i] = rp;
+            }
+            plan->num_rope_profiles = (uint8_t)cnt;
+            plan->has_rope_profiles = 1u;
+            handled = 1;
+        } else if (ch.tag == (uint16_t)QMX_TAG_LAYER_DESC) {
+            uint64_t need_ld = (uint64_t)plan->header.num_layers * (uint64_t)sizeof(QmxExtLayerDesc);
+            if ((uint64_t)ch.size != need_ld) return -1;
+            plan->layer_desc_off64 = val_off;
+            plan->has_layer_desc   = 1u;
             handled = 1;
         }
 
@@ -876,8 +929,70 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
     uint32_t n_kv_heads = h->num_kv_heads;
     uint32_t vocab_size = h->vocab_size;
     uint32_t seq_len    = h->max_seq_len;
-    uint32_t half_rot   = rotary_dim / 2u;
-    uint32_t kv_slot_d  = (kv_dim > dim) ? kv_dim : dim;
+
+    if (!plan->has_rope_profiles) {
+        plan->num_rope_profiles = 1u;
+    }
+    plan->max_head_dim   = head_dim;
+    plan->max_rotary_dim = rotary_dim;
+    plan->max_kv_dim     = kv_dim;
+    for (uint32_t p = 0u; p < (uint32_t)plan->num_rope_profiles && plan->has_rope_profiles; p++) {
+        uint32_t pr = (uint32_t)plan->rope_profiles[p].rotary_dim;
+        if (pr > plan->max_rotary_dim) plan->max_rotary_dim = pr;
+    }
+
+    uint64_t kv_entries64       = 0u;
+    uint64_t kv_scale_entries64 = 0u;
+    if (plan->has_layer_desc) {
+        for (uint32_t l = 0u; l < n_layers; l++) {
+            QmxExtLayerDesc ld;
+            if (qmx_src_read(src, plan->layer_desc_off64 + (uint64_t)l * sizeof(ld), &ld, sizeof(ld)) != 0) {
+                return -1;
+            }
+            if (ld.recipe_id != 0u) return -1;
+            if (ld.rope_profile_id >= plan->num_rope_profiles) return -1;
+            uint32_t l_hd  = (ld.head_dim > 0u) ? (uint32_t)ld.head_dim : head_dim;
+            uint32_t l_nkv = (ld.num_kv_heads > 0u) ? (uint32_t)ld.num_kv_heads : n_kv_heads;
+            if (l_hd == 0u || l_hd > 512u || (l_hd % 2u) != 0u) return -1;
+            if (l_nkv == 0u || (h->num_heads % l_nkv) != 0u) return -1;
+            uint32_t l_rot = (plan->has_rope_profiles && plan->rope_profiles[ld.rope_profile_id].rotary_dim > 0u)
+                           ? (uint32_t)plan->rope_profiles[ld.rope_profile_id].rotary_dim
+                           : ((ld.head_dim > 0u) ? l_hd : rotary_dim);
+            if (l_rot == 0u || l_rot > l_hd || (l_rot % 2u) != 0u) return -1;
+            uint32_t l_qdim  = (uint32_t)h->num_heads * l_hd;
+            uint32_t l_kvdim = l_nkv * l_hd;
+            if (l_qdim == 0u || l_qdim > 16384u || l_kvdim == 0u || l_kvdim > 16384u) return -1;
+
+            if (l_hd > plan->max_head_dim) plan->max_head_dim = l_hd;
+            if (l_rot > plan->max_rotary_dim) plan->max_rotary_dim = l_rot;
+            if (l_kvdim > plan->max_kv_dim) plan->max_kv_dim = l_kvdim;
+            if (l_qdim > plan->att_buf_dim) plan->att_buf_dim = l_qdim;
+
+            if (ld.kv_src_layer != 0xFFFFu) {
+                if ((uint32_t)ld.kv_src_layer >= l) return -1;
+                QmxExtLayerDesc dld;
+                if (qmx_src_read(src, plan->layer_desc_off64 + (uint64_t)ld.kv_src_layer * sizeof(dld), &dld, sizeof(dld)) != 0) {
+                    return -1;
+                }
+                uint32_t d_hd  = (dld.head_dim > 0u) ? (uint32_t)dld.head_dim : head_dim;
+                uint32_t d_nkv = (dld.num_kv_heads > 0u) ? (uint32_t)dld.num_kv_heads : n_kv_heads;
+                if (dld.kv_src_layer != 0xFFFFu || d_hd != l_hd || d_nkv != l_nkv) return -1;
+            } else {
+                uint64_t add_kv = (uint64_t)seq_len * (uint64_t)l_kvdim;
+                uint64_t add_sc = (uint64_t)seq_len * (uint64_t)l_nkv;
+                if (qmx_checked_add_u64(kv_entries64, add_kv, &kv_entries64) != 0 ||
+                    qmx_checked_add_u64(kv_scale_entries64, add_sc, &kv_scale_entries64) != 0) {
+                    return -1;
+                }
+            }
+        }
+    } else {
+        kv_entries64       = (uint64_t)n_layers * (uint64_t)seq_len * (uint64_t)kv_dim;
+        kv_scale_entries64 = (uint64_t)n_layers * (uint64_t)seq_len * (uint64_t)n_kv_heads;
+    }
+
+    uint32_t half_rot   = (plan->max_rotary_dim / 2u) * (uint32_t)plan->num_rope_profiles;
+    uint32_t kv_slot_d  = (plan->max_kv_dim > dim) ? plan->max_kv_dim : dim;
     uint32_t max_dim    = (inter_dim > plan->att_buf_dim) ? inter_dim : plan->att_buf_dim;
     if (vocab_size > max_dim) max_dim = vocab_size;
     plan->kv_slot_d = kv_slot_d;
@@ -944,8 +1059,6 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
     uint32_t max_tiles_c = (uint32_t)(qmx_align_up(max_tensor_cols, QMX_TILE_COLS) / QMX_TILE_COLS);
     size_t pad_act_cols = qmx_align_up(max_tensor_cols, QMX_TILE_COLS);
 
-    uint64_t kv_entries64       = (uint64_t)n_layers * (uint64_t)seq_len * (uint64_t)kv_dim;
-    uint64_t kv_scale_entries64 = (uint64_t)n_layers * (uint64_t)seq_len * (uint64_t)n_kv_heads;
     uint64_t recipe_map_bytes64 = (uint64_t)n_layers * (uint64_t)h->recipe_count * (uint64_t)sizeof(const QmxTensor *);
     uint64_t quant_cols_bytes64 = (uint64_t)h->recipe_count * (uint64_t)sizeof(uint32_t);
 
@@ -956,6 +1069,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
         qmx_add_aligned_u64(&base_arena64, quant_cols_bytes64, QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)h->recipe_count, QMX_CACHE_ALIGN) != 0 ||
         (plan->has_moe && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)sizeof(QmxLayerMoE), QMX_CACHE_ALIGN) != 0) ||
+        (plan->has_layer_desc && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)sizeof(QmxLayerCfg), QMX_CACHE_ALIGN) != 0) ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)plan->att_buf_dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
@@ -976,6 +1090,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
         return -1;
     }
 
+    uint64_t kv_total_bytes64 = 0u;
     if (kv_type == (int)QMX_KV_Q8) {
         if (qmx_add_aligned_u64(&base_arena64, kv_entries64 * (uint64_t)sizeof(int8_t), QMX_CACHE_ALIGN) != 0 ||
             qmx_add_aligned_u64(&base_arena64, kv_entries64 * (uint64_t)sizeof(int8_t), QMX_CACHE_ALIGN) != 0 ||
@@ -983,6 +1098,8 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
             qmx_add_aligned_u64(&base_arena64, kv_scale_entries64 * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0) {
             return -1;
         }
+        kv_total_bytes64 = 2u * kv_entries64 * (uint64_t)sizeof(int8_t) +
+                           2u * kv_scale_entries64 * (uint64_t)sizeof(float);
     } else if (kv_type == (int)QMX_KV_FP16) {
         uint64_t kv_f16_bytes = 0u;
         if (qmx_checked_mul_u64(kv_entries64, (uint64_t)sizeof(uint16_t), &kv_f16_bytes) != 0 ||
@@ -990,6 +1107,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
             qmx_add_aligned_u64(&base_arena64, kv_f16_bytes, QMX_CACHE_ALIGN) != 0) {
             return -1;
         }
+        kv_total_bytes64 = 2u * kv_f16_bytes;
     } else {
         uint64_t kv_f32_bytes = 0u;
         if (qmx_checked_mul_u64(kv_entries64, (uint64_t)sizeof(float), &kv_f32_bytes) != 0 ||
@@ -997,6 +1115,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
             qmx_add_aligned_u64(&base_arena64, kv_f32_bytes, QMX_CACHE_ALIGN) != 0) {
             return -1;
         }
+        kv_total_bytes64 = 2u * kv_f32_bytes;
     }
     if (qmx_checked_add_u64(base_arena64, 1024u, &base_arena64) != 0) {
         return -1;
@@ -1027,6 +1146,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
     plan->max_matrix_tiles   = max_matrix_tiles;
     plan->need_xq16          = need_xq16;
     plan->need_xq_eo         = need_xq_eo;
+    plan->kv_cache_bytes     = (kv_total_bytes64 <= max_sz) ? (size_t)kv_total_bytes64 : 0u;
     plan->base_arena_bytes   = base_arena_bytes;
     return 0;
 }
@@ -1194,6 +1314,14 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     model->model_meta        = plan.model_meta;
     model->has_moe           = plan.has_moe;
     model->moe_cfg           = plan.moe_cfg;
+    model->max_head_dim      = plan.max_head_dim;
+    model->max_rotary_dim    = plan.max_rotary_dim;
+    model->max_kv_dim        = plan.max_kv_dim;
+    model->has_rope_profiles = plan.has_rope_profiles;
+    model->num_rope_profiles = plan.num_rope_profiles;
+    memcpy(model->rope_profiles, plan.rope_profiles, sizeof(model->rope_profiles));
+    model->has_layer_desc    = plan.has_layer_desc;
+    model->kv_cache_bytes    = plan.kv_cache_bytes;
     model->emb_scale         = plan.emb_scale;
     model->logit_softcap     = plan.logit_softcap;
     model->attn_softcap      = plan.attn_softcap;
@@ -1333,6 +1461,58 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
         }
         memset(model->layer_moe, 0, (size_t)h->num_layers * sizeof(QmxLayerMoE));
     }
+    if (plan.has_layer_desc) {
+        model->layer_cfg = (QmxLayerCfg *)qmx_arena_alloc(&model->arena, (size_t)h->num_layers * sizeof(QmxLayerCfg), QMX_CACHE_ALIGN);
+        if (!model->layer_cfg) {
+            qmx_free(model);
+            return -1;
+        }
+        memset(model->layer_cfg, 0, (size_t)h->num_layers * sizeof(QmxLayerCfg));
+        size_t cur_kv_off = 0u;
+        size_t cur_sc_off = 0u;
+        for (uint32_t l = 0u; l < h->num_layers; l++) {
+            QmxExtLayerDesc ld;
+            if (qmx_src_read(src, plan.layer_desc_off64 + (uint64_t)l * sizeof(ld), &ld, sizeof(ld)) != 0) {
+                qmx_free(model);
+                return -1;
+            }
+            QmxLayerCfg *lc = &model->layer_cfg[l];
+            lc->recipe_id       = ld.recipe_id;
+            lc->rope_profile_id = ld.rope_profile_id;
+            lc->kv_src_layer    = ld.kv_src_layer;
+            lc->head_dim        = (ld.head_dim > 0u) ? ld.head_dim : (uint16_t)model->head_dim;
+            lc->num_kv_heads    = (ld.num_kv_heads > 0u) ? ld.num_kv_heads : h->num_kv_heads;
+            lc->rotary_dim      = (model->has_rope_profiles && model->rope_profiles[ld.rope_profile_id].rotary_dim > 0u)
+                                ? model->rope_profiles[ld.rope_profile_id].rotary_dim
+                                : ((ld.head_dim > 0u) ? lc->head_dim : (uint16_t)model->rotary_dim);
+            lc->rope_flags      = model->has_rope_profiles ? model->rope_profiles[ld.rope_profile_id].flags : 0u;
+            lc->q_dim           = (uint32_t)h->num_heads * (uint32_t)lc->head_dim;
+            lc->kv_dim          = (uint32_t)lc->num_kv_heads * (uint32_t)lc->head_dim;
+            lc->layer_flags     = ld.layer_flags;
+
+            if (ld.swa_window == QMX_SWA_INHERIT) {
+                uint32_t sw = model->sliding_window;
+                if (sw > 0u && model->swa_pattern >= 2u && (((l + 1u) % (uint32_t)model->swa_pattern) == 0u)) {
+                    sw = 0u;
+                }
+                lc->swa_window = sw;
+            } else {
+                lc->swa_window = ld.swa_window;
+            }
+
+            if (ld.kv_src_layer != 0xFFFFu) {
+                lc->is_kv_shared = 1u;
+                lc->kv_off       = model->layer_cfg[ld.kv_src_layer].kv_off;
+                lc->kv_scale_off = model->layer_cfg[ld.kv_src_layer].kv_scale_off;
+            } else {
+                lc->is_kv_shared = 0u;
+                lc->kv_off       = cur_kv_off;
+                lc->kv_scale_off = cur_sc_off;
+                cur_kv_off      += (size_t)h->max_seq_len * (size_t)lc->kv_dim;
+                cur_sc_off      += (size_t)h->max_seq_len * (size_t)lc->num_kv_heads;
+            }
+        }
+    }
     if (!model->recipe || !model->tensors || !model->recipe_tensors || !model->recipe_quant_cols || !model->recipe_fuse) {
         qmx_free(model);
         return -1;
@@ -1387,7 +1567,7 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
 
     uint32_t dim       = h->hidden_dim;
     uint32_t inter_dim = h->intermediate_dim;
-    uint32_t half_rot  = model->rotary_dim / 2u;
+    uint32_t half_rot  = (model->max_rotary_dim / 2u) * (uint32_t)(model->num_rope_profiles ? model->num_rope_profiles : 1u);
     uint32_t vocab_sz  = h->vocab_size;
 
     QmxRunState *s = &model->state;
@@ -2108,16 +2288,7 @@ void qmx_get_stats(const QmxModel *model, QmxStats *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!model) return;
-    size_t kv_entries = (size_t)model->header.num_layers * model->header.max_seq_len * model->kv_dim;
-    size_t kv_bytes = 0u;
-    if (model->kv_type == (int)QMX_KV_Q8) {
-        size_t sc_entries = (size_t)model->header.num_layers * model->header.max_seq_len * model->header.num_kv_heads;
-        kv_bytes = 2u * kv_entries * sizeof(int8_t) + 2u * sc_entries * sizeof(float);
-    } else if (model->kv_type == (int)QMX_KV_FP16) {
-        kv_bytes = 2u * kv_entries * sizeof(uint16_t);
-    } else {
-        kv_bytes = 2u * kv_entries * sizeof(float);
-    }
+    size_t kv_bytes = model->kv_cache_bytes;
     out->arena_used        = model->arena.offset;
     out->arena_capacity    = model->arena.capacity;
     out->kv_cache_bytes    = kv_bytes;

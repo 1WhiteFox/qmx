@@ -223,6 +223,7 @@ test: host plugins
 > python3 tools/qmx_pack.py --dummy -q ternary -o test_ternary.qmx
 > python3 tools/qmx_pack.py --dummy -q q8 -o test_q8.qmx
 > python3 tools/qmx_pack.py --dummy-moe -q q4_r32 -o test_moe_q4.qmx
+> python3 tools/qmx_pack.py --dummy-v12 -q q4_r32 -o test_v12_arch.qmx
 > python3 tools/qmx_pack.py --info test_q4.qmx
 > python3 tests/test_packer.py
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) -O2 tests/test_ops.c $(LIBQMX) -lm -pthread $(HOST_LIBS) -o build/host/test_ops
@@ -253,6 +254,8 @@ test: host plugins
 > ./build/host/test_accel test_q4.qmx build/plugins
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_moe.c plugins/plugin_mock_accel.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_moe
 > ./build/host/test_moe test_moe_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_v12_arch.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_v12_arch
+> ./build/host/test_v12_arch test_v12_arch.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_profiles.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_profiles
 > ./build/host/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_session.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_session
@@ -268,6 +271,7 @@ test: host plugins
 test-san: $(LIBQMX_SAN) plugins
 > @test -f test_q4.qmx || python3 tools/qmx_pack.py --dummy -q q4 -o test_q4.qmx
 > @test -f test_moe_q4.qmx || python3 tools/qmx_pack.py --dummy-moe -q q4_r32 -o test_moe_q4.qmx
+> @test -f test_v12_arch.qmx || python3 tools/qmx_pack.py --dummy-v12 -q q4_r32 -o test_v12_arch.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(SAN_FLAGS) tests/test_ops.c $(LIBQMX_SAN) -lm -pthread $(HOST_LIBS) -o build/san/test_ops
 > ./build/san/test_ops
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_vm.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_vm
@@ -296,6 +300,8 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_accel test_q4.qmx build/plugins
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_moe.c plugins/plugin_mock_accel.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_moe
 > ./build/san/test_moe test_moe_q4.qmx
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_v12_arch.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_v12_arch
+> ./build/san/test_v12_arch test_v12_arch.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_profiles.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_profiles
 > ./build/san/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_session.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_session

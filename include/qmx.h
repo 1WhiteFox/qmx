@@ -71,6 +71,12 @@ extern "C" {
 #define QMX_MOE_ACT_GEGLU           1u
 #define QMX_MOE_ACT_RELU2           2u
 
+#define QMX_MAX_ROPE_PROFILES       8u
+#define QMX_SWA_INHERIT             0xFFFFFFFFu
+
+#define QMX_ROPE_PROF_SPLIT_HALF    (1u << 0)
+#define QMX_ROPE_PROF_INTERLEAVED   (1u << 1)
+
 typedef enum {
     QMX_TAG_END           = 0x0000u,
     QMX_TAG_RECIPE_TABLE  = 0x0001u,
@@ -416,6 +422,25 @@ typedef struct {
     uint8_t  reserved[12];
 } QmxExtMoEConfig;
 
+typedef struct {
+    float    theta;
+    float    scale_factor;
+    uint16_t rotary_dim;
+    uint8_t  scale_type;
+    uint8_t  flags;
+    uint8_t  reserved[4];
+} QmxExtRopeProfile;
+
+typedef struct {
+    uint8_t  recipe_id;
+    uint8_t  rope_profile_id;
+    uint16_t kv_src_layer;
+    uint16_t head_dim;
+    uint16_t num_kv_heads;
+    uint32_t swa_window;
+    uint32_t layer_flags;
+} QmxExtLayerDesc;
+
 #pragma pack(pop)
 
 typedef char assert_qmx_header_128b[(sizeof(QmxHeader) == 128) ? 1 : -1];
@@ -430,6 +455,8 @@ typedef char assert_qmx_hdr_ext_off_off[(offsetof(QmxHeader, ext_offset) == 124)
 typedef char assert_qmx_ext_chunk_8b[(sizeof(QmxExtChunk) == 8) ? 1 : -1];
 typedef char assert_qmx_ext_meta_64b[(sizeof(QmxExtModelMeta) == 64) ? 1 : -1];
 typedef char assert_qmx_ext_moe_32b[(sizeof(QmxExtMoEConfig) == 32) ? 1 : -1];
+typedef char assert_qmx_ext_rope_16b[(sizeof(QmxExtRopeProfile) == 16) ? 1 : -1];
+typedef char assert_qmx_ext_ldesc_16b[(sizeof(QmxExtLayerDesc) == 16) ? 1 : -1];
 typedef char assert_qmx_desc_64b[(sizeof(QmxTensorDesc) == 64) ? 1 : -1];
 typedef char assert_qmx_inst_8b[(sizeof(QmxInstruction) == 8) ? 1 : -1];
 typedef char assert_qmx_tok_hdr_32b[(sizeof(QmxTokenizerHeader) == 32) ? 1 : -1];

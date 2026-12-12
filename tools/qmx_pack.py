@@ -191,11 +191,49 @@ DESC_FMT = "<32sHHBBHIIIIIHH"
 EXT_CHUNK_FMT = "<HHI"
 EXT_META_FMT = "<32s16sB15s"
 EXT_MOE_FMT = "<HHIIHBBf12s"
+EXT_ROPE_FMT = "<ffHBB4s"
+EXT_LDESC_FMT = "<BBHHHII"
+QMX_SWA_INHERIT = 0xFFFFFFFF
+QMX_ROPE_PROF_SPLIT_HALF = 1 << 0
+QMX_ROPE_PROF_INTERLEAVED = 1 << 1
 assert struct.calcsize(HEADER_FMT) == 128
 assert struct.calcsize(DESC_FMT) == 64
 assert struct.calcsize(EXT_CHUNK_FMT) == 8
 assert struct.calcsize(EXT_META_FMT) == 64
 assert struct.calcsize(EXT_MOE_FMT) == 32
+assert struct.calcsize(EXT_ROPE_FMT) == 16
+assert struct.calcsize(EXT_LDESC_FMT) == 16
+
+
+def pack_rope_profiles_tlv(profiles: list) -> bytes:
+    buf = bytearray()
+    for p in profiles:
+        buf.extend(struct.pack(
+            EXT_ROPE_FMT,
+            float(p.get("theta", 10000.0)),
+            float(p.get("scale_factor", 1.0)),
+            int(p.get("rotary_dim", 0)),
+            int(p.get("scale_type", QMX_ROPE_SCALE_NONE)) & 0xFF,
+            int(p.get("flags", 0)) & 0xFF,
+            b"\x00" * 4,
+        ))
+    return bytes(buf)
+
+
+def pack_layer_desc_tlv(descs: list) -> bytes:
+    buf = bytearray()
+    for d in descs:
+        buf.extend(struct.pack(
+            EXT_LDESC_FMT,
+            int(d.get("recipe_id", 0)) & 0xFF,
+            int(d.get("rope_profile_id", 0)) & 0xFF,
+            int(d.get("kv_src_layer", 0xFFFF)) & 0xFFFF,
+            int(d.get("head_dim", 0)) & 0xFFFF,
+            int(d.get("num_kv_heads", 0)) & 0xFFFF,
+            int(d.get("swa_window", QMX_SWA_INHERIT)) & 0xFFFFFFFF,
+            int(d.get("layer_flags", 0)) & 0xFFFFFFFF,
+        ))
+    return bytes(buf)
 
 
 def pack_moe_config_tlv(num_experts: int, top_k: int, expert_inter_dim: int,
@@ -2302,6 +2340,71 @@ def build_dummy_moe_model(num_experts: int = 4, top_k: int = 2, with_shared: boo
     return config, specs
 
 
+def build_dummy_v12_model():
+    rng = np.random.default_rng(12026)
+    dim, inter_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len = 64, 128, 3, 4, 2, 256, 128
+    vocab_pieces = [bytes([i]) for i in range(vocab_size)]
+    tok_bytes = serialize_qmx_tokenizer(vocab_pieces, [], 1, 2, -1, False)
+
+    rope_profiles = [
+        {"theta": 10000.0,   "scale_factor": 1.0, "rotary_dim": 16, "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_INTERLEAVED},
+        {"theta": 1000000.0, "scale_factor": 1.0, "rotary_dim": 16, "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF},
+    ]
+    layer_descs = [
+        {"recipe_id": 0, "rope_profile_id": 0, "kv_src_layer": 0xFFFF, "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
+        {"recipe_id": 0, "rope_profile_id": 0, "kv_src_layer": 0,      "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
+        {"recipe_id": 0, "rope_profile_id": 1, "kv_src_layer": 0xFFFF, "head_dim": 32, "num_kv_heads": 2, "swa_window": 0, "layer_flags": 0},
+    ]
+
+    specs = [
+        ("token_emb.weight", TID_TOKEN_EMB, 0xFFFF, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (vocab_size, dim)).astype(np.float32)),
+        ("rms_final.weight", TID_RMS_FINAL, 0xFFFF, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+    ]
+    for l, ld in enumerate(layer_descs):
+        l_hd = ld["head_dim"]
+        l_qd = n_heads * l_hd
+        l_kvd = ld["num_kv_heads"] * l_hd
+        specs.extend([
+            (f"blk.{l}.attn_norm", TID_ATTN_NORM, l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.attn_q",    TID_ATTN_Q,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_qd, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_k",    TID_ATTN_K,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_v",    TID_ATTN_V,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_wo",   TID_ATTN_WO,   l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, l_qd)).astype(np.float32)),
+            (f"blk.{l}.ffn_norm",  TID_FFN_NORM,  l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.ffn_gate",  TID_FFN_GATE,  l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (inter_dim, dim)).astype(np.float32)),
+            (f"blk.{l}.ffn_up",    TID_FFN_UP,    l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (inter_dim, dim)).astype(np.float32)),
+            (f"blk.{l}.ffn_down",  TID_FFN_DOWN,  l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (dim, inter_dim)).astype(np.float32)),
+        ])
+
+    config = {
+        "vocab_size": vocab_size,
+        "max_seq_len": seq_len,
+        "hidden_dim": dim,
+        "intermediate_dim": inter_dim,
+        "num_layers": n_layers,
+        "num_heads": n_heads,
+        "num_kv_heads": n_kv_heads,
+        "head_dim": 16,
+        "rotary_dim": 16,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "shared_classifier": True,
+        "rope_split_half": False,
+        "llama3_rope_scale": False,
+        "has_qkv_bias": False,
+        "has_o_bias": False,
+        "has_subnorm": False,
+        "has_subnorm_weights": False,
+        "activation": "swiglu",
+        "is_bitnet": False,
+        "rope_profiles": rope_profiles,
+        "layer_descs": layer_descs,
+        "arch_name": "dummy_v12_het",
+        "tokenizer_bytes": tok_bytes,
+    }
+    return config, specs
+
+
 def estimate_param_count(config: dict) -> int:
     dim = config["hidden_dim"]
     inter = config["intermediate_dim"]
@@ -2364,6 +2467,10 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
     tok_bytes = config.get("tokenizer_bytes") or b""
 
     ext_chunks = list(config.get("ext_chunks") or [])
+    if config.get("rope_profiles"):
+        ext_chunks.insert(0, (QMX_TAG_ROPE_PROFILES, QMX_EXT_FLAG_CRITICAL, pack_rope_profiles_tlv(config["rope_profiles"])))
+    if config.get("layer_descs"):
+        ext_chunks.append((QMX_TAG_LAYER_DESC, QMX_EXT_FLAG_CRITICAL, pack_layer_desc_tlv(config["layer_descs"])))
     if config.get("is_moe", False):
         ext_chunks.insert(0, (
             QMX_TAG_MOE_CONFIG,
@@ -2706,6 +2813,21 @@ def inspect_qmx(path: str):
                 elif ctag == QMX_TAG_MOE_CONFIG and csz >= 32:
                     ne, tk, ei, si, fl, at, mf, rs, _ = struct.unpack_from(EXT_MOE_FMT, cval, 0)
                     detail = f" -> experts={ne}, top_k={tk}, exp_inter={ei}, sh_inter={si}, first_L={fl}, act={at}, flags=0x{mf:02X}, scale={rs:.2f}"
+                elif ctag == QMX_TAG_ROPE_PROFILES and csz >= 16:
+                    cnt = csz // 16
+                    parts = []
+                    for ri in range(cnt):
+                        th, sf, rd, st, flg, _ = struct.unpack_from(EXT_ROPE_FMT, cval, ri * 16)
+                        parts.append(f"P{ri}(theta={th:.0f},rot={rd},flg=0x{flg:02X})")
+                    detail = " -> " + ", ".join(parts)
+                elif ctag == QMX_TAG_LAYER_DESC and csz >= 16:
+                    cnt = csz // 16
+                    sh_cnt = 0
+                    for li in range(cnt):
+                        _, _, ksrc, _, _, _, _ = struct.unpack_from(EXT_LDESC_FMT, cval, li * 16)
+                        if ksrc != 0xFFFF:
+                            sh_cnt += 1
+                    detail = f" -> {cnt} layers ({sh_cnt} shared-KV)"
                 print(f"    - {tlabel} ({crit}, {csz} B){detail}")
                 epos += align_up(csz, 8)
 
@@ -2734,6 +2856,7 @@ def main():
     parser.add_argument("--tokenizer", "-z", type=str, help="External tokenizer.bin (for Karpathy .bin)")
     parser.add_argument("--dummy", action="store_true", help="Generate synthetic micro-model for testing")
     parser.add_argument("--dummy-moe", action="store_true", help="Generate synthetic 4-expert Sparse MoE micro-model for testing")
+    parser.add_argument("--dummy-v12", action="store_true", help="Generate synthetic heterogeneous v1.2 (Dual RoPE + Shared KV) micro-model")
     parser.add_argument("--output", "-o", type=str, help="Output .qmx file path")
     parser.add_argument("--quant", "-q", choices=["binary", "ternary", "q4", "q8", "q4_r32", "q8_r32"], default="q4")
     parser.add_argument("--max-seq", type=int, default=0, help="Override max_seq_len stored in cartridge header")
@@ -2770,6 +2893,11 @@ def main():
             compact = False
     elif args.dummy_moe:
         cfg, t_specs = build_dummy_moe_model()
+        hybrid = False
+        if compact is None:
+            compact = False
+    elif args.dummy_v12:
+        cfg, t_specs = build_dummy_v12_model()
         hybrid = False
         if compact is None:
             compact = False

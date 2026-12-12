@@ -288,6 +288,23 @@ typedef struct {
 } QmxRunState;
 
 typedef struct {
+    uint8_t  recipe_id;
+    uint8_t  rope_profile_id;
+    uint8_t  is_kv_shared;
+    uint8_t  rope_flags;
+    uint16_t kv_src_layer;
+    uint16_t head_dim;
+    uint16_t rotary_dim;
+    uint16_t num_kv_heads;
+    uint32_t q_dim;
+    uint32_t kv_dim;
+    uint32_t swa_window;
+    uint32_t layer_flags;
+    size_t   kv_off;
+    size_t   kv_scale_off;
+} QmxLayerCfg;
+
+typedef struct {
     const QmxTensor *router;
     const QmxTensor *router_bias;
     const QmxTensor *gate;
@@ -315,6 +332,15 @@ typedef struct {
     uint8_t              has_moe;
     QmxExtMoEConfig      moe_cfg;
     QmxLayerMoE         *layer_moe;
+    uint32_t             max_head_dim;
+    uint32_t             max_rotary_dim;
+    uint32_t             max_kv_dim;
+    uint8_t              has_rope_profiles;
+    uint8_t              num_rope_profiles;
+    QmxExtRopeProfile    rope_profiles[QMX_MAX_ROPE_PROFILES];
+    uint8_t              has_layer_desc;
+    QmxLayerCfg         *layer_cfg;
+    size_t               kv_cache_bytes;
     float                emb_scale;
     float                logit_softcap;
     float                attn_softcap;
