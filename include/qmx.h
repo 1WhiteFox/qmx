@@ -60,6 +60,17 @@ extern "C" {
 
 #define QMX_EXT_FLAG_CRITICAL       (1u << 0)
 
+#define QMX_MAX_MOE_EXPERTS         256u
+#define QMX_MAX_MOE_TOPK            16u
+
+#define QMX_MOE_FLAG_NORM_TOPK      (1u << 0)
+#define QMX_MOE_FLAG_SIGMOID_GATE   (1u << 1)
+#define QMX_MOE_FLAG_HAS_SHARED     (1u << 2)
+
+#define QMX_MOE_ACT_SWIGLU          0u
+#define QMX_MOE_ACT_GEGLU           1u
+#define QMX_MOE_ACT_RELU2           2u
+
 typedef enum {
     QMX_TAG_END           = 0x0000u,
     QMX_TAG_RECIPE_TABLE  = 0x0001u,
@@ -143,7 +154,8 @@ typedef enum {
     QMX_OP_LAYERNORM    = 0x0D,
     QMX_OP_QK_NORM      = 0x0E,
     QMX_OP_SCALE_MUL    = 0x0F,
-    QMX_OP_SILU         = 0x10
+    QMX_OP_SILU         = 0x10,
+    QMX_OP_MOE_FFN      = 0x11
 } QmxOpCode;
 
 typedef enum {
@@ -185,7 +197,16 @@ typedef enum {
     QMX_TID_FFN_DOWN       = 0x0203u,
     QMX_TID_FFN_SUBNORM    = 0x0204u,
     QMX_TID_FFN_NORM_BIAS  = 0x0205u,
-    QMX_TID_FFN_POST_NORM  = 0x0206u
+    QMX_TID_FFN_POST_NORM  = 0x0206u,
+
+    QMX_TID_MOE_ROUTER      = 0x0300u,
+    QMX_TID_MOE_GATE        = 0x0301u,
+    QMX_TID_MOE_UP          = 0x0302u,
+    QMX_TID_MOE_DOWN        = 0x0303u,
+    QMX_TID_MOE_ROUTER_BIAS = 0x0304u,
+    QMX_TID_MOE_SH_GATE     = 0x0305u,
+    QMX_TID_MOE_SH_UP       = 0x0306u,
+    QMX_TID_MOE_SH_DOWN     = 0x0307u
 } QmxTensorId;
 
 typedef int  (*QmxReadFn)(void *ctx, uint64_t offset, void *dst, size_t size);
@@ -383,6 +404,18 @@ typedef struct {
     uint8_t  reserved[15];
 } QmxExtModelMeta;
 
+typedef struct {
+    uint16_t num_experts;
+    uint16_t top_k;
+    uint32_t expert_inter_dim;
+    uint32_t shared_inter_dim;
+    uint16_t first_moe_layer;
+    uint8_t  act_type;
+    uint8_t  flags;
+    float    route_scale;
+    uint8_t  reserved[12];
+} QmxExtMoEConfig;
+
 #pragma pack(pop)
 
 typedef char assert_qmx_header_128b[(sizeof(QmxHeader) == 128) ? 1 : -1];
@@ -396,6 +429,7 @@ typedef char assert_qmx_hdr_ext_blk_off[(offsetof(QmxHeader, ext_blocks) == 122)
 typedef char assert_qmx_hdr_ext_off_off[(offsetof(QmxHeader, ext_offset) == 124) ? 1 : -1];
 typedef char assert_qmx_ext_chunk_8b[(sizeof(QmxExtChunk) == 8) ? 1 : -1];
 typedef char assert_qmx_ext_meta_64b[(sizeof(QmxExtModelMeta) == 64) ? 1 : -1];
+typedef char assert_qmx_ext_moe_32b[(sizeof(QmxExtMoEConfig) == 32) ? 1 : -1];
 typedef char assert_qmx_desc_64b[(sizeof(QmxTensorDesc) == 64) ? 1 : -1];
 typedef char assert_qmx_inst_8b[(sizeof(QmxInstruction) == 8) ? 1 : -1];
 typedef char assert_qmx_tok_hdr_32b[(sizeof(QmxTokenizerHeader) == 32) ? 1 : -1];

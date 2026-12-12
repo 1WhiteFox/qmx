@@ -288,6 +288,17 @@ typedef struct {
 } QmxRunState;
 
 typedef struct {
+    const QmxTensor *router;
+    const QmxTensor *router_bias;
+    const QmxTensor *gate;
+    const QmxTensor *up;
+    const QmxTensor *down;
+    const QmxTensor *sh_gate;
+    const QmxTensor *sh_up;
+    const QmxTensor *sh_down;
+} QmxLayerMoE;
+
+typedef struct {
     QmxHeader            header;
     uint32_t             orig_max_seq_len;
     uint32_t             max_dim;
@@ -301,6 +312,9 @@ typedef struct {
     uint8_t              has_critical_ext;
     uint8_t              has_model_meta;
     QmxExtModelMeta      model_meta;
+    uint8_t              has_moe;
+    QmxExtMoEConfig      moe_cfg;
+    QmxLayerMoE         *layer_moe;
     float                emb_scale;
     float                logit_softcap;
     float                attn_softcap;

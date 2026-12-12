@@ -107,6 +107,14 @@ QMX_OP_LAYERNORM    = 0x0D
 QMX_OP_QK_NORM      = 0x0E
 QMX_OP_SCALE_MUL    = 0x0F
 QMX_OP_SILU         = 0x10
+QMX_OP_MOE_FFN      = 0x11
+
+QMX_MOE_FLAG_NORM_TOPK    = 1 << 0
+QMX_MOE_FLAG_SIGMOID_GATE = 1 << 1
+QMX_MOE_FLAG_HAS_SHARED   = 1 << 2
+QMX_MOE_ACT_SWIGLU        = 0
+QMX_MOE_ACT_GEGLU         = 1
+QMX_MOE_ACT_RELU2         = 2
 
 OPCODE_NAMES = {
     QMX_OP_NOP:          "NOP",
@@ -126,6 +134,7 @@ OPCODE_NAMES = {
     QMX_OP_QK_NORM:      "QK_NORM",
     QMX_OP_SCALE_MUL:    "SCALE_MUL",
     QMX_OP_SILU:         "SILU",
+    QMX_OP_MOE_FFN:      "MOE_FFN",
 }
 
 # Arena slots
@@ -168,14 +177,43 @@ TID_FFN_SUBNORM    = 0x0204
 TID_FFN_NORM_BIAS  = 0x0205
 TID_FFN_POST_NORM  = 0x0206
 
+TID_MOE_ROUTER      = 0x0300
+TID_MOE_GATE        = 0x0301
+TID_MOE_UP          = 0x0302
+TID_MOE_DOWN        = 0x0303
+TID_MOE_ROUTER_BIAS = 0x0304
+TID_MOE_SH_GATE     = 0x0305
+TID_MOE_SH_UP       = 0x0306
+TID_MOE_SH_DOWN     = 0x0307
+
 HEADER_FMT = "<IHHIIIIIIIIIIIIIIHHHHffIIIHHffffBBHIBBHI"
 DESC_FMT = "<32sHHBBHIIIIIHH"
 EXT_CHUNK_FMT = "<HHI"
 EXT_META_FMT = "<32s16sB15s"
+EXT_MOE_FMT = "<HHIIHBBf12s"
 assert struct.calcsize(HEADER_FMT) == 128
 assert struct.calcsize(DESC_FMT) == 64
 assert struct.calcsize(EXT_CHUNK_FMT) == 8
 assert struct.calcsize(EXT_META_FMT) == 64
+assert struct.calcsize(EXT_MOE_FMT) == 32
+
+
+def pack_moe_config_tlv(num_experts: int, top_k: int, expert_inter_dim: int,
+                        shared_inter_dim: int = 0, first_moe_layer: int = 0,
+                        act_type: int = QMX_MOE_ACT_SWIGLU, flags: int = QMX_MOE_FLAG_NORM_TOPK,
+                        route_scale: float = 1.0) -> bytes:
+    return struct.pack(
+        EXT_MOE_FMT,
+        int(num_experts),
+        int(top_k),
+        int(expert_inter_dim),
+        int(shared_inter_dim),
+        int(first_moe_layer),
+        int(act_type) & 0xFF,
+        int(flags) & 0xFF,
+        float(route_scale),
+        b"\x00" * 12,
+    )
 
 
 def pack_model_meta_tlv(arch_name: str, packer_ver: str = QMX_PACKER_VER, chat_hint: int = 0) -> bytes:
@@ -712,27 +750,30 @@ def build_layer_recipe(config: dict):
         ops.append((norm_op, 0, TID_ATTN_POST_NORM, BUF_XB2, BUF_XB2))
     ops.append((QMX_OP_RESIDUAL_ADD, 0, TID_NONE, BUF_XB2, BUF_X))
 
-    # 4. FFN Norm + Gate/Up + Non-linearity
+    # 4. FFN Norm + Sparse MoE or Dense Gate/Up/Down
     ops.append((norm_op, 0, TID_FFN_NORM, BUF_X, BUF_XB))
     if has_norm_bias:
         ops.append((QMX_OP_ADD_BIAS, 0, TID_FFN_NORM_BIAS, BUF_XB, BUF_XB))
-    ops.append((QMX_OP_QUANT_ACT, 0, TID_NONE, BUF_XB, BUF_XB))
-    ops.append((QMX_OP_MATMUL, 0, TID_FFN_GATE, BUF_XB, BUF_HB_GATE))
-    ops.append((QMX_OP_MATMUL, 0, TID_FFN_UP, BUF_XB, BUF_HB_UP))
-
-    if act_type == "relu2":
-        ops.append((QMX_OP_RELU2, 0, TID_NONE, BUF_HB_GATE, BUF_HB_UP))
-    elif act_type == "geglu":
-        ops.append((QMX_OP_GEGLU, 0, TID_NONE, BUF_HB_GATE, BUF_HB_UP))
+    if config.get("is_moe", False):
+        ops.append((QMX_OP_MOE_FFN, 0, TID_NONE, BUF_XB, BUF_XB2))
     else:
-        ops.append((QMX_OP_SWIGLU, 0, TID_NONE, BUF_HB_GATE, BUF_HB_UP))
+        ops.append((QMX_OP_QUANT_ACT, 0, TID_NONE, BUF_XB, BUF_XB))
+        ops.append((QMX_OP_MATMUL, 0, TID_FFN_GATE, BUF_XB, BUF_HB_GATE))
+        ops.append((QMX_OP_MATMUL, 0, TID_FFN_UP, BUF_XB, BUF_HB_UP))
 
-    # 5. Optional BitNet SubNorm before W2 + Down Projection + Optional Post-FFN Norm + Residual
-    if has_subnorm:
-        sub_tid = TID_FFN_SUBNORM if config.get("has_subnorm_weights", False) else TID_NONE
-        ops.append((QMX_OP_SUBNORM, 0, sub_tid, BUF_HB_UP, BUF_HB_UP))
-    ops.append((QMX_OP_QUANT_ACT, 0, TID_NONE, BUF_HB_UP, BUF_HB_UP))
-    ops.append((QMX_OP_MATMUL, 0, TID_FFN_DOWN, BUF_HB_UP, BUF_XB2))
+        if act_type == "relu2":
+            ops.append((QMX_OP_RELU2, 0, TID_NONE, BUF_HB_GATE, BUF_HB_UP))
+        elif act_type == "geglu":
+            ops.append((QMX_OP_GEGLU, 0, TID_NONE, BUF_HB_GATE, BUF_HB_UP))
+        else:
+            ops.append((QMX_OP_SWIGLU, 0, TID_NONE, BUF_HB_GATE, BUF_HB_UP))
+
+        # 5. Optional BitNet SubNorm before W2 + Down Projection
+        if has_subnorm:
+            sub_tid = TID_FFN_SUBNORM if config.get("has_subnorm_weights", False) else TID_NONE
+            ops.append((QMX_OP_SUBNORM, 0, sub_tid, BUF_HB_UP, BUF_HB_UP))
+        ops.append((QMX_OP_QUANT_ACT, 0, TID_NONE, BUF_HB_UP, BUF_HB_UP))
+        ops.append((QMX_OP_MATMUL, 0, TID_FFN_DOWN, BUF_HB_UP, BUF_XB2))
     if has_post_norm:
         ops.append((norm_op, 0, TID_FFN_POST_NORM, BUF_XB2, BUF_XB2))
     ops.append((QMX_OP_RESIDUAL_ADD, 0, TID_NONE, BUF_XB2, BUF_X))
@@ -2173,6 +2214,94 @@ def build_dummy_model():
     return config, specs
 
 
+def stack_expert_bank(experts: list) -> np.ndarray:
+    padded = []
+    for e_mat in experts:
+        r, c = e_mat.shape
+        pr = (TILE_ROWS - (r % TILE_ROWS)) % TILE_ROWS
+        if pr > 0:
+            e_mat = np.pad(e_mat, ((0, pr), (0, 0)), mode="constant")
+        padded.append(e_mat.astype(np.float32, copy=False))
+    return np.ascontiguousarray(np.vstack(padded), dtype=np.float32)
+
+
+def build_dummy_moe_model(num_experts: int = 4, top_k: int = 2, with_shared: bool = True):
+    rng = np.random.default_rng(2026)
+    dim = 64
+    exp_inter = 64
+    sh_inter = 32 if with_shared else 0
+    inter_dim = max(exp_inter, sh_inter)
+    n_layers, n_heads, n_kv_heads, vocab_size, seq_len = 2, 4, 4, 256, 128
+
+    vocab_pieces = [bytes([i]) for i in range(vocab_size)]
+    tok_bytes = serialize_qmx_tokenizer(vocab_pieces, [], 1, 2, -1, False)
+
+    specs = [
+        ("token_emb.weight", TID_TOKEN_EMB, 0xFFFF, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (vocab_size, dim)).astype(np.float32)),
+        ("rms_final.weight", TID_RMS_FINAL, 0xFFFF, False, QMX_PIN_CRITICAL, np.ones(dim, dtype=np.float32)),
+    ]
+    for l in range(n_layers):
+        gate_bank = stack_expert_bank([rng.normal(0, 0.05, (exp_inter, dim)) for _ in range(num_experts)])
+        up_bank   = stack_expert_bank([rng.normal(0, 0.05, (exp_inter, dim)) for _ in range(num_experts)])
+        down_bank = stack_expert_bank([rng.normal(0, 0.05, (dim, exp_inter)) for _ in range(num_experts)])
+        router_w  = rng.normal(0, 0.25, (num_experts, dim)).astype(np.float32)
+
+        specs.extend([
+            (f"blk.{l}.attn_norm",  TID_ATTN_NORM,  l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.attn_q",     TID_ATTN_Q,     l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_k",     TID_ATTN_K,     l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_v",     TID_ATTN_V,     l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_wo",    TID_ATTN_WO,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, dim)).astype(np.float32)),
+            (f"blk.{l}.ffn_norm",   TID_FFN_NORM,   l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.moe_router", TID_MOE_ROUTER, l, True,  QMX_PIN_CRITICAL,     router_w),
+            (f"blk.{l}.moe_gate",   TID_MOE_GATE,   l, True,  QMX_PIN_STREAM_ONLY,  gate_bank),
+            (f"blk.{l}.moe_up",     TID_MOE_UP,     l, True,  QMX_PIN_STREAM_ONLY,  up_bank),
+            (f"blk.{l}.moe_down",   TID_MOE_DOWN,   l, True,  QMX_PIN_STREAM_ONLY,  down_bank),
+        ])
+        if with_shared:
+            specs.extend([
+                (f"blk.{l}.moe_sh_gate", TID_MOE_SH_GATE, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (sh_inter, dim)).astype(np.float32)),
+                (f"blk.{l}.moe_sh_up",   TID_MOE_SH_UP,   l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (sh_inter, dim)).astype(np.float32)),
+                (f"blk.{l}.moe_sh_down", TID_MOE_SH_DOWN, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, sh_inter)).astype(np.float32)),
+            ])
+
+    moe_flags = QMX_MOE_FLAG_NORM_TOPK | (QMX_MOE_FLAG_HAS_SHARED if with_shared else 0)
+    config = {
+        "vocab_size": vocab_size,
+        "max_seq_len": seq_len,
+        "hidden_dim": dim,
+        "intermediate_dim": inter_dim,
+        "num_layers": n_layers,
+        "num_heads": n_heads,
+        "num_kv_heads": n_kv_heads,
+        "head_dim": dim // n_heads,
+        "rotary_dim": dim // n_heads,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "shared_classifier": True,
+        "rope_split_half": False,
+        "llama3_rope_scale": False,
+        "has_qkv_bias": False,
+        "has_o_bias": False,
+        "has_subnorm": False,
+        "has_subnorm_weights": False,
+        "activation": "swiglu",
+        "is_bitnet": False,
+        "is_moe": True,
+        "moe_num_experts": num_experts,
+        "moe_top_k": top_k,
+        "moe_expert_inter_dim": exp_inter,
+        "moe_shared_inter_dim": sh_inter,
+        "moe_first_layer": 0,
+        "moe_act_type": QMX_MOE_ACT_SWIGLU,
+        "moe_flags": moe_flags,
+        "moe_route_scale": 1.0,
+        "arch_name": "dummy_moe",
+        "tokenizer_bytes": tok_bytes,
+    }
+    return config, specs
+
+
 def estimate_param_count(config: dict) -> int:
     dim = config["hidden_dim"]
     inter = config["intermediate_dim"]
@@ -2235,6 +2364,21 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
     tok_bytes = config.get("tokenizer_bytes") or b""
 
     ext_chunks = list(config.get("ext_chunks") or [])
+    if config.get("is_moe", False):
+        ext_chunks.insert(0, (
+            QMX_TAG_MOE_CONFIG,
+            QMX_EXT_FLAG_CRITICAL,
+            pack_moe_config_tlv(
+                num_experts=config["moe_num_experts"],
+                top_k=config["moe_top_k"],
+                expert_inter_dim=config["moe_expert_inter_dim"],
+                shared_inter_dim=config.get("moe_shared_inter_dim", 0),
+                first_moe_layer=config.get("moe_first_layer", 0),
+                act_type=config.get("moe_act_type", QMX_MOE_ACT_SWIGLU),
+                flags=config.get("moe_flags", QMX_MOE_FLAG_NORM_TOPK),
+                route_scale=config.get("moe_route_scale", 1.0),
+            ),
+        ))
     if not compact_align:
         arch_name = str(config.get("arch_name") or "unknown")
         ext_chunks.append((QMX_TAG_MODEL_META, 0, pack_model_meta_tlv(arch_name, QMX_PACKER_VER, 0)))
@@ -2294,7 +2438,7 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
 
             cur_abs = pad_file(f, tensor_align)
 
-            if is_2d:
+            if is_2d and tid != TID_MOE_ROUTER:
                 assert arr.ndim == 2
                 orig_rows, orig_cols = arr.shape
                 if tid == TID_LM_HEAD or (tid == TID_TOKEN_EMB and config.get("shared_classifier", True)):
@@ -2323,18 +2467,22 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
                 tile_rows = TILE_ROWS
                 del scales_b, data_b
             else:
-                flat = arr.astype(np.float32).reshape(-1)
-                orig_rows = 1
-                orig_cols = flat.shape[0]
+                arr_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+                if is_2d and arr_f32.ndim == 2:
+                    orig_rows, orig_cols = arr_f32.shape
+                else:
+                    arr_f32 = arr_f32.reshape(-1)
+                    orig_rows = 1
+                    orig_cols = arr_f32.shape[0]
                 use_qtype = QMX_QUANT_FP32
                 scales_off = 0
                 data_off = cur_abs - payload_offset
-                raw_f32 = flat.tobytes()
+                raw_f32 = arr_f32.tobytes()
                 f.write(raw_f32)
                 data_sz = len(raw_f32)
                 pad_file(f, CACHE_ALIGN)
                 tile_rows = 1
-                del flat, raw_f32
+                del arr_f32, raw_f32
 
             if pin_prio == QMX_PIN_CRITICAL:
                 critical_bytes += align_up(data_sz, CACHE_ALIGN)
@@ -2555,6 +2703,9 @@ def inspect_qmx(path: str):
                     an_s = an.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
                     pv_s = pv.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
                     detail = f" -> arch='{an_s}', packer='{pv_s}', chat_hint={chint}"
+                elif ctag == QMX_TAG_MOE_CONFIG and csz >= 32:
+                    ne, tk, ei, si, fl, at, mf, rs, _ = struct.unpack_from(EXT_MOE_FMT, cval, 0)
+                    detail = f" -> experts={ne}, top_k={tk}, exp_inter={ei}, sh_inter={si}, first_L={fl}, act={at}, flags=0x{mf:02X}, scale={rs:.2f}"
                 print(f"    - {tlabel} ({crit}, {csz} B){detail}")
                 epos += align_up(csz, 8)
 
@@ -2582,6 +2733,7 @@ def main():
     parser.add_argument("--input", "-i", type=str, help="Karpathy llama2.c .bin checkpoint")
     parser.add_argument("--tokenizer", "-z", type=str, help="External tokenizer.bin (for Karpathy .bin)")
     parser.add_argument("--dummy", action="store_true", help="Generate synthetic micro-model for testing")
+    parser.add_argument("--dummy-moe", action="store_true", help="Generate synthetic 4-expert Sparse MoE micro-model for testing")
     parser.add_argument("--output", "-o", type=str, help="Output .qmx file path")
     parser.add_argument("--quant", "-q", choices=["binary", "ternary", "q4", "q8", "q4_r32", "q8_r32"], default="q4")
     parser.add_argument("--max-seq", type=int, default=0, help="Override max_seq_len stored in cartridge header")
@@ -2613,6 +2765,11 @@ def main():
 
     if args.dummy:
         cfg, t_specs = build_dummy_model()
+        hybrid = False
+        if compact is None:
+            compact = False
+    elif args.dummy_moe:
+        cfg, t_specs = build_dummy_moe_model()
         hybrid = False
         if compact is None:
             compact = False

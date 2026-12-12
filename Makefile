@@ -16,13 +16,15 @@ PPL_SRCS    = $(APP_COMMON) apps/qmx-ppl/main.c
 SERVER_SRCS = $(APP_COMMON) plugins/plugin_json_grammar.c plugins/plugin_http_reader.c apps/qmx-server/qmx_server.c apps/qmx-server/main.c
 RETRO_SRCS  = $(CORE_SRCS) $(TERM_SRCS)
 
-HEADERS     = $(wildcard include/*.h)
-CORE_OBJS   = $(patsubst src/%.c,build/host/%.o,$(CORE_SRCS))
-KERNEL_OBJS = $(patsubst src/%.c,build/host/%.o,$(KERNEL_SRCS))
-LIBQMX      = build/host/libqmx.a
-SAN_OBJS    = $(patsubst src/%.c,build/san/%.o,$(CORE_SRCS) $(KERNEL_SRCS))
-LIBQMX_SAN  = build/san/libqmx_san.a
-WIN64_OBJS  = $(patsubst src/%.c,build/win64/%.o,$(CORE_SRCS) $(KERNEL_SRCS))
+HEADERS      = $(wildcard include/*.h)
+CORE_OBJS    = $(patsubst src/%.c,build/host/%.o,$(CORE_SRCS))
+KERNEL_OBJS  = $(patsubst src/%.c,build/host/%.o,$(KERNEL_SRCS))
+LIBQMX       = build/host/libqmx.a
+SAN_OBJS     = $(patsubst src/%.c,build/san/%.o,$(CORE_SRCS) $(KERNEL_SRCS))
+LIBQMX_SAN   = build/san/libqmx_san.a
+WIN64_OBJS   = $(patsubst src/%.c,build/win64/%.o,$(CORE_SRCS) $(KERNEL_SRCS))
+WIN32_OBJS   = $(patsubst src/%.c,build/win32/%.o,$(CORE_SRCS) $(KERNEL_SRCS))
+LINUX32_OBJS = $(patsubst src/%.c,build/linux32/%.o,$(CORE_SRCS) $(KERNEL_SRCS))
 
 CFLAGS_STD  = -std=c99 -Wall -Wextra -Iinclude -fno-builtin
 HOST_ARCH_FLAGS ?= $(if $(filter x86_64,$(shell uname -m 2>/dev/null)),-march=x86-64,)
@@ -37,7 +39,7 @@ RETRO_3DNOW_FLAGS = -march=k6-2 -mtune=k6-2 -m3dnow -mno-sse -mno-sse2 -DQMX_CUS
 WIN98_DEFS        = -D__USE_MINGW_ANSI_STDIO=0 -DQMX_WIN98_COMPAT
 SAN_FLAGS         = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1
 
-.PHONY: all libqmx host cli term ppl server plugins amalgamate test-amalgamate check-m32 x86-p54c x86-mmx k6-3dnow win98 win98-p54c win98-mmx win98-3dnow win64 dos dos-486 dos-mmx dos-3dnow dos-multi test test-san fuzz test-mcu-nomalloc test-isa retro-dist tui clean
+.PHONY: all libqmx host cli term ppl server plugins amalgamate test-amalgamate check-m32 x86-p54c x86-mmx k6-3dnow win98 win98-p54c win98-mmx win98-3dnow win64 win32 linux32 dos dos-486 dos-mmx dos-3dnow dos-multi test test-san fuzz test-mcu-nomalloc test-isa retro-dist tui clean
 
 all: host
 
@@ -145,6 +147,42 @@ win64:
     echo "[OK] Built native Win64 binaries: qmx_win64.exe, qmx_term_win64.exe, qmx_ppl_win64.exe & qmx_server_win64.exe"; \
   fi
 
+win32:
+> @if ! command -v $(WIN32_CC) >/dev/null 2>&1; then \
+    echo "[SKIP] '$(WIN32_CC)' not installed (install: sudo apt install gcc-mingw-w64-i686)."; \
+  else \
+    mkdir -p build/win32 && \
+    for s in $(CORE_SRCS); do \
+      base=$$(basename $$s .c); \
+      $(WIN32_CC) $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -c $$s -o build/win32/$$base.o || exit 1; \
+    done && \
+    for s in $(KERNEL_SRCS); do \
+      base=$$(basename $$s .c); \
+      $(WIN32_CC) $(CFLAGS_STD) -O3 -c $$s -o build/win32/$$base.o || exit 1; \
+    done && \
+    $(WIN32_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -Wl,--large-address-aware $(CLI_SRCS) $(WIN32_OBJS) -o qmx_win32.exe && \
+    $(WIN32_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -Wl,--large-address-aware $(TERM_SRCS) $(WIN32_OBJS) -o qmx_term_win32.exe && \
+    $(WIN32_CC) $(CFLAGS_STD) -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -Wl,--large-address-aware $(PPL_SRCS) $(WIN32_OBJS) -lm -o qmx_ppl_win32.exe && \
+    $(WIN32_CC) $(CFLAGS_STD) -D_WIN32_WINNT=0x0601 -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -O3 -Wl,--large-address-aware $(SERVER_SRCS) $(WIN32_OBJS) -lws2_32 -lm -o qmx_server_win32.exe && \
+    echo "[OK] Built native Win32 (x86) binaries: qmx_win32.exe, qmx_term_win32.exe, qmx_ppl_win32.exe & qmx_server_win32.exe"; \
+  fi
+
+linux32: check-m32
+> mkdir -p build/linux32
+> @for s in $(CORE_SRCS); do \
+    base=$$(basename $$s .c); \
+    $(CC) -m32 -march=i686 $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -pthread -O3 -c $$s -o build/linux32/$$base.o || exit 1; \
+  done
+> @for s in $(KERNEL_SRCS); do \
+    base=$$(basename $$s .c); \
+    $(CC) -m32 -march=i686 $(CFLAGS_STD) -O3 -c $$s -o build/linux32/$$base.o || exit 1; \
+  done
+> $(CC) -m32 -march=i686 $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -pthread -O3 $(CLI_SRCS) $(LINUX32_OBJS) -lm -ldl -o qmx_linux32
+> $(CC) -m32 -march=i686 $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -pthread -O3 $(TERM_SRCS) $(LINUX32_OBJS) -lm -ldl -o qmx_term_linux32
+> $(CC) -m32 -march=i686 $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -pthread -O3 $(PPL_SRCS) $(LINUX32_OBJS) -lm -ldl -o qmx_ppl_linux32
+> $(CC) -m32 -march=i686 $(CFLAGS_STD) -DQMX_USE_MMAP -DQMX_ENABLE_THREADS -DQMX_ENABLE_DYNAMIC_PLUGINS -pthread -O3 $(SERVER_SRCS) $(LINUX32_OBJS) -lm -ldl -o qmx_server_linux32
+> @echo "[OK] Built Linux 32-bit (i686) binaries: qmx_linux32, qmx_term_linux32, qmx_ppl_linux32 & qmx_server_linux32"
+
 dos-486: $(RETRO_SRCS) src/kernels_p54c.c
 > @command -v $(DOS_CC) >/dev/null 2>&1 || (echo "[SKIP/ERROR] DJGPP '$(DOS_CC)' not found." && exit 1)
 > $(DOS_CC) $(CFLAGS_STD) $(RETRO_486_FLAGS) -O3 -s $(RETRO_SRCS) src/kernels_p54c.c -o qmx_486.exe
@@ -184,6 +222,7 @@ test: host plugins
 > python3 tools/qmx_pack.py --dummy -q q4 -o test_q4.qmx
 > python3 tools/qmx_pack.py --dummy -q ternary -o test_ternary.qmx
 > python3 tools/qmx_pack.py --dummy -q q8 -o test_q8.qmx
+> python3 tools/qmx_pack.py --dummy-moe -q q4_r32 -o test_moe_q4.qmx
 > python3 tools/qmx_pack.py --info test_q4.qmx
 > python3 tests/test_packer.py
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) -O2 tests/test_ops.c $(LIBQMX) -lm -pthread $(HOST_LIBS) -o build/host/test_ops
@@ -212,6 +251,8 @@ test: host plugins
 > ./build/host/test_server test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_accel.c plugins/plugin_mock_accel.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_accel
 > ./build/host/test_accel test_q4.qmx build/plugins
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_moe.c plugins/plugin_mock_accel.c $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_moe
+> ./build/host/test_moe test_moe_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_profiles.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_profiles
 > ./build/host/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) -O2 tests/test_session.c $(APP_COMMON) $(LIBQMX) -lm $(HOST_LIBS) -o build/host/test_session
@@ -226,6 +267,7 @@ test: host plugins
 
 test-san: $(LIBQMX_SAN) plugins
 > @test -f test_q4.qmx || python3 tools/qmx_pack.py --dummy -q q4 -o test_q4.qmx
+> @test -f test_moe_q4.qmx || python3 tools/qmx_pack.py --dummy-moe -q q4_r32 -o test_moe_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(SAN_FLAGS) tests/test_ops.c $(LIBQMX_SAN) -lm -pthread $(HOST_LIBS) -o build/san/test_ops
 > ./build/san/test_ops
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_vm.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_vm
@@ -252,6 +294,8 @@ test-san: $(LIBQMX_SAN) plugins
 > ./build/san/test_server test_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_accel.c plugins/plugin_mock_accel.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_accel
 > ./build/san/test_accel test_q4.qmx build/plugins
+> $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_moe.c plugins/plugin_mock_accel.c $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_moe
+> ./build/san/test_moe test_moe_q4.qmx
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_profiles.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_profiles
 > ./build/san/test_profiles
 > $(CC) $(HOST_ARCH_FLAGS) $(CFLAGS_STD) $(HOST_FLAGS) $(SAN_FLAGS) tests/test_session.c $(APP_COMMON) $(LIBQMX_SAN) -lm $(HOST_LIBS) -o build/san/test_session
@@ -270,14 +314,14 @@ fuzz:
     mkdir -p build/fuzz/corpus && \
     cp -f test_q4.qmx build/fuzz/corpus/ && \
     clang -std=c99 -Wall -Wextra -Iinclude -fno-builtin -DQMX_LIBFUZZER -DQMX_NO_THREADS -DQMX_NO_SIMD -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -g -O1 tests/fuzz_loader.c $(CORE_SRCS) -lm -o build/fuzz/fuzz_loader && \
-	./build/fuzz/fuzz_loader build/fuzz/corpus -max_total_time=$(FUZZ_TIME); \
+    ./build/fuzz/fuzz_loader build/fuzz/corpus -max_total_time=$(FUZZ_TIME); \
   fi
 
 test-mcu-nomalloc:
 > mkdir -p build/mcu_nomalloc
 > for s in $(CORE_SRCS); do \
     base=$$(basename $$s .c); \
-	$(CC) $(CFLAGS_STD) -DQMX_NO_STDIO -DQMX_NO_MALLOC -DQMX_NO_THREADS -DQMX_NO_MMAP -DQMX_NO_SIMD -DQMX_NO_CUSTOM_BACKENDS -DQMX_NO_PLUGINS -O2 -c $$s -o build/mcu_nomalloc/$$base.o || exit 1; \
+    $(CC) $(CFLAGS_STD) -DQMX_NO_STDIO -DQMX_NO_MALLOC -DQMX_NO_THREADS -DQMX_NO_MMAP -DQMX_NO_SIMD -DQMX_NO_CUSTOM_BACKENDS -DQMX_NO_PLUGINS -O2 -c $$s -o build/mcu_nomalloc/$$base.o || exit 1; \
   done
 > @! nm -u build/mcu_nomalloc/*.o | grep -E '\b(malloc|calloc|realloc|free|fopen|fread|fseek|fseeko|ftell|ftello|printf|fprintf)\b' || (echo "[ERROR] Forbidden heap/stdio symbol in QMX_NO_MALLOC/QMX_NO_STDIO build!" && exit 1)
 > @echo "[PASS] MCU 0-malloc / 0-stdio verification passed (0 heap & stdio symbols)!"
@@ -316,7 +360,7 @@ tui: term
 > ./qmx-term -m test_q4.qmx --ru
 
 clean:
-> rm -rf build dist dist_retro qmx qmx-term qmx-ppl qmx-server qmx_p54c qmx_mmx qmx_3dnow qmx*.exe test_*.qmx dummy.qmx test_ops test_vm test_simd test_tokenizer test_security_and_stress build_*.o QMX.CFG
+> rm -rf build dist dist_retro qmx qmx-term qmx-ppl qmx-server qmx_linux32 qmx_term_linux32 qmx_ppl_linux32 qmx_server_linux32 qmx_p54c qmx_mmx qmx_3dnow qmx*.exe test_*.qmx dummy.qmx test_ops test_vm test_simd test_tokenizer test_security_and_stress build_*.o QMX.CFG
 
 ANDROID_ARM32_CC ?= armv7a-linux-androideabi24-clang
 

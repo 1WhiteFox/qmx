@@ -1705,6 +1705,268 @@ int qmx_vm_accel_host_rope_attn(void *host_ctx, uint32_t layer_idx,
 }
 #endif
 
+static void qmx_slice_expert_tensor(const QmxTensor *bank, uint32_t expert_idx,
+                                    uint32_t exp_rows, QmxTensor *out) {
+    *out = *bank;
+    uint32_t stride_tr = (uint32_t)qmx_align_up(exp_rows, QMX_TILE_ROWS) / QMX_TILE_ROWS;
+    uint32_t n_tc      = (uint32_t)qmx_align_up(bank->cols, QMX_TILE_COLS) / QMX_TILE_COLS;
+    uint64_t exp_tiles = (uint64_t)stride_tr * (uint64_t)n_tc;
+    uint64_t tile_off  = (uint64_t)expert_idx * exp_tiles;
+    size_t   t_bytes   = qmx_tile_data_bytes(bank->quant_type);
+    size_t   sc_bytes  = qmx_scale_tile_bytes(bank->quant_type);
+    uint64_t d_off     = tile_off * (uint64_t)t_bytes;
+    uint64_t s_off     = tile_off * (uint64_t)sc_bytes;
+    out->rows          = exp_rows;
+    out->data_offset   = bank->data_offset + d_off;
+    out->scales_offset = bank->scales_offset + s_off;
+    out->data_size     = exp_tiles * (uint64_t)t_bytes;
+    if (bank->data != NULL) {
+        out->data = (const uint8_t *)bank->data + (size_t)d_off;
+    }
+    if (bank->scales != NULL) {
+        out->scales = (const float *)((const uint8_t *)bank->scales + (size_t)s_off);
+    }
+}
+
+static void moe_apply_act_and_quant(const QmxBackendOps *ops, int need16, uint8_t act_type,
+                                    float *gate_vec, float *up_vec,
+                                    int8_t *xq, int16_t *xq16, int8_t *xq_eo,
+                                    int32_t *xsums, float *xs, uint32_t width) {
+    if (act_type == QMX_MOE_ACT_SWIGLU) {
+        if (ops->swiglu_quant) {
+            ops->swiglu_quant(gate_vec, up_vec, xq, need16 ? xq16 : NULL, xs, width);
+        } else {
+            qmx_swiglu_quant_scalar(gate_vec, up_vec, xq, need16 ? xq16 : NULL, xs, width);
+        }
+    } else {
+        if (act_type == QMX_MOE_ACT_GEGLU) {
+            for (uint32_t i = 0u; i < width; i++) {
+                float x = gate_vec[i];
+                float z = 0.7978845608f * (x + 0.044715f * x * x * x);
+                float th;
+                if (z > 20.0f) th = 1.0f;
+                else if (z < -20.0f) th = -1.0f;
+                else {
+                    float e2z = qmx_expf(2.0f * z);
+                    th = (e2z - 1.0f) / (e2z + 1.0f);
+                }
+                up_vec[i] = 0.5f * x * (1.0f + th) * up_vec[i];
+            }
+        } else {
+            for (uint32_t i = 0u; i < width; i++) {
+                float v = (gate_vec[i] > 0.0f) ? (gate_vec[i] * gate_vec[i]) : 0.0f;
+                up_vec[i] = v * up_vec[i];
+            }
+        }
+        ops->prepare_act(up_vec, xq, need16 ? xq16 : NULL, xs, width);
+    }
+    if (ops->prepare_act_eo && xq_eo && xsums) {
+        ops->prepare_act_eo(xq, xq_eo, xsums, width);
+    }
+}
+
+static void exec_moe_ffn(QmxModel *model, uint32_t layer_idx,
+                         uint16_t sb, uint16_t db,
+                         float *b_slots[][8],
+                         int8_t **b_xq, int16_t **b_xq16,
+                         int8_t **b_xq_eo, int32_t **b_xsums, float **b_xs,
+                         int B) {
+    if (!model->has_moe || !model->layer_moe || B <= 0 || B > QMX_PREFILL_MAX_BATCH) return;
+    const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
+    const QmxExtMoEConfig *mc = &model->moe_cfg;
+    const QmxLayerMoE *lm = &model->layer_moe[layer_idx];
+    uint32_t dim = model->header.hidden_dim;
+    int need16 = qmx_backend_needs_xq16(model->backend);
+
+    if (layer_idx < (uint32_t)mc->first_moe_layer) {
+        if (!lm->sh_gate || !lm->sh_up || !lm->sh_down) return;
+        uint32_t dw = lm->sh_gate->rows;
+        float *gate_dst[QMX_PREFILL_MAX_BATCH];
+        float *up_dst[QMX_PREFILL_MAX_BATCH];
+        float *out_dst[QMX_PREFILL_MAX_BATCH];
+        for (int b = 0; b < B; b++) {
+            ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
+            if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+                ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
+            }
+            gate_dst[b] = b_slots[b][QMX_BUF_HB_GATE];
+            up_dst[b]   = b_slots[b][QMX_BUF_HB_UP];
+            out_dst[b]  = b_slots[b][db];
+        }
+        qmx_model_matmul_batch(model, gate_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, lm->sh_gate, (int32_t)layer_idx, 0);
+        qmx_model_matmul_batch(model, up_dst,   b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, lm->sh_up,   (int32_t)layer_idx, 0);
+        for (int b = 0; b < B; b++) {
+            moe_apply_act_and_quant(ops, need16, mc->act_type,
+                                    gate_dst[b], up_dst[b],
+                                    b_xq[b], b_xq16[b], b_xq_eo[b], b_xsums[b], b_xs[b], dw);
+        }
+        qmx_model_matmul_batch(model, out_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, lm->sh_down, (int32_t)layer_idx, 0);
+        return;
+    }
+
+    if (!lm->router || !lm->gate || !lm->up || !lm->down) return;
+    uint32_t n_exp     = (uint32_t)mc->num_experts;
+    uint32_t top_k     = (uint32_t)mc->top_k;
+    uint32_t exp_inter = mc->expert_inter_dim;
+    int use_sigmoid    = (mc->flags & QMX_MOE_FLAG_SIGMOID_GATE) != 0u;
+    int norm_topk      = (mc->flags & QMX_MOE_FLAG_NORM_TOPK) != 0u;
+    float r_scale      = (mc->route_scale > 0.0f) ? mc->route_scale : 1.0f;
+    const float *rbias = (lm->router_bias && lm->router_bias->data) ? (const float *)lm->router_bias->data : NULL;
+
+    for (int b = 0; b < B; b++) {
+        memset(b_slots[b][db], 0, (size_t)dim * sizeof(float));
+    }
+
+    /* 1. Route every token in the batch to its top_k distinct experts */
+    uint16_t sel_exp[QMX_PREFILL_MAX_BATCH][QMX_MAX_MOE_TOPK];
+    float    sel_w[QMX_PREFILL_MAX_BATCH][QMX_MAX_MOE_TOPK];
+    uint64_t active_mask[4] = { 0u, 0u, 0u, 0u };
+    float    rlog[QMX_MAX_MOE_EXPERTS];
+
+    for (int b = 0; b < B; b++) {
+        if (lm->router->quant_type == QMX_QUANT_FP32 && lm->router->data != NULL) {
+            const float *rmat = (const float *)lm->router->data;
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                float v = ops->dot_f32(b_slots[b][sb], rmat + (size_t)e * dim, dim);
+                if (rbias) v += rbias[e];
+                rlog[e] = v;
+            }
+        } else {
+            ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
+            if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+                ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
+            }
+            float *rdst[1] = { rlog };
+            qmx_model_matmul_batch(model, rdst, &b_xq[b], &b_xq16[b], &b_xq_eo[b], &b_xsums[b], &b_xs[b],
+                                   1, lm->router, (int32_t)layer_idx, 0);
+            if (rbias) {
+                for (uint32_t e = 0u; e < n_exp; e++) rlog[e] += rbias[e];
+            }
+        }
+
+        if (use_sigmoid) {
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                rlog[e] = 1.0f / (1.0f + qmx_expf(-rlog[e]));
+            }
+        } else {
+            qmx_softmax_scalar(rlog, n_exp);
+        }
+
+        float w_sum = 0.0f;
+        for (uint32_t k = 0u; k < top_k; k++) {
+            uint32_t best_e = 0u;
+            float best_v = -3.402823466e+38f;
+            int found = 0;
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                int already = 0;
+                for (uint32_t p = 0u; p < k; p++) {
+                    if (sel_exp[b][p] == (uint16_t)e) { already = 1; break; }
+                }
+                if (already) continue;
+                if (!found || rlog[e] > best_v) {
+                    best_v = rlog[e];
+                    best_e = e;
+                    found = 1;
+                }
+            }
+            sel_exp[b][k] = (uint16_t)best_e;
+            sel_w[b][k]   = best_v;
+            w_sum += best_v;
+            active_mask[best_e >> 6u] |= (1ULL << (best_e & 63u));
+        }
+
+        float norm_mul = (norm_topk && w_sum > 0.0f) ? (r_scale / w_sum) : r_scale;
+        for (uint32_t k = 0u; k < top_k; k++) {
+            sel_w[b][k] *= norm_mul;
+        }
+    }
+
+    /* 2. Execute each unique active expert once across all tokens that picked it */
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        if (((active_mask[e >> 6u] >> (e & 63u)) & 1ULL) == 0ULL) continue;
+
+        int      g_b[QMX_PREFILL_MAX_BATCH];
+        float    g_w[QMX_PREFILL_MAX_BATCH];
+        float   *g_gate_dst[QMX_PREFILL_MAX_BATCH];
+        float   *g_up_dst[QMX_PREFILL_MAX_BATCH];
+        float   *g_tmp_dst[QMX_PREFILL_MAX_BATCH];
+        int8_t  *g_xq[QMX_PREFILL_MAX_BATCH];
+        int16_t *g_xq16[QMX_PREFILL_MAX_BATCH];
+        int8_t  *g_xq_eo[QMX_PREFILL_MAX_BATCH];
+        int32_t *g_xsums[QMX_PREFILL_MAX_BATCH];
+        float   *g_xs[QMX_PREFILL_MAX_BATCH];
+        int cnt = 0;
+
+        for (int b = 0; b < B; b++) {
+            for (uint32_t k = 0u; k < top_k; k++) {
+                if (sel_exp[b][k] == (uint16_t)e) {
+                    g_b[cnt] = b;
+                    g_w[cnt] = sel_w[b][k];
+                    ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
+                    if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+                        ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
+                    }
+                    g_gate_dst[cnt] = b_slots[b][QMX_BUF_HB_GATE];
+                    g_up_dst[cnt]   = b_slots[b][QMX_BUF_HB_UP];
+                    g_tmp_dst[cnt]  = b_slots[b][QMX_BUF_Q];
+                    g_xq[cnt]       = b_xq[b];
+                    g_xq16[cnt]     = b_xq16[b];
+                    g_xq_eo[cnt]    = b_xq_eo[b];
+                    g_xsums[cnt]    = b_xsums[b];
+                    g_xs[cnt]       = b_xs[b];
+                    cnt++;
+                    break;
+                }
+            }
+        }
+        if (cnt == 0) continue;
+
+        QmxTensor sub_gate, sub_up, sub_down;
+        qmx_slice_expert_tensor(lm->gate, e, exp_inter, &sub_gate);
+        qmx_slice_expert_tensor(lm->up,   e, exp_inter, &sub_up);
+        qmx_slice_expert_tensor(lm->down, e, dim,       &sub_down);
+
+        qmx_model_matmul_batch(model, g_gate_dst, g_xq, g_xq16, g_xq_eo, g_xsums, g_xs, cnt, &sub_gate, (int32_t)layer_idx, 0);
+        qmx_model_matmul_batch(model, g_up_dst,   g_xq, g_xq16, g_xq_eo, g_xsums, g_xs, cnt, &sub_up,   (int32_t)layer_idx, 0);
+
+        for (int i = 0; i < cnt; i++) {
+            moe_apply_act_and_quant(ops, need16, mc->act_type,
+                                    g_gate_dst[i], g_up_dst[i],
+                                    g_xq[i], g_xq16[i], g_xq_eo[i], g_xsums[i], g_xs[i], exp_inter);
+        }
+
+        qmx_model_matmul_batch(model, g_tmp_dst, g_xq, g_xq16, g_xq_eo, g_xsums, g_xs, cnt, &sub_down, (int32_t)layer_idx, 0);
+        for (int i = 0; i < cnt; i++) {
+            ops->saxpy_f32(b_slots[g_b[i]][db], g_w[i], g_tmp_dst[i], dim);
+        }
+    }
+
+    /* 3. Optional Shared Expert (accumulates directly into db) */
+    if (lm->sh_gate && lm->sh_up && lm->sh_down && mc->shared_inter_dim > 0u) {
+        uint32_t sh_w = mc->shared_inter_dim;
+        float *gate_dst[QMX_PREFILL_MAX_BATCH];
+        float *up_dst[QMX_PREFILL_MAX_BATCH];
+        float *out_dst[QMX_PREFILL_MAX_BATCH];
+        for (int b = 0; b < B; b++) {
+            ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
+            if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+                ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
+            }
+            gate_dst[b] = b_slots[b][QMX_BUF_HB_GATE];
+            up_dst[b]   = b_slots[b][QMX_BUF_HB_UP];
+            out_dst[b]  = b_slots[b][db];
+        }
+        qmx_model_matmul_batch(model, gate_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, lm->sh_gate, (int32_t)layer_idx, 0);
+        qmx_model_matmul_batch(model, up_dst,   b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, lm->sh_up,   (int32_t)layer_idx, 0);
+        for (int b = 0; b < B; b++) {
+            moe_apply_act_and_quant(ops, need16, mc->act_type,
+                                    gate_dst[b], up_dst[b],
+                                    b_xq[b], b_xq16[b], b_xq_eo[b], b_xsums[b], b_xs[b], sh_w);
+        }
+        qmx_model_matmul_batch(model, out_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, lm->sh_down, (int32_t)layer_idx, 1);
+    }
+}
+
 static void qmx_vm_exec_chunk(QmxModel *model,
                               float *b_slots[][8],
                               int8_t **b_xq,
@@ -2175,6 +2437,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                             dst_b[i] += src_b[i];
                         }
                     }
+                    break;
+
+                case QMX_OP_MOE_FFN:
+                    exec_moe_ffn(model, l, sb, db, b_slots, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B);
                     break;
 
                 default:

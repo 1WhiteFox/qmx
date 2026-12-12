@@ -66,6 +66,8 @@ typedef struct {
     uint8_t         has_critical_ext;
     uint8_t         has_model_meta;
     QmxExtModelMeta model_meta;
+    uint8_t         has_moe;
+    QmxExtMoEConfig moe_cfg;
     uint64_t  payload_offset_64;
     uint64_t  payload_size_64;
     uint32_t  orig_max_seq_len;
@@ -398,6 +400,20 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
             case QMX_OP_RESIDUAL_ADD:
                 if (dim > src_cap || dim > dst_cap) return -1;
                 break;
+            case QMX_OP_MOE_FFN:
+                if (!model->has_moe || !model->layer_moe) return -1;
+                if (dim > src_cap || dim > dst_cap) return -1;
+                if (inst->src_buf == inst->dst_buf ||
+                    inst->src_buf == QMX_BUF_Q || inst->dst_buf == QMX_BUF_Q ||
+                    inst->src_buf == QMX_BUF_HB_GATE || inst->dst_buf == QMX_BUF_HB_GATE ||
+                    inst->src_buf == QMX_BUF_HB_UP || inst->dst_buf == QMX_BUF_HB_UP) {
+                    return -1;
+                }
+                if (model->moe_cfg.expert_inter_dim > inter_dim ||
+                    model->moe_cfg.shared_inter_dim > inter_dim) {
+                    return -1;
+                }
+                break;
             default:
                 break;
         }
@@ -432,6 +448,74 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
             } else if (inst->op == QMX_OP_ADD_BIAS) {
                 if (!w || w->quant_type != QMX_QUANT_FP32 || w->cols > dst_cap) {
                     return -1;
+                }
+            } else if (inst->op == QMX_OP_MOE_FFN) {
+                QmxLayerMoE *lm = &model->layer_moe[l];
+                const QmxExtMoEConfig *mc = &model->moe_cfg;
+                if (l < (uint32_t)mc->first_moe_layer) {
+                    lm->sh_gate = qmx_find_tensor(model, (uint16_t)l, QMX_TID_FFN_GATE);
+                    lm->sh_up   = qmx_find_tensor(model, (uint16_t)l, QMX_TID_FFN_UP);
+                    lm->sh_down = qmx_find_tensor(model, (uint16_t)l, QMX_TID_FFN_DOWN);
+                    if (!lm->sh_gate || !lm->sh_up || !lm->sh_down ||
+                        lm->sh_gate->quant_type == QMX_QUANT_FP32 ||
+                        lm->sh_up->quant_type == QMX_QUANT_FP32 ||
+                        lm->sh_down->quant_type == QMX_QUANT_FP32 ||
+                        lm->sh_gate->cols != dim || lm->sh_up->cols != dim ||
+                        lm->sh_gate->rows > inter_dim || lm->sh_up->rows != lm->sh_gate->rows ||
+                        lm->sh_down->rows != dim || lm->sh_down->cols != lm->sh_gate->rows) {
+                        return -1;
+                    }
+                } else {
+                    uint32_t exp_stride_inter = (uint32_t)qmx_align_up(mc->expert_inter_dim, QMX_TILE_ROWS);
+                    uint32_t exp_stride_dim   = (uint32_t)qmx_align_up(dim, QMX_TILE_ROWS);
+                    uint32_t need_gu_rows     = (uint32_t)mc->num_experts * exp_stride_inter;
+                    uint32_t need_dn_rows     = (uint32_t)mc->num_experts * exp_stride_dim;
+
+                    lm->router      = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_ROUTER);
+                    lm->router_bias = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_ROUTER_BIAS);
+                    lm->gate        = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_GATE);
+                    lm->up          = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_UP);
+                    lm->down        = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_DOWN);
+                    lm->sh_gate     = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_SH_GATE);
+                    lm->sh_up       = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_SH_UP);
+                    lm->sh_down     = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_SH_DOWN);
+
+                    if (!lm->router || lm->router->rows != (uint32_t)mc->num_experts || lm->router->cols != dim) {
+                        return -1;
+                    }
+                    if (lm->router->quant_type == QMX_QUANT_FP32 && lm->router->pin_priority != QMX_PIN_CRITICAL) {
+                        return -1;
+                    }
+                    if (lm->router_bias != NULL) {
+                        if (lm->router_bias->quant_type != QMX_QUANT_FP32 ||
+                            lm->router_bias->pin_priority != QMX_PIN_CRITICAL ||
+                            lm->router_bias->cols != (uint32_t)mc->num_experts) {
+                            return -1;
+                        }
+                    }
+                    if (!lm->gate || !lm->up || !lm->down ||
+                        lm->gate->quant_type == QMX_QUANT_FP32 ||
+                        lm->up->quant_type == QMX_QUANT_FP32 ||
+                        lm->down->quant_type == QMX_QUANT_FP32 ||
+                        lm->gate->rows != need_gu_rows || lm->gate->cols != dim ||
+                        lm->up->rows != need_gu_rows || lm->up->cols != dim ||
+                        lm->down->rows != need_dn_rows || lm->down->cols != mc->expert_inter_dim) {
+                        return -1;
+                    }
+                    int want_sh = ((mc->flags & QMX_MOE_FLAG_HAS_SHARED) != 0u) ||
+                                  (lm->sh_gate != NULL || lm->sh_up != NULL || lm->sh_down != NULL);
+                    if (want_sh) {
+                        if (!lm->sh_gate || !lm->sh_up || !lm->sh_down ||
+                            mc->shared_inter_dim == 0u ||
+                            lm->sh_gate->quant_type == QMX_QUANT_FP32 ||
+                            lm->sh_up->quant_type == QMX_QUANT_FP32 ||
+                            lm->sh_down->quant_type == QMX_QUANT_FP32 ||
+                            lm->sh_gate->rows != mc->shared_inter_dim || lm->sh_gate->cols != dim ||
+                            lm->sh_up->rows != mc->shared_inter_dim || lm->sh_up->cols != dim ||
+                            lm->sh_down->rows != dim || lm->sh_down->cols != mc->shared_inter_dim) {
+                            return -1;
+                        }
+                    }
                 }
             }
         }
@@ -632,6 +716,24 @@ static int qmx_parse_ext_tlv(const QmxSource *src, uint64_t ext_off64, uint64_t 
             plan->model_meta.packer_ver[sizeof(plan->model_meta.packer_ver) - 1u] = '\0';
             plan->has_model_meta = 1u;
             handled = 1;
+        } else if (ch.tag == (uint16_t)QMX_TAG_MOE_CONFIG) {
+            if (ch.size < (uint32_t)sizeof(QmxExtMoEConfig)) return -1;
+            QmxExtMoEConfig mc;
+            if (qmx_src_read(src, val_off, &mc, sizeof(mc)) != 0) return -1;
+            if (mc.num_experts < 2u || mc.num_experts > QMX_MAX_MOE_EXPERTS ||
+                mc.top_k < 1u || mc.top_k > mc.num_experts || mc.top_k > QMX_MAX_MOE_TOPK ||
+                mc.expert_inter_dim == 0u || mc.expert_inter_dim > plan->header.intermediate_dim ||
+                mc.shared_inter_dim > plan->header.intermediate_dim ||
+                mc.first_moe_layer >= plan->header.num_layers ||
+                mc.act_type > QMX_MOE_ACT_RELU2) {
+                return -1;
+            }
+            if (!(mc.route_scale > 0.0f && mc.route_scale < 1e6f)) {
+                mc.route_scale = 1.0f;
+            }
+            plan->moe_cfg = mc;
+            plan->has_moe = 1u;
+            handled = 1;
         }
 
         if (!handled && (ch.flags & QMX_EXT_FLAG_CRITICAL) != 0u) {
@@ -799,7 +901,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
             uint32_t rows = batch[k].rows;
             uint32_t cols = batch[k].cols;
             if (!qmx_valid_quant_type(qt) || rows == 0u || cols == 0u ||
-                rows > 512000u || cols > QMX_MAX_INTER_DIM) {
+                rows > 4194304u || cols > QMX_MAX_INTER_DIM) {
                 return -1;
             }
             uint64_t d_off64 = is_v11
@@ -853,6 +955,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
         qmx_add_aligned_u64(&base_arena64, recipe_map_bytes64, QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, quant_cols_bytes64, QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)h->recipe_count, QMX_CACHE_ALIGN) != 0 ||
+        (plan->has_moe && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)sizeof(QmxLayerMoE), QMX_CACHE_ALIGN) != 0) ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)plan->att_buf_dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
@@ -1089,6 +1192,8 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     model->has_critical_ext  = plan.has_critical_ext;
     model->has_model_meta    = plan.has_model_meta;
     model->model_meta        = plan.model_meta;
+    model->has_moe           = plan.has_moe;
+    model->moe_cfg           = plan.moe_cfg;
     model->emb_scale         = plan.emb_scale;
     model->logit_softcap     = plan.logit_softcap;
     model->attn_softcap      = plan.attn_softcap;
@@ -1220,6 +1325,14 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     model->recipe_tensors = (const QmxTensor **)qmx_arena_alloc(&model->arena, plan.recipe_map_bytes, QMX_CACHE_ALIGN);
     model->recipe_quant_cols = (uint32_t *)qmx_arena_alloc(&model->arena, plan.quant_cols_bytes, QMX_CACHE_ALIGN);
     model->recipe_fuse = (uint8_t *)qmx_arena_alloc(&model->arena, (size_t)h->recipe_count, QMX_CACHE_ALIGN);
+    if (plan.has_moe) {
+        model->layer_moe = (QmxLayerMoE *)qmx_arena_alloc(&model->arena, (size_t)h->num_layers * sizeof(QmxLayerMoE), QMX_CACHE_ALIGN);
+        if (!model->layer_moe) {
+            qmx_free(model);
+            return -1;
+        }
+        memset(model->layer_moe, 0, (size_t)h->num_layers * sizeof(QmxLayerMoE));
+    }
     if (!model->recipe || !model->tensors || !model->recipe_tensors || !model->recipe_quant_cols || !model->recipe_fuse) {
         qmx_free(model);
         return -1;
