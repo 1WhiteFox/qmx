@@ -25,7 +25,7 @@
     #define QMX_HAS_PREAD 0
 #endif
 
-#if !defined(QMX_NO_STDIO) && defined(_WIN32)
+#if !defined(QMX_NO_STDIO) && defined(_WIN32) && !defined(QMX_WIN98_COMPAT)
     #define QMX_HAS_WIN32_PREAD 1
     #ifndef WIN32_LEAN_AND_MEAN
         #define WIN32_LEAN_AND_MEAN
@@ -43,7 +43,7 @@
     #define QMX_HAS_MMAP 0
 #endif
 
-#if defined(QMX_USE_MMAP) && !defined(QMX_NO_MMAP) && !defined(QMX_NO_STDIO) && defined(_WIN32)
+#if defined(QMX_USE_MMAP) && !defined(QMX_NO_MMAP) && !defined(QMX_NO_STDIO) && defined(_WIN32) && !defined(QMX_WIN98_COMPAT)
     #define QMX_HAS_WIN32_MMAP 1
 #else
     #define QMX_HAS_WIN32_MMAP 0
@@ -60,8 +60,12 @@ typedef struct {
 } QmxSource;
 
 typedef struct {
-    QmxHeader header;
-    int       is_v11;
+    QmxHeader       header;
+    int             is_v11;
+    int             is_v12;
+    uint8_t         has_critical_ext;
+    uint8_t         has_model_meta;
+    QmxExtModelMeta model_meta;
     uint64_t  payload_offset_64;
     uint64_t  payload_size_64;
     uint32_t  orig_max_seq_len;
@@ -605,6 +609,48 @@ static void init_rope_inv_freq(QmxModel *model) {
     }
 }
 
+static int qmx_parse_ext_tlv(const QmxSource *src, uint64_t ext_off64, uint64_t ext_sz64, QmxLayoutPlan *plan) {
+    uint64_t pos = 0u;
+    uint32_t chunk_guard = 0u;
+    while (pos + (uint64_t)sizeof(QmxExtChunk) <= ext_sz64) {
+        if (++chunk_guard > 256u) return -1;
+        QmxExtChunk ch;
+        if (qmx_src_read(src, ext_off64 + pos, &ch, sizeof(ch)) != 0) return -1;
+        if (ch.tag == (uint16_t)QMX_TAG_END) {
+            if (ch.flags != 0u || ch.size != 0u) return -1;
+            break;
+        }
+        pos += (uint64_t)sizeof(QmxExtChunk);
+        if ((uint64_t)ch.size > ext_sz64 - pos) return -1;
+        uint64_t val_off = ext_off64 + pos;
+        int handled = 0;
+
+        if (ch.tag == (uint16_t)QMX_TAG_MODEL_META) {
+            if (ch.size < (uint32_t)sizeof(QmxExtModelMeta)) return -1;
+            if (qmx_src_read(src, val_off, &plan->model_meta, sizeof(QmxExtModelMeta)) != 0) return -1;
+            plan->model_meta.arch_name[sizeof(plan->model_meta.arch_name) - 1u] = '\0';
+            plan->model_meta.packer_ver[sizeof(plan->model_meta.packer_ver) - 1u] = '\0';
+            plan->has_model_meta = 1u;
+            handled = 1;
+        }
+
+        if (!handled && (ch.flags & QMX_EXT_FLAG_CRITICAL) != 0u) {
+            return -1;
+        }
+        if ((ch.flags & QMX_EXT_FLAG_CRITICAL) != 0u) {
+            plan->has_critical_ext = 1u;
+        }
+
+        uint64_t padded_sz = 0u;
+        if (qmx_align_up64_checked((uint64_t)ch.size, 8u, &padded_sz) != 0 ||
+            padded_sz > ext_sz64 - pos) {
+            return -1;
+        }
+        pos += padded_sz;
+    }
+    return 0;
+}
+
 static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv_type, int need_xq16, int need_xq_eo, QmxLayoutPlan *plan) {
     memset(plan, 0, sizeof(*plan));
     if (qmx_src_read(src, 0u, &plan->header, sizeof(QmxHeader)) != 0) {
@@ -613,7 +659,7 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
 
     QmxHeader *h = &plan->header;
     if (h->magic != QMX_MAGIC ||
-        (h->version != QMX_VERSION_1_0 && h->version != QMX_VERSION_1_1)) {
+        (h->version != QMX_VERSION_1_0 && h->version != QMX_VERSION_1_1 && h->version != QMX_VERSION_1_2)) {
         return -1;
     }
 
@@ -626,7 +672,9 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
     }
 
     int is_v11 = (h->version >= QMX_VERSION_1_1);
+    int is_v12 = (h->version >= QMX_VERSION_1_2);
     plan->is_v11 = is_v11;
+    plan->is_v12 = is_v12;
     uint64_t payload_off64 = is_v11
                            ? (((uint64_t)h->payload_offset_hi << 32u) | (uint64_t)h->payload_offset)
                            : (uint64_t)h->payload_offset;
@@ -697,6 +745,22 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
     if (h->tokenizer_size > 0u &&
         !qmx_range_valid64(tok_off64, (uint64_t)h->tokenizer_size, src->total_slice)) {
         return -1;
+    }
+    if (is_v12) {
+        if (h->ext_flags != 0u) return -1;
+        if (h->ext_blocks > 0u) {
+            uint64_t ext_off64 = (uint64_t)h->ext_offset;
+            uint64_t ext_sz64  = (uint64_t)h->ext_blocks * 64u;
+            if (ext_off64 < (uint64_t)sizeof(QmxHeader) || (ext_off64 & 7u) != 0u ||
+                !qmx_range_valid64(ext_off64, ext_sz64, src->total_slice)) {
+                return -1;
+            }
+            if (qmx_parse_ext_tlv(src, ext_off64, ext_sz64, plan) != 0) {
+                return -1;
+            }
+        } else if (h->ext_offset != 0u) {
+            return -1;
+        }
     }
 
     plan->orig_max_seq_len = h->max_seq_len;
@@ -1022,6 +1086,9 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     model->att_buf_dim       = plan.att_buf_dim;
     model->sliding_window    = plan.sliding_window;
     model->swa_pattern       = plan.swa_pattern;
+    model->has_critical_ext  = plan.has_critical_ext;
+    model->has_model_meta    = plan.has_model_meta;
+    model->model_meta        = plan.model_meta;
     model->emb_scale         = plan.emb_scale;
     model->logit_softcap     = plan.logit_softcap;
     model->attn_softcap      = plan.attn_softcap;
@@ -1389,7 +1456,8 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
                 memset(&res, 0, sizeof(res));
                 if (vt->bind_model(plg->plugin_ctx, &mv, &hops, model, p.accel_opts, &inst, &res) == 0 && inst != NULL) {
                     if (res.struct_size == (uint32_t)sizeof(QmxAccelBindResult) &&
-                        res.layer_begin <= res.layer_end && res.layer_end <= h->num_layers) {
+                        res.layer_begin <= res.layer_end && res.layer_end <= h->num_layers &&
+                        (!model->has_critical_ext || (res.owns_matmul_only && vt->exec_matmul))) {
                         model->accel_vtable       = vt;
                         model->accel_plugin_ctx   = plg->plugin_ctx;
                         model->accel_inst         = inst;
@@ -1417,7 +1485,7 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
 static int qmx_verify_crc_header_bounds(const QmxHeader *h, uint64_t total_slice, uint64_t *out_end) {
     if (!h || total_slice < (uint64_t)sizeof(QmxHeader)) return -1;
     if (h->magic != QMX_MAGIC ||
-        (h->version != QMX_VERSION_1_0 && h->version != QMX_VERSION_1_1)) {
+        (h->version != QMX_VERSION_1_0 && h->version != QMX_VERSION_1_1 && h->version != QMX_VERSION_1_2)) {
         return -1;
     }
     if (h->header_crc32 != 0u) {
@@ -1450,10 +1518,16 @@ static int qmx_verify_crc_header_bounds(const QmxHeader *h, uint64_t total_slice
     if (h->tokenizer_size > 0u) {
         if (qmx_checked_add_u64(tok_off, (uint64_t)h->tokenizer_size, &tok_end) != 0) return -1;
     }
+    uint64_t ext_end = 0u;
+    if (h->version >= QMX_VERSION_1_2 && h->ext_blocks > 0u) {
+        uint64_t ext_sz = (uint64_t)h->ext_blocks * 64u;
+        if (qmx_checked_add_u64((uint64_t)h->ext_offset, ext_sz, &ext_end) != 0) return -1;
+    }
     uint64_t end = (uint64_t)sizeof(QmxHeader);
     if (rec_end > end)  end = rec_end;
     if (tdir_end > end) end = tdir_end;
     if (tok_end > end)  end = tok_end;
+    if (ext_end > end)  end = ext_end;
     if (pay_end > end)  end = pay_end;
     if (end > total_slice) return -1;
     *out_end = end;

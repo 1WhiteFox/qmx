@@ -377,7 +377,7 @@ static void test_sequential_stream_reads(const char *valid_qmx) {
             if (d < 0.0f) d = -d;
             if (d > db_diff) db_diff = d;
         }
-        EXPECT_TRUE(((m_dbuf.state.stream_data_buf2 != NULL || m_dbuf.reader_thread_safe) || m_dbuf.reader_thread_safe), "Parallel I/O or double-buffer active in MT stream mode");
+        EXPECT_TRUE((m_dbuf.state.stream_data_buf2 != NULL || m_dbuf.reader_thread_safe), "Parallel I/O or double-buffer active in MT stream mode");
         EXPECT_TRUE(db_diff < 1e-5f && m_dbuf.disk_reads > 0u, "Multi-threaded Double-Buffer Stream matches RAM bit-accurately");
         qmx_free(&m_dbuf);
         qmx_free(&m_ref_db);
@@ -573,6 +573,101 @@ static void test_file_crc32_verification(const char *valid_qmx) {
     free(orig);
 }
 
+static void test_v12_tlv_extensions(const char *valid_qmx) {
+    uint8_t *orig = NULL;
+    size_t len = 0;
+    if (copy_file_bytes(valid_qmx, NULL, &orig, &len) != 0) {
+        fprintf(stderr, "[FAIL] Cannot read %s for v1.2 TLV test\n", valid_qmx);
+        g_failures++;
+        return;
+    }
+
+    QmxModel m;
+    EXPECT_TRUE(qmx_load_from_memory(&m, orig, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) == 0,
+                "Load v1.2 cartridge with TLV MODEL_META");
+    if (m.header.version == QMX_VERSION_1_2) {
+        EXPECT_TRUE(m.header.ext_blocks >= 2u && m.header.ext_offset >= sizeof(QmxHeader),
+                    "v1.2 header has valid ext_blocks and ext_offset");
+        EXPECT_TRUE(m.has_model_meta == 1u && strcmp(m.model_meta.arch_name, "dummy") == 0,
+                    "Parsed QMX_TAG_MODEL_META arch_name == 'dummy'");
+        EXPECT_TRUE(m.has_critical_ext == 0u, "Optional MODEL_META does not set has_critical_ext");
+    }
+    qmx_free(&m);
+
+    uint8_t *mut = (uint8_t *)malloc(len);
+    if (!mut) { free(orig); return; }
+
+    /* 1. Unknown optional TLV tag (flags=0) is skipped cleanly */
+    memcpy(mut, orig, len);
+    QmxHeader *h = (QmxHeader *)mut;
+    size_t ext_off = (size_t)h->ext_offset;
+    size_t ext_sz  = (size_t)h->ext_blocks * 64u;
+    size_t tail_off = ext_off + sizeof(QmxExtChunk) + sizeof(QmxExtModelMeta);
+    if (ext_sz >= sizeof(QmxExtChunk) + sizeof(QmxExtModelMeta) + 24u && tail_off + 24u <= len) {
+        QmxExtChunk opt_ch = { 0x7777u, 0u, 8u };
+        QmxExtChunk end_ch = { QMX_TAG_END, 0u, 0u };
+        memcpy(mut + tail_off, &opt_ch, sizeof(opt_ch));
+        memset(mut + tail_off + 8u, 0x5Au, 8u);
+        memcpy(mut + tail_off + 16u, &end_ch, sizeof(end_ch));
+        h->file_crc32 = 0u;
+        rehash_header_crc(mut);
+        EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) == 0,
+                    "Skip unknown optional TLV chunk cleanly");
+        qmx_free(&m);
+
+        /* 2. Unknown CRITICAL TLV tag is rejected */
+        QmxExtChunk crit_ch = { 0x7777u, QMX_EXT_FLAG_CRITICAL, 8u };
+        memcpy(mut + tail_off, &crit_ch, sizeof(crit_ch));
+        rehash_header_crc(mut);
+        EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0,
+                    "Reject unknown CRITICAL TLV chunk");
+
+        /* 3. Truncated TLV chunk (size > remaining ext_sz) is rejected */
+        QmxExtChunk trunc_ch = { 0x7777u, 0u, 4096u };
+        memcpy(mut + tail_off, &trunc_ch, sizeof(trunc_ch));
+        rehash_header_crc(mut);
+        EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0,
+                    "Reject TLV chunk overflowing ext_blocks size");
+
+        /* 4. Malformed QMX_TAG_END with non-zero size is rejected */
+        QmxExtChunk bad_end = { QMX_TAG_END, 0u, 8u };
+        memcpy(mut + tail_off, &bad_end, sizeof(bad_end));
+        rehash_header_crc(mut);
+        EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0,
+                    "Reject malformed QMX_TAG_END with non-zero size");
+    }
+
+    /* 5. Out-of-bounds ext_blocks is rejected */
+    memcpy(mut, orig, len);
+    h = (QmxHeader *)mut;
+    h->ext_blocks = 50000u;
+    h->file_crc32 = 0u;
+    rehash_header_crc(mut);
+    EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0,
+                "Reject out-of-bounds ext_blocks");
+
+    /* 6. Misaligned ext_offset is rejected */
+    memcpy(mut, orig, len);
+    h = (QmxHeader *)mut;
+    h->ext_offset += 2u;
+    h->file_crc32 = 0u;
+    rehash_header_crc(mut);
+    EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0,
+                "Reject misaligned ext_offset");
+
+    /* 7. Non-zero ext_flags is rejected */
+    memcpy(mut, orig, len);
+    h = (QmxHeader *)mut;
+    h->ext_flags = 1u;
+    h->file_crc32 = 0u;
+    rehash_header_crc(mut);
+    EXPECT_TRUE(qmx_load_from_memory(&m, mut, len, 64, QMX_BACKEND_SCALAR, QMX_KV_FP32) != 0,
+                "Reject unknown non-zero ext_flags");
+
+    free(mut);
+    free(orig);
+}
+
 int main(int argc, char **argv) {
     const char *qmx_path = (argc > 1) ? argv[1] : "test_q4.qmx";
     test_malformed_cartridges(qmx_path);
@@ -580,6 +675,7 @@ int main(int argc, char **argv) {
     test_sequential_stream_reads(qmx_path);
     test_v11_header_and_xip_tok_align(qmx_path);
     test_file_crc32_verification(qmx_path);
+    test_v12_tlv_extensions(qmx_path);
 
     if (g_failures == 0) {
         printf("[PASS] All security, BPE contraction, XIP & sequential streaming stress tests passed!\n");

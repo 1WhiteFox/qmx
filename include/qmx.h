@@ -29,7 +29,8 @@ extern "C" {
 #define QMX_TOKENIZER_MAGIC     0x4E4B4F54u
 #define QMX_VERSION_1_0         0x0100u
 #define QMX_VERSION_1_1         0x0101u
-#define QMX_VERSION             QMX_VERSION_1_1
+#define QMX_VERSION_1_2         0x0102u
+#define QMX_VERSION             QMX_VERSION_1_2
 #define QMX_RUNTIME_VERSION_STR "1.4.1"
 
 #define QMX_CACHE_ALIGN         64u
@@ -56,6 +57,17 @@ extern "C" {
 
 #define QMX_TOK_FLAG_BYTE_LEVEL     (1u << 0)
 #define QMX_TOK_FLAG_SPLIT_DIGITS   (1u << 1)
+
+#define QMX_EXT_FLAG_CRITICAL       (1u << 0)
+
+typedef enum {
+    QMX_TAG_END           = 0x0000u,
+    QMX_TAG_RECIPE_TABLE  = 0x0001u,
+    QMX_TAG_LAYER_DESC    = 0x0002u,
+    QMX_TAG_ROPE_PROFILES = 0x0003u,
+    QMX_TAG_MOE_CONFIG    = 0x0004u,
+    QMX_TAG_MODEL_META    = 0x0010u
+} QmxExtTag;
 
 typedef enum {
     QMX_KV_FP32 = 0,
@@ -311,7 +323,9 @@ typedef struct {
     uint16_t sliding_window;
     uint32_t tokenizer_offset_hi;
     uint8_t  swa_pattern;
-    uint8_t  reserved[7];
+    uint8_t  ext_flags;
+    uint16_t ext_blocks;
+    uint32_t ext_offset;
 } QmxHeader;
 
 typedef struct {
@@ -356,6 +370,19 @@ typedef struct {
     uint32_t priority;
 } QmxBpeMergeEntry;
 
+typedef struct {
+    uint16_t tag;
+    uint16_t flags;
+    uint32_t size;
+} QmxExtChunk;
+
+typedef struct {
+    char     arch_name[32];
+    char     packer_ver[16];
+    uint8_t  chat_template_hint;
+    uint8_t  reserved[15];
+} QmxExtModelMeta;
+
 #pragma pack(pop)
 
 typedef char assert_qmx_header_128b[(sizeof(QmxHeader) == 128) ? 1 : -1];
@@ -364,6 +391,11 @@ typedef char assert_qmx_hdr_norm_off[(offsetof(QmxHeader, norm_type) == 113) ? 1
 typedef char assert_qmx_hdr_swa_off[(offsetof(QmxHeader, sliding_window) == 114) ? 1 : -1];
 typedef char assert_qmx_hdr_tok_hi_off[(offsetof(QmxHeader, tokenizer_offset_hi) == 116) ? 1 : -1];
 typedef char assert_qmx_hdr_swa_pat_off[(offsetof(QmxHeader, swa_pattern) == 120) ? 1 : -1];
+typedef char assert_qmx_hdr_ext_flg_off[(offsetof(QmxHeader, ext_flags) == 121) ? 1 : -1];
+typedef char assert_qmx_hdr_ext_blk_off[(offsetof(QmxHeader, ext_blocks) == 122) ? 1 : -1];
+typedef char assert_qmx_hdr_ext_off_off[(offsetof(QmxHeader, ext_offset) == 124) ? 1 : -1];
+typedef char assert_qmx_ext_chunk_8b[(sizeof(QmxExtChunk) == 8) ? 1 : -1];
+typedef char assert_qmx_ext_meta_64b[(sizeof(QmxExtModelMeta) == 64) ? 1 : -1];
 typedef char assert_qmx_desc_64b[(sizeof(QmxTensorDesc) == 64) ? 1 : -1];
 typedef char assert_qmx_inst_8b[(sizeof(QmxInstruction) == 8) ? 1 : -1];
 typedef char assert_qmx_tok_hdr_32b[(sizeof(QmxTokenizerHeader) == 32) ? 1 : -1];

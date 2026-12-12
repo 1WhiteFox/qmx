@@ -23,7 +23,25 @@ QMX_MAGIC = 0x31584D51           # "QMX1"
 QMX_TOKENIZER_MAGIC = 0x4E4B4F54 # "TOKN"
 QMX_VERSION_1_0 = 0x0100
 QMX_VERSION_1_1 = 0x0101
-QMX_VERSION = QMX_VERSION_1_1
+QMX_VERSION_1_2 = 0x0102
+QMX_VERSION = QMX_VERSION_1_2
+QMX_PACKER_VER = "1.4.1"
+
+QMX_EXT_FLAG_CRITICAL = 1 << 0
+QMX_TAG_END           = 0x0000
+QMX_TAG_RECIPE_TABLE  = 0x0001
+QMX_TAG_LAYER_DESC    = 0x0002
+QMX_TAG_ROPE_PROFILES = 0x0003
+QMX_TAG_MOE_CONFIG    = 0x0004
+QMX_TAG_MODEL_META    = 0x0010
+
+EXT_TAG_NAMES = {
+    QMX_TAG_RECIPE_TABLE:  "RECIPE_TABLE",
+    QMX_TAG_LAYER_DESC:    "LAYER_DESC",
+    QMX_TAG_ROPE_PROFILES: "ROPE_PROFILES",
+    QMX_TAG_MOE_CONFIG:    "MOE_CONFIG",
+    QMX_TAG_MODEL_META:    "MODEL_META",
+}
 
 CACHE_ALIGN = 64
 SECTOR_ALIGN = 512
@@ -150,10 +168,43 @@ TID_FFN_SUBNORM    = 0x0204
 TID_FFN_NORM_BIAS  = 0x0205
 TID_FFN_POST_NORM  = 0x0206
 
-HEADER_FMT = "<IHHIIIIIIIIIIIIIIHHHHffIIIHHffffBBHIB7s"
+HEADER_FMT = "<IHHIIIIIIIIIIIIIIHHHHffIIIHHffffBBHIBBHI"
 DESC_FMT = "<32sHHBBHIIIIIHH"
+EXT_CHUNK_FMT = "<HHI"
+EXT_META_FMT = "<32s16sB15s"
 assert struct.calcsize(HEADER_FMT) == 128
 assert struct.calcsize(DESC_FMT) == 64
+assert struct.calcsize(EXT_CHUNK_FMT) == 8
+assert struct.calcsize(EXT_META_FMT) == 64
+
+
+def pack_model_meta_tlv(arch_name: str, packer_ver: str = QMX_PACKER_VER, chat_hint: int = 0) -> bytes:
+    a_raw = (arch_name or "unknown").encode("ascii", errors="ignore")[:31]
+    v_raw = (packer_ver or "").encode("ascii", errors="ignore")[:15]
+    return struct.pack(
+        EXT_META_FMT,
+        a_raw + b"\x00" * (32 - len(a_raw)),
+        v_raw + b"\x00" * (16 - len(v_raw)),
+        int(chat_hint) & 0xFF,
+        b"\x00" * 15,
+    )
+
+
+def build_ext_section(chunks: list) -> bytes:
+    if not chunks:
+        return b""
+    buf = bytearray()
+    for tag, flags, payload in chunks:
+        buf.extend(struct.pack(EXT_CHUNK_FMT, int(tag), int(flags), len(payload)))
+        buf.extend(payload)
+        rem8 = len(payload) % 8
+        if rem8 != 0:
+            buf.extend(b"\x00" * (8 - rem8))
+    buf.extend(struct.pack(EXT_CHUNK_FMT, QMX_TAG_END, 0, 0))
+    rem64 = len(buf) % CACHE_ALIGN
+    if rem64 != 0:
+        buf.extend(b"\x00" * (CACHE_ALIGN - rem64))
+    return bytes(buf)
 
 
 def align_up(val: int, alignment: int) -> int:
@@ -1255,6 +1306,7 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
         "has_subnorm_weights": has_subnorm_weights,
         "activation": activation,
         "is_bitnet": is_bitnet,
+        "arch_name": model_type or "hf",
         "tokenizer_bytes": tok_bytes,
         "_cleanup": lambda hs=handles: [h.close() for h in hs],
     }
@@ -1987,6 +2039,7 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
         "has_subnorm_weights": has_subnorm_weights,
         "activation": activation,
         "is_bitnet": is_bitnet,
+        "arch_name": arch or "llama",
         "tokenizer_bytes": tok_bytes,
     }
     return config, specs
@@ -2063,6 +2116,7 @@ def load_karpathy_bin(bin_path: str, tok_path: str = None):
         "has_subnorm_weights": False,
         "activation": "swiglu",
         "is_bitnet": False,
+        "arch_name": "llama2c",
         "tokenizer_bytes": tok_bytes,
     }
     return config, specs
@@ -2113,6 +2167,7 @@ def build_dummy_model():
         "has_subnorm_weights": False,
         "activation": "swiglu",
         "is_bitnet": False,
+        "arch_name": "dummy",
         "tokenizer_bytes": tok_bytes,
     }
     return config, specs
@@ -2179,6 +2234,14 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
     per_tensor_scale = bool(config.get("is_bitnet", False))
     tok_bytes = config.get("tokenizer_bytes") or b""
 
+    ext_chunks = list(config.get("ext_chunks") or [])
+    if not compact_align:
+        arch_name = str(config.get("arch_name") or "unknown")
+        ext_chunks.append((QMX_TAG_MODEL_META, 0, pack_model_meta_tlv(arch_name, QMX_PACKER_VER, 0)))
+    ext_bytes = build_ext_section(ext_chunks)
+    if len(ext_bytes) > 65535 * CACHE_ALIGN:
+        raise OverflowError("TLV extension section exceeds .qmx v1.2 4MB limit")
+
     tensor_dir = bytearray()
     tensor_count = 0
     critical_bytes = 0
@@ -2196,6 +2259,17 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
         # 3. Placeholder tensor directory (written at the end)
         tensor_dir_offset = pad_file(f, CACHE_ALIGN)
         f.write(b"\x00" * (expected_count * 64))
+
+        # 3b. TLV Extension Section (v1.2)
+        if ext_bytes:
+            ext_offset = pad_file(f, CACHE_ALIGN)
+            if ext_offset >= (1 << 32):
+                raise OverflowError("TLV extension offset exceeds 32-bit header field")
+            f.write(ext_bytes)
+            ext_blocks = len(ext_bytes) // CACHE_ALIGN
+        else:
+            ext_offset = 0
+            ext_blocks = 0
 
         # 4. Tokenizer
         tokenizer_size = len(tok_bytes)
@@ -2323,7 +2397,7 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
         hdr_zero_crc = struct.pack(
             HEADER_FMT,
             QMX_MAGIC,
-            QMX_VERSION_1_1,
+            QMX_VERSION_1_2,
             flags,
             0,
             file_crc,
@@ -2359,7 +2433,9 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
             sliding_window,
             (tokenizer_offset >> 32) & 0xFFFFFFFF,
             swa_pattern,
-            b"\x00" * 7,
+            0,
+            ext_blocks,
+            ext_offset,
         )
         hdr_crc = zlib.crc32(hdr_zero_crc) & 0xFFFFFFFF
         hdr_final = hdr_zero_crc[:8] + struct.pack("<I", hdr_crc) + hdr_zero_crc[12:]
@@ -2371,8 +2447,9 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
     size_str = f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{file_end / 1024.0:.1f} KB"
     if imatrix_map:
         print(f"[iMatrix] Applied calibration weights to {imatrix_hits}/{matrix_2d_count} 2D tensors (entries={len(imatrix_map)})")
+    ext_note = f" | ext={len(ext_bytes)}B" if ext_bytes else ""
     print(
-        f"[OK] Packed {output_path} ({size_str}) | v1.1 | "
+        f"[OK] Packed {output_path} ({size_str}) | v1.2{ext_note} | "
         f"quant={QUANT_NAMES[primary_quant]} | layers={config['num_layers']} | "
         f"dim={config['hidden_dim']} | head_dim={head_dim} | min_ram={min_ram / 1024.0:.1f} KB"
     )
@@ -2397,13 +2474,16 @@ def inspect_qmx(path: str):
             rms_eps, rope_theta, min_ram,
             pay_off_hi, pay_sz_hi, head_dim, rotary_dim,
             emb_scale, logit_softcap, attn_softcap, rope_scale_factor,
-            rope_scale_type, _norm_type, sliding_window, tok_off_hi, swa_pattern, _res
+            rope_scale_type, _norm_type, sliding_window, tok_off_hi, swa_pattern,
+            ext_flags, ext_blocks, ext_offset
         ) = unpacked
 
         if magic != QMX_MAGIC:
             sys.exit(f"Error: invalid QMX magic 0x{magic:08X}")
 
         is_v11 = version >= QMX_VERSION_1_1
+        is_v12 = version >= QMX_VERSION_1_2
+        ext_sz = (ext_blocks * CACHE_ALIGN) if (is_v12 and ext_blocks > 0) else 0
         tok_off_64 = ((tok_off_hi << 32) | tok_off) if is_v11 else tok_off
         pay_off = ((pay_off_hi << 32) | pay_off_lo) if is_v11 else pay_off_lo
         pay_sz = ((pay_sz_hi << 32) | pay_sz_lo) if is_v11 else pay_sz_lo
@@ -2426,6 +2506,7 @@ def inspect_qmx(path: str):
                 recipe_off + recipe_cnt * 8,
                 tdir_off + t_cnt * 64,
                 (tok_off_64 + tok_sz) if tok_sz else 0,
+                (ext_offset + ext_sz) if ext_sz else 0,
                 pay_off + pay_sz,
             )
             f.seek(128)
@@ -2451,6 +2532,31 @@ def inspect_qmx(path: str):
         print(f"  Flags          : 0x{flags:04X}")
         print(f"  Tokenizer      : {'Embedded (' + str(tok_sz) + ' B @ 0x' + hex(tok_off_64)[2:] + ')' if tok_sz else 'None'}")
         print(f"  Payload Offset : 0x{pay_off:08X} ({pay_sz / 1024.0:.1f} KB, page_aligned={pay_off % 4096 == 0})")
+
+        if is_v12 and ext_sz > 0 and ext_offset + ext_sz <= fsize:
+            print(f"  Extensions     : TLV ({ext_sz} B / {ext_blocks} blk @ 0x{ext_offset:X}, flags=0x{ext_flags:02X})")
+            f.seek(ext_offset)
+            ext_raw = f.read(ext_sz)
+            epos = 0
+            while epos + 8 <= len(ext_raw):
+                ctag, cflg, csz = struct.unpack_from(EXT_CHUNK_FMT, ext_raw, epos)
+                if ctag == QMX_TAG_END:
+                    break
+                epos += 8
+                if epos + csz > len(ext_raw):
+                    print(f"    [WARN] truncated TLV chunk tag=0x{ctag:04X} size={csz}")
+                    break
+                cval = ext_raw[epos : epos + csz]
+                tlabel = EXT_TAG_NAMES.get(ctag, f"TAG_0x{ctag:04X}")
+                crit = "CRITICAL" if (cflg & QMX_EXT_FLAG_CRITICAL) else "optional"
+                detail = ""
+                if ctag == QMX_TAG_MODEL_META and csz >= 64:
+                    an, pv, chint, _ = struct.unpack_from(EXT_META_FMT, cval, 0)
+                    an_s = an.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                    pv_s = pv.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                    detail = f" -> arch='{an_s}', packer='{pv_s}', chat_hint={chint}"
+                print(f"    - {tlabel} ({crit}, {csz} B){detail}")
+                epos += align_up(csz, 8)
 
         f.seek(recipe_off)
         print(f"\n  Layer Recipe VM ({recipe_cnt} instructions):")
