@@ -227,6 +227,7 @@ QmxChatTemplate qmx_app_detect_chat_template(const QmxTokenizer *tok, int has_to
         const char *sp = qmx_tokenizer_piece(tok, tok->special_ids[i]);
         if (strcmp(sp, "<|start_header_id|>") == 0) return QMX_CHAT_LLAMA3;
         if (strcmp(sp, "<|im_start|>") == 0)        return QMX_CHAT_CHATML;
+        if (strcmp(sp, "<|turn>") == 0)             return QMX_CHAT_GEMMA4;
         if (strcmp(sp, "<start_of_turn>") == 0)     return QMX_CHAT_GEMMA2;
         if (strcmp(sp, "<|assistant|>") == 0)       return QMX_CHAT_PHI3;
     }

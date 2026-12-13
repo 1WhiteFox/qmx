@@ -62,9 +62,14 @@ static inline uint32_t vm_layer_rope_profile(const QmxModel *m, uint32_t l) {
     return m->layer_cfg ? (uint32_t)m->layer_cfg[l].rope_profile_id : 0u;
 }
 
+static inline uint32_t vm_layer_inter_dim(const QmxModel *m, uint32_t l) {
+    return (m->layer_cfg && m->layer_cfg[l].inter_dim > 0u) ? m->layer_cfg[l].inter_dim : m->header.intermediate_dim;
+}
+
 static inline int vm_layer_rope_split_half(const QmxModel *m, uint32_t l, uint8_t inst_flags) {
     if (m->layer_cfg) {
         uint8_t rf = m->layer_cfg[l].rope_flags;
+        if ((rf & QMX_ROPE_PROF_PROPORTIONAL) != 0u) return 2;
         if ((rf & QMX_ROPE_PROF_SPLIT_HALF) != 0u) return 1;
         if ((rf & QMX_ROPE_PROF_INTERLEAVED) != 0u) return 0;
     }
@@ -1201,6 +1206,132 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
     memcpy(dst, cached_vec, (size_t)dim * sizeof(float));
 }
 
+static void qmx_load_ple_row(QmxModel *model, float * QMX_RESTRICT dst, int token) {
+    const QmxTensor *emb = model->ple_emb_tensor;
+    uint32_t total = model->header.num_layers * model->ple_cfg.ple_dim;
+    if (!emb || token < 0 || (uint32_t)token >= model->ple_cfg.ple_vocab_size) {
+        memset(dst, 0, (size_t)total * sizeof(float));
+        return;
+    }
+    if (emb->data != NULL && emb->scales != NULL) {
+        qmx_dequantize_tiled_row(dst, emb, (uint32_t)token);
+    } else if (model->stream_mode && model->state.stream_data_buf) {
+        QmxRunState *s = &model->state;
+        uint32_t tr = (uint32_t)token / QMX_TILE_ROWS;
+        uint32_t lr = (uint32_t)token % QMX_TILE_ROWS;
+        uint32_t pad_c = (uint32_t)qmx_align_up(total, QMX_TILE_COLS);
+        uint32_t n_tc = pad_c / QMX_TILE_COLS;
+        size_t tile_bytes = qmx_tile_data_bytes(emb->quant_type);
+        size_t sc_tile_bytes = qmx_scale_tile_bytes(emb->quant_type);
+        uint32_t cap = (emb->scales != NULL && tile_bytes > 0u)
+                     ? (uint32_t)(((size_t)s->stream_tile_cap * 512u) / tile_bytes)
+                     : s->stream_tile_cap;
+        if (cap == 0u) cap = 1u;
+        uint64_t pay_base = model->payload_offset_64;
+        for (uint32_t tc_start = 0u; tc_start < n_tc; tc_start += cap) {
+            uint32_t chunk_tc = n_tc - tc_start;
+            if (chunk_tc > cap) chunk_tc = cap;
+            uint32_t tile_idx = tr * n_tc + tc_start;
+            size_t d_bytes = (size_t)chunk_tc * tile_bytes;
+            uint64_t d_pos = pay_base + emb->data_offset + (uint64_t)tile_idx * (uint64_t)tile_bytes;
+            const float *chunk_scales = NULL;
+            if (emb->scales != NULL) {
+                if (qmx_stream_read_bytes(model, d_pos, s->stream_data_buf, d_bytes) != 0) {
+                    memset(dst, 0, (size_t)total * sizeof(float));
+                    return;
+                }
+                chunk_scales = (const float *)((const uint8_t *)emb->scales + (size_t)tile_idx * sc_tile_bytes);
+            } else {
+                size_t s_bytes = (size_t)chunk_tc * sc_tile_bytes;
+                uint64_t s_pos = pay_base + emb->scales_offset + (uint64_t)tile_idx * (uint64_t)sc_tile_bytes;
+                if (qmx_stream_read_bytes(model, s_pos, s->stream_scales_buf, s_bytes) != 0 ||
+                    qmx_stream_read_bytes(model, d_pos, s->stream_data_buf, d_bytes) != 0) {
+                    memset(dst, 0, (size_t)total * sizeof(float));
+                    return;
+                }
+                chunk_scales = s->stream_scales_buf;
+            }
+            uint32_t col_start = tc_start * QMX_TILE_COLS;
+            uint32_t sub_cols = total - col_start;
+            if (sub_cols > chunk_tc * QMX_TILE_COLS) sub_cols = chunk_tc * QMX_TILE_COLS;
+            QmxTensor sub_emb;
+            memset(&sub_emb, 0, sizeof(sub_emb));
+            sub_emb.data       = s->stream_data_buf;
+            sub_emb.scales     = chunk_scales;
+            sub_emb.rows       = lr + 1u;
+            sub_emb.cols       = sub_cols;
+            sub_emb.quant_type = emb->quant_type;
+            sub_emb.tile_rows  = QMX_TILE_ROWS;
+            qmx_dequantize_tiled_row(dst + col_start, &sub_emb, lr);
+        }
+    } else {
+        memset(dst, 0, (size_t)total * sizeof(float));
+        return;
+    }
+    float ts = model->ple_cfg.tok_scale;
+    if (ts != 1.0f) {
+        for (uint32_t i = 0u; i < total; i++) dst[i] *= ts;
+    }
+}
+
+static inline float qmx_gelu_tanh_f(float x) {
+    float z = 0.7978845608f * (x + 0.044715f * x * x * x);
+    float th;
+    if (z > 20.0f) th = 1.0f;
+    else if (z < -20.0f) th = -1.0f;
+    else {
+        float e2z = qmx_expf(2.0f * z);
+        th = (e2z - 1.0f) / (e2z + 1.0f);
+    }
+    return 0.5f * x * (1.0f + th);
+}
+
+static void qmx_prepare_ple_batch(QmxModel *model, const int *tokens,
+                                  float * const *x_ptrs,
+                                  float * const *ple_dsts,
+                                  float * const *ple_tmps,
+                                  int8_t **b_xq, int16_t **b_xq16,
+                                  int8_t **b_xq_eo, int32_t **b_xsums, float **b_xs,
+                                  int B) {
+    if (!model->has_ple || B <= 0 || B > 32) return;
+    const QmxHeader *h = &model->header;
+    const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
+    uint32_t dim       = h->hidden_dim;
+    uint32_t n_layers  = h->num_layers;
+    uint32_t ple_dim   = model->ple_cfg.ple_dim;
+    uint32_t ple_total = n_layers * ple_dim;
+    float eps          = (h->rms_norm_eps > 1e-9f && h->rms_norm_eps < 1e-1f) ? h->rms_norm_eps : 1e-5f;
+    float proj_scale   = model->ple_cfg.proj_scale;
+    float mix_scale    = model->ple_cfg.mix_scale;
+    const float *pn_w  = (model->ple_proj_norm_tensor && model->ple_proj_norm_tensor->data)
+                       ? (const float *)model->ple_proj_norm_tensor->data
+                       : NULL;
+
+    for (int b = 0; b < B; b++) {
+        qmx_load_ple_row(model, ple_dsts[b], tokens[b]);
+        ops->prepare_act(x_ptrs[b], b_xq[b], b_xq16[b], b_xs[b], dim);
+        if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+            ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
+        }
+    }
+
+    qmx_model_matmul_batch(model, ple_tmps, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
+                           B, model->ple_proj_tensor, -1, 0);
+
+    for (int b = 0; b < B; b++) {
+        float *pt = ple_tmps[b];
+        float *pd = ple_dsts[b];
+        if (proj_scale != 1.0f) {
+            for (uint32_t i = 0u; i < ple_total; i++) pt[i] *= proj_scale;
+        }
+        qmx_qk_rmsnorm_scalar(pt, pn_w, ple_total, ple_dim, eps);
+        for (uint32_t i = 0u; i < ple_total; i++) {
+            pd[i] = (pd[i] + pt[i]) * mix_scale;
+        }
+        model->state.ple_cur[b] = pd;
+    }
+}
+
 int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
     if (!model || shift <= 0 || shift >= cur_pos) return 0;
     QmxHeader *h = &model->header;
@@ -2121,6 +2252,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
         uint32_t rotary_dim    = vm_layer_rotary_dim(model, l);
         uint32_t q_dim         = vm_layer_q_dim(model, l);
         uint32_t kv_dim        = vm_layer_kv_dim(model, l);
+        uint32_t l_inter_dim   = vm_layer_inter_dim(model, l);
         float    inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
 
         for (uint32_t pc = 0; pc < r_cnt; pc++) {
@@ -2175,23 +2307,36 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
                 }
 
-                case QMX_OP_QK_NORM:
-                    if (w && w->data) {
-                        uint32_t vec_dim = (db == QMX_BUF_K) ? kv_dim : q_dim;
-                        uint32_t norm_step = (w->cols == vec_dim) ? vec_dim : head_size;
-                        for (int b = 0; b < B; b++) {
-                            float *dst_b = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
-                            qmx_qk_rmsnorm_scalar(dst_b, (const float *)w->data, vec_dim, norm_step, eps);
+                case QMX_OP_QK_NORM: {
+                    uint32_t vec_dim = (db == QMX_BUF_K || db == QMX_BUF_V) ? kv_dim : q_dim;
+                    const float *nw = (w && w->data) ? (const float *)w->data : NULL;
+                    uint32_t norm_step = (w && w->cols == vec_dim) ? vec_dim : head_size;
+                    for (int b = 0; b < B; b++) {
+                        float *src_b = vm_resolve_slot(model, b_slots, b, sb, l, base_pos + b);
+                        float *dst_b = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
+                        if (dst_b != src_b) {
+                            memcpy(dst_b, src_b, (size_t)vec_dim * sizeof(float));
                         }
+                        qmx_qk_rmsnorm_scalar(dst_b, nw, vec_dim, norm_step, eps);
                     }
                     break;
+                }
 
                 case QMX_OP_SCALE_MUL:
                     if (w && w->data) {
                         const float *sc_w = (const float *)w->data;
-                        for (int b = 0; b < B; b++) {
-                            for (uint32_t i = 0; i < w->cols; i++) {
-                                b_slots[b][db][i] = b_slots[b][sb][i] * sc_w[i];
+                        if (w->cols == 1u) {
+                            float sc = sc_w[0];
+                            for (int b = 0; b < B; b++) {
+                                for (uint32_t i = 0u; i < dim; i++) {
+                                    b_slots[b][db][i] = b_slots[b][sb][i] * sc;
+                                }
+                            }
+                        } else {
+                            for (int b = 0; b < B; b++) {
+                                for (uint32_t i = 0u; i < w->cols; i++) {
+                                    b_slots[b][db][i] = b_slots[b][sb][i] * sc_w[i];
+                                }
                             }
                         }
                     }
@@ -2267,12 +2412,17 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                             float *dst_b = vm_resolve_slot(model, b_slots, b, sub->dst_buf, l, base_pos + b);
                                             for (uint32_t i = 0; i < sw->cols; i++) dst_b[i] += bias[i];
                                         }
-                                    } else if (sub->op == QMX_OP_QK_NORM && sw && sw->data) {
-                                        uint32_t vec_dim = (sub->dst_buf == QMX_BUF_K) ? kv_dim : q_dim;
-                                        uint32_t norm_step = (sw->cols == vec_dim) ? vec_dim : head_size;
+                                    } else if (sub->op == QMX_OP_QK_NORM) {
+                                        uint32_t vec_dim = (sub->dst_buf == QMX_BUF_K || sub->dst_buf == QMX_BUF_V) ? kv_dim : q_dim;
+                                        const float *nw = (sw && sw->data) ? (const float *)sw->data : NULL;
+                                        uint32_t norm_step = (sw && sw->cols == vec_dim) ? vec_dim : head_size;
                                         for (int b = 0; b < B; b++) {
+                                            float *src_b = vm_resolve_slot(model, b_slots, b, sub->src_buf, l, base_pos + b);
                                             float *dst_b = vm_resolve_slot(model, b_slots, b, sub->dst_buf, l, base_pos + b);
-                                            qmx_qk_rmsnorm_scalar(dst_b, (const float *)sw->data, vec_dim, norm_step, eps);
+                                            if (dst_b != src_b) {
+                                                memcpy(dst_b, src_b, (size_t)vec_dim * sizeof(float));
+                                            }
+                                            qmx_qk_rmsnorm_scalar(dst_b, nw, vec_dim, norm_step, eps);
                                         }
                                     }
                                 }
@@ -2435,16 +2585,18 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
                 }
 
-                case QMX_OP_ATTN:
+                case QMX_OP_ATTN: {
+                    float attn_scale = ((inst->flags & QMX_ATTN_FLAG_SCALE_1) != 0u) ? 1.0f : inv_sqrt_head;
                     for (int b = 0; b < B; b++) {
                         run_causal_attention(model, l, base_pos + b,
                                              b_slots[b][sb],
                                              b_slots[b][QMX_BUF_K],
                                              b_slots[b][QMX_BUF_V],
                                              b_slots[b][db],
-                                             inv_sqrt_head);
+                                             attn_scale);
                     }
                     break;
+                }
 
                 case QMX_OP_SWIGLU:
                     if (rfuse && rfuse[pc] == QMX_FUSE_SWIGLU_QUANT) {
@@ -2471,7 +2623,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                         for (int b = 0; b < B; b++) {
                             float *src_b = b_slots[b][sb];
                             float *dst_b = b_slots[b][db];
-                            for (uint32_t i = 0; i < inter_dim; i++) {
+                            for (uint32_t i = 0; i < l_inter_dim; i++) {
                                 float v = src_b[i];
                                 v *= (1.0f / (1.0f + qmx_expf(-v)));
                                 dst_b[i] = v * dst_b[i];
@@ -2484,7 +2636,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     for (int b = 0; b < B; b++) {
                         float *src_b = b_slots[b][sb];
                         float *dst_b = b_slots[b][db];
-                        for (uint32_t i = 0; i < inter_dim; i++) {
+                        for (uint32_t i = 0; i < l_inter_dim; i++) {
                             float v = src_b[i];
                             dst_b[i] = v * (1.0f / (1.0f + qmx_expf(-v)));
                         }
@@ -2495,17 +2647,8 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     for (int b = 0; b < B; b++) {
                         float *src_b = b_slots[b][sb];
                         float *dst_b = b_slots[b][db];
-                        for (uint32_t i = 0; i < inter_dim; i++) {
-                            float x = src_b[i];
-                            float z = 0.7978845608f * (x + 0.044715f * x * x * x);
-                            float th;
-                            if (z > 20.0f) th = 1.0f;
-                            else if (z < -20.0f) th = -1.0f;
-                            else {
-                                float e2z = qmx_expf(2.0f * z);
-                                th = (e2z - 1.0f) / (e2z + 1.0f);
-                            }
-                            dst_b[i] = 0.5f * x * (1.0f + th) * dst_b[i];
+                        for (uint32_t i = 0; i < l_inter_dim; i++) {
+                            dst_b[i] = qmx_gelu_tanh_f(src_b[i]) * dst_b[i];
                         }
                     }
                     break;
@@ -2514,7 +2657,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     for (int b = 0; b < B; b++) {
                         float *src_b = b_slots[b][sb];
                         float *dst_b = b_slots[b][db];
-                        for (uint32_t i = 0; i < inter_dim; i++) {
+                        for (uint32_t i = 0; i < l_inter_dim; i++) {
                             float v = (src_b[i] > 0.0f) ? (src_b[i] * src_b[i]) : 0.0f;
                             dst_b[i] = v * dst_b[i];
                         }
@@ -2533,6 +2676,48 @@ static void qmx_vm_exec_chunk(QmxModel *model,
 
                 case QMX_OP_MOE_FFN:
                     exec_moe_ffn(model, l, sb, db, b_slots, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B);
+                    break;
+
+                case QMX_OP_PLE_MIX:
+                    if (model->has_ple && model->layer_ple && B <= 32) {
+                        const QmxLayerPle *lp = &model->layer_ple[l];
+                        uint32_t pdim = model->ple_cfg.ple_dim;
+                        float *g_dst[32];
+                        float *p_dst[32];
+                        for (int b = 0; b < B; b++) {
+                            ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
+                            if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+                                ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
+                            }
+                            g_dst[b] = b_slots[b][QMX_BUF_HB_GATE];
+                            p_dst[b] = b_slots[b][QMX_BUF_XB2];
+                        }
+                        qmx_model_matmul_batch(model, g_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
+                                               B, lp->inp_gate, (int32_t)l, 0);
+                        for (int b = 0; b < B; b++) {
+                            float *gb = g_dst[b];
+                            const float *ple_l = model->state.ple_cur[b] + (size_t)l * (size_t)pdim;
+                            for (uint32_t i = 0u; i < pdim; i++) {
+                                gb[i] = qmx_gelu_tanh_f(gb[i]) * ple_l[i];
+                            }
+                            ops->prepare_act(gb, b_xq[b], b_xq16[b], b_xs[b], pdim);
+                            if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
+                                ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], pdim);
+                            }
+                        }
+                        qmx_model_matmul_batch(model, p_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
+                                               B, lp->proj_out, (int32_t)l, 0);
+                        for (int b = 0; b < B; b++) {
+                            float *out_b = b_slots[b][db];
+                            if (lp->post_norm && lp->post_norm->data) {
+                                float *norm_b = b_slots[b][QMX_BUF_XB];
+                                ops->rmsnorm(norm_b, p_dst[b], (const float *)lp->post_norm->data, dim, eps);
+                                for (uint32_t i = 0u; i < dim; i++) out_b[i] += norm_b[i];
+                            } else {
+                                for (uint32_t i = 0u; i < dim; i++) out_b[i] += p_dst[b][i];
+                            }
+                        }
+                    }
                     break;
 
                 default:
@@ -2648,6 +2833,12 @@ static float *qmx_forward_internal(QmxModel *model, int token, int pos, int comp
     float   *b_sin[1]   = { s->rope_sin };
     for (int sl = 0; sl < 8; sl++) b_slots[0][sl] = s->slots[sl];
 
+    if (model->has_ple) {
+        float *x0 = s->slots[QMX_BUF_X];
+        float *pd0 = s->ple_buf;
+        float *pt0 = s->ple_tmp;
+        qmx_prepare_ple_batch(model, &token, &x0, &pd0, &pt0, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, 1);
+    }
     qmx_vm_exec_chunk(model, b_slots, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, b_cos, b_sin, 1, pos);
 
     if (compute_logits) {
@@ -2906,6 +3097,35 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
             }
         }
 
+#ifndef QMX_NO_MALLOC
+        if (model->has_ple && B <= 32) {
+            size_t ple_total = (size_t)h->num_layers * (size_t)model->ple_cfg.ple_dim;
+            size_t need_fl = (size_t)B * 2u * ple_total;
+            if (need_fl > model->ple_batch_cap) {
+                float *npb = (float *)realloc(model->ple_batch_ws, need_fl * sizeof(float));
+                if (npb) {
+                    model->ple_batch_ws = npb;
+                    model->ple_batch_cap = need_fl;
+                }
+            }
+            if (model->ple_batch_ws && model->ple_batch_cap >= need_fl) {
+                int b_toks[32];
+                float *b_xs_in[32];
+                float *b_pd[32];
+                float *b_pt[32];
+                for (int b = 0; b < B; b++) {
+                    int tok = tokens[chunk_start + b];
+                    if (tok < 0 || (uint32_t)tok >= h->vocab_size) tok = 0;
+                    b_toks[b] = tok;
+                    b_xs_in[b] = b_slots[b][QMX_BUF_X];
+                    b_pd[b] = model->ple_batch_ws + (size_t)(2 * b) * ple_total;
+                    b_pt[b] = model->ple_batch_ws + (size_t)(2 * b + 1) * ple_total;
+                }
+                qmx_prepare_ple_batch(model, b_toks, b_xs_in, b_pd, b_pt,
+                                      b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B);
+            }
+        }
+#endif
         qmx_vm_exec_chunk(model, b_slots, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, b_cos, b_sin, B, base_pos);
         cur_pos += B;
 

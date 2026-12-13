@@ -285,6 +285,9 @@ typedef struct {
     int32_t  *emb_cache_tokens;
     uint32_t *emb_cache_lru;
     float    *emb_cache_vecs;
+    float   *ple_buf;
+    float   *ple_tmp;
+    float   *ple_cur[32];
 } QmxRunState;
 
 typedef struct {
@@ -298,6 +301,7 @@ typedef struct {
     uint16_t num_kv_heads;
     uint32_t q_dim;
     uint32_t kv_dim;
+    uint32_t inter_dim;
     uint32_t swa_window;
     uint32_t layer_flags;
     size_t   kv_off;
@@ -314,6 +318,12 @@ typedef struct {
     uint8_t  qkv_fuse_pc[3];
     uint8_t  _pad[2];
 } QmxRecipeMeta;
+
+typedef struct {
+    const QmxTensor *inp_gate;
+    const QmxTensor *proj_out;
+    const QmxTensor *post_norm;
+} QmxLayerPle;
 
 typedef struct {
     const QmxTensor *router;
@@ -343,6 +353,12 @@ typedef struct {
     uint8_t              has_moe;
     QmxExtMoEConfig      moe_cfg;
     QmxLayerMoE         *layer_moe;
+    uint8_t              has_ple;
+    QmxExtPleConfig      ple_cfg;
+    const QmxTensor     *ple_emb_tensor;
+    const QmxTensor     *ple_proj_tensor;
+    const QmxTensor     *ple_proj_norm_tensor;
+    QmxLayerPle         *layer_ple;
     uint32_t             max_head_dim;
     uint32_t             max_rotary_dim;
     uint32_t             max_kv_dim;
@@ -400,6 +416,8 @@ typedef struct {
     QmxThreadPool       *pool;
     uint8_t             *batch_ws;
     size_t               batch_ws_cap;
+    float               *ple_batch_ws;
+    size_t               ple_batch_cap;
 #ifndef QMX_NO_PLUGINS
     const void          *accel_vtable;
     void                *accel_plugin_ctx;

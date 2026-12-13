@@ -77,9 +77,11 @@ extern "C" {
 
 #define QMX_ROPE_PROF_SPLIT_HALF    (1u << 0)
 #define QMX_ROPE_PROF_INTERLEAVED   (1u << 1)
+#define QMX_ROPE_PROF_PROPORTIONAL  (1u << 2)
 
 #define QMX_ROPE_FLAG_SPLIT_HALF    (1u << 0)
 #define QMX_ROPE_FLAG_Q_ONLY        (1u << 1)
+#define QMX_ATTN_FLAG_SCALE_1       (1u << 0)
 
 typedef enum {
     QMX_TAG_END           = 0x0000u,
@@ -87,6 +89,7 @@ typedef enum {
     QMX_TAG_LAYER_DESC    = 0x0002u,
     QMX_TAG_ROPE_PROFILES = 0x0003u,
     QMX_TAG_MOE_CONFIG    = 0x0004u,
+    QMX_TAG_PLE_CONFIG    = 0x0005u,
     QMX_TAG_MODEL_META    = 0x0010u
 } QmxExtTag;
 
@@ -165,7 +168,8 @@ typedef enum {
     QMX_OP_QK_NORM      = 0x0E,
     QMX_OP_SCALE_MUL    = 0x0F,
     QMX_OP_SILU         = 0x10,
-    QMX_OP_MOE_FFN      = 0x11
+    QMX_OP_MOE_FFN      = 0x11,
+    QMX_OP_PLE_MIX      = 0x12
 } QmxOpCode;
 
 typedef enum {
@@ -185,6 +189,9 @@ typedef enum {
     QMX_TID_RMS_FINAL      = 0x0002u,
     QMX_TID_LM_HEAD        = 0x0003u,
     QMX_TID_RMS_FINAL_BIAS = 0x0004u,
+    QMX_TID_PLE_EMB        = 0x0005u,
+    QMX_TID_PLE_PROJ       = 0x0006u,
+    QMX_TID_PLE_PROJ_NORM  = 0x0007u,
 
     QMX_TID_ATTN_NORM      = 0x0100u,
     QMX_TID_ATTN_Q         = 0x0101u,
@@ -208,6 +215,7 @@ typedef enum {
     QMX_TID_FFN_SUBNORM    = 0x0204u,
     QMX_TID_FFN_NORM_BIAS  = 0x0205u,
     QMX_TID_FFN_POST_NORM  = 0x0206u,
+    QMX_TID_LAYER_SCALE    = 0x0207u,
 
     QMX_TID_MOE_ROUTER      = 0x0300u,
     QMX_TID_MOE_GATE        = 0x0301u,
@@ -216,7 +224,11 @@ typedef enum {
     QMX_TID_MOE_ROUTER_BIAS = 0x0304u,
     QMX_TID_MOE_SH_GATE     = 0x0305u,
     QMX_TID_MOE_SH_UP       = 0x0306u,
-    QMX_TID_MOE_SH_DOWN     = 0x0307u
+    QMX_TID_MOE_SH_DOWN     = 0x0307u,
+
+    QMX_TID_PLE_INP_GATE    = 0x0310u,
+    QMX_TID_PLE_PROJ_OUT    = 0x0311u,
+    QMX_TID_PLE_POST_NORM   = 0x0312u
 } QmxTensorId;
 
 typedef int  (*QmxReadFn)(void *ctx, uint64_t offset, void *dst, size_t size);
@@ -432,7 +444,8 @@ typedef struct {
     uint16_t rotary_dim;
     uint8_t  scale_type;
     uint8_t  flags;
-    uint8_t  reserved[4];
+    uint16_t freq_dim;
+    uint8_t  reserved[2];
 } QmxExtRopeProfile;
 
 typedef struct {
@@ -451,6 +464,16 @@ typedef struct {
     uint32_t reserved;
 } QmxExtRecipeEntry;
 
+typedef struct {
+    uint32_t ple_dim;
+    uint32_t ple_vocab_size;
+    float    tok_scale;
+    float    proj_scale;
+    float    mix_scale;
+    uint32_t flags;
+    uint8_t  reserved[8];
+} QmxExtPleConfig;
+
 #pragma pack(pop)
 
 typedef char assert_qmx_header_128b[(sizeof(QmxHeader) == 128) ? 1 : -1];
@@ -468,6 +491,7 @@ typedef char assert_qmx_ext_moe_32b[(sizeof(QmxExtMoEConfig) == 32) ? 1 : -1];
 typedef char assert_qmx_ext_rope_16b[(sizeof(QmxExtRopeProfile) == 16) ? 1 : -1];
 typedef char assert_qmx_ext_ldesc_16b[(sizeof(QmxExtLayerDesc) == 16) ? 1 : -1];
 typedef char assert_qmx_ext_recipe_8b[(sizeof(QmxExtRecipeEntry) == 8) ? 1 : -1];
+typedef char assert_qmx_ext_ple_32b[(sizeof(QmxExtPleConfig) == 32) ? 1 : -1];
 typedef char assert_qmx_desc_64b[(sizeof(QmxTensorDesc) == 64) ? 1 : -1];
 typedef char assert_qmx_inst_8b[(sizeof(QmxInstruction) == 8) ? 1 : -1];
 typedef char assert_qmx_tok_hdr_32b[(sizeof(QmxTokenizerHeader) == 32) ? 1 : -1];

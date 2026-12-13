@@ -244,6 +244,8 @@ static int tokenizer_build_indices(QmxTokenizer *tok) {
                    strcmp(s, "<unk>") == 0 || strcmp(s, "<pad>") == 0 ||
                    strcmp(s, "<bos>") == 0 || strcmp(s, "<eos>") == 0 ||
                    strcmp(s, "<start_of_turn>") == 0 || strcmp(s, "<end_of_turn>") == 0 ||
+                   strcmp(s, "<|turn>") == 0 || strcmp(s, "<turn|>") == 0 ||
+                   strcmp(s, "<|channel>") == 0 || strcmp(s, "<channel|>") == 0 ||
                    strcmp(s, "<think>") == 0 || strcmp(s, "</think>") == 0) {
             is_sp = 1;
         }

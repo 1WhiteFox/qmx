@@ -32,7 +32,7 @@ int qmx_gen_is_stop_token(const QmxTokenizer *tok, int token_id) {
         if (strcmp(p, "<|eot_id|>") == 0 ||
             strcmp(p, "<|im_end|>") == 0 ||
             strcmp(p, "<|endoftext|>") == 0 ||
-            strcmp(p, "<end_of_turn>") == 0 ||
+            strcmp(p, "<end_of_turn>") == 0 || strcmp(p, "<turn|>") == 0 ||
             strcmp(p, "<|end|>") == 0 ||
             strcmp(p, "</s>") == 0) {
             return 1;

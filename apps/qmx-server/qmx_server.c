@@ -487,6 +487,21 @@ static int format_chat_prompt(QmxChatTemplate tpl,
         return dyn_append_str(out, "<|start_header_id|>assistant<|end_header_id|>\n\n");
     }
 
+    if (tpl == QMX_CHAT_GEMMA4) {
+        for (size_t i = 0u; i < n_msgs; i++) {
+            const char *grole = (strcmp(msgs[i].role, "assistant") == 0) ? "model"
+                              : ((strcmp(msgs[i].role, "system") == 0) ? "system" : "user");
+            if (dyn_append_str(out, "<|turn>") != 0 ||
+                dyn_append_str(out, grole) != 0 ||
+                dyn_append_str(out, "\n") != 0 ||
+                dyn_append_str(out, msgs[i].content) != 0 ||
+                dyn_append_str(out, "<turn|>\n") != 0) {
+                return -1;
+            }
+        }
+        return dyn_append_str(out, "<|turn>model\n");
+    }
+
     if (tpl == QMX_CHAT_GEMMA2) {
         DynStr sys_prefix;
         dyn_init(&sys_prefix);

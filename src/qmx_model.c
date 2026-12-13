@@ -68,6 +68,8 @@ typedef struct {
     QmxExtModelMeta model_meta;
     uint8_t           has_moe;
     QmxExtMoEConfig   moe_cfg;
+    uint8_t           has_ple;
+    QmxExtPleConfig   ple_cfg;
     uint8_t           has_rope_profiles;
     uint8_t           num_rope_profiles;
     QmxExtRopeProfile rope_profiles[QMX_MAX_ROPE_PROFILES];
@@ -369,6 +371,32 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
         model->cls_tensor = model->tok_emb_tensor;
     }
 
+    if (model->has_ple) {
+        uint32_t ple_dim   = model->ple_cfg.ple_dim;
+        uint32_t ple_total = h->num_layers * ple_dim;
+        model->ple_emb_tensor       = qmx_find_tensor(model, 0xFFFFu, QMX_TID_PLE_EMB);
+        model->ple_proj_tensor      = qmx_find_tensor(model, 0xFFFFu, QMX_TID_PLE_PROJ);
+        model->ple_proj_norm_tensor = qmx_find_tensor(model, 0xFFFFu, QMX_TID_PLE_PROJ_NORM);
+        if (!model->ple_emb_tensor || !model->ple_proj_tensor || !model->ple_proj_norm_tensor ||
+            model->ple_emb_tensor->quant_type == QMX_QUANT_FP32 ||
+            model->ple_emb_tensor->rows < model->ple_cfg.ple_vocab_size ||
+            model->ple_emb_tensor->cols != ple_total ||
+            model->ple_proj_tensor->quant_type == QMX_QUANT_FP32 ||
+            model->ple_proj_tensor->rows != ple_total ||
+            model->ple_proj_tensor->cols != dim ||
+            model->ple_proj_norm_tensor->quant_type != QMX_QUANT_FP32 ||
+            model->ple_proj_norm_tensor->pin_priority != QMX_PIN_CRITICAL ||
+            model->ple_proj_norm_tensor->cols != ple_dim) {
+            return -1;
+        }
+    }
+    if (model->layer_cfg) {
+        for (uint32_t l = 0u; l < h->num_layers; l++) {
+            const QmxTensor *fg = qmx_find_tensor(model, (uint16_t)l, QMX_TID_FFN_GATE);
+            if (!fg) fg = qmx_find_tensor(model, (uint16_t)l, QMX_TID_FFN_UP);
+            model->layer_cfg[l].inter_dim = (fg && fg->rows > 0u && fg->rows <= inter_dim) ? fg->rows : inter_dim;
+        }
+    }
     if (model->tok_emb_tensor) {
         if (model->tok_emb_tensor->quant_type == QMX_QUANT_FP32 ||
             model->tok_emb_tensor->rows < h->vocab_size || model->tok_emb_tensor->cols != dim) {
@@ -461,6 +489,14 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                         return -1;
                     }
                     break;
+                case QMX_OP_PLE_MIX:
+                    if (!model->has_ple || !model->layer_ple) return -1;
+                    if (dim > src_cap || dim > dst_cap || model->ple_cfg.ple_dim > inter_dim) return -1;
+                    if (inst->src_buf == QMX_BUF_XB || inst->src_buf == QMX_BUF_XB2 || inst->src_buf == QMX_BUF_HB_GATE ||
+                        inst->dst_buf == QMX_BUF_XB || inst->dst_buf == QMX_BUF_XB2 || inst->dst_buf == QMX_BUF_HB_GATE) {
+                        return -1;
+                    }
+                    break;
                 default:
                     break;
             }
@@ -478,10 +514,15 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                     }
                 } else if (inst->op == QMX_OP_QK_NORM) {
                     uint32_t l_head = model->layer_cfg ? (uint32_t)model->layer_cfg[l].head_dim : head_size;
-                    uint32_t l_vdim = (inst->dst_buf == QMX_BUF_K)
+                    uint32_t l_vdim = (inst->dst_buf == QMX_BUF_K || inst->dst_buf == QMX_BUF_V)
                                     ? (model->layer_cfg ? model->layer_cfg[l].kv_dim : model->kv_dim)
                                     : (model->layer_cfg ? model->layer_cfg[l].q_dim  : model->q_dim);
-                    if (!w || w->quant_type != QMX_QUANT_FP32 || (w->cols != l_head && w->cols != l_vdim)) {
+                    if (l_vdim > src_cap || l_vdim > dst_cap) return -1;
+                    if (w != NULL) {
+                        if (w->quant_type != QMX_QUANT_FP32 || (w->cols != l_head && w->cols != l_vdim)) {
+                            return -1;
+                        }
+                    } else if (inst->tensor_id != QMX_TID_NONE) {
                         return -1;
                     }
                 } else if (inst->op == QMX_OP_SUBNORM) {
@@ -502,6 +543,25 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                     }
                 } else if (inst->op == QMX_OP_ADD_BIAS) {
                     if (!w || w->quant_type != QMX_QUANT_FP32 || w->cols > dst_cap) {
+                        return -1;
+                    }
+                } else if (inst->op == QMX_OP_PLE_MIX) {
+                    QmxLayerPle *lp = &model->layer_ple[l];
+                    uint32_t pdim = model->ple_cfg.ple_dim;
+                    lp->inp_gate  = qmx_find_tensor(model, (uint16_t)l, QMX_TID_PLE_INP_GATE);
+                    lp->proj_out  = qmx_find_tensor(model, (uint16_t)l, QMX_TID_PLE_PROJ_OUT);
+                    lp->post_norm = qmx_find_tensor(model, (uint16_t)l, QMX_TID_PLE_POST_NORM);
+                    if (!lp->inp_gate || !lp->proj_out ||
+                        lp->inp_gate->quant_type == QMX_QUANT_FP32 ||
+                        lp->proj_out->quant_type == QMX_QUANT_FP32 ||
+                        lp->inp_gate->rows != pdim || lp->inp_gate->cols != dim ||
+                        lp->proj_out->rows != dim || lp->proj_out->cols != pdim) {
+                        return -1;
+                    }
+                    if (lp->post_norm != NULL &&
+                        (lp->post_norm->quant_type != QMX_QUANT_FP32 ||
+                         lp->post_norm->pin_priority != QMX_PIN_CRITICAL ||
+                         lp->post_norm->cols != dim)) {
                         return -1;
                     }
                 } else if (inst->op == QMX_OP_MOE_FFN) {
@@ -598,8 +658,19 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                         pc++;
                     }
                 } else if (a->op == QMX_OP_SWIGLU && inter_dim == qcols) {
-                    fuse_arr[pc] = QMX_FUSE_SWIGLU_QUANT;
-                    pc++;
+                    int ok = 1;
+                    if (model->layer_cfg) {
+                        for (uint32_t l = 0u; l < h->num_layers; l++) {
+                            if (model_layer_recipe_id(model, l) == r && model->layer_cfg[l].inter_dim != inter_dim) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        fuse_arr[pc] = QMX_FUSE_SWIGLU_QUANT;
+                        pc++;
+                    }
                 }
             }
 
@@ -693,7 +764,7 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
     return 0;
 }
 
-static void init_rope_inv_freq_one(float *dst, uint32_t rot_dim, float theta,
+static void init_rope_inv_freq_one(float *dst, uint32_t rot_dim, uint32_t freq_dim, float theta,
                                    uint8_t scale_type, float scale_factor,
                                    uint32_t orig_max_seq_len) {
     if (rot_dim < 2u) return;
@@ -715,7 +786,7 @@ static void init_rope_inv_freq_one(float *dst, uint32_t rot_dim, float theta,
     }
 
     for (uint32_t hd = 0, idx = 0; hd < rot_dim; hd += 2u, idx++) {
-        float freq = qmx_expf(-(float)hd * (log_theta / (float)rot_dim));
+        float freq = qmx_expf(-(float)hd * (log_theta / (float)((freq_dim >= rot_dim) ? freq_dim : rot_dim)));
         if (freq > 0.0f) {
             if (scale_type == QMX_ROPE_SCALE_LINEAR && scale_factor > 0.0f) {
                 freq /= scale_factor;
@@ -758,9 +829,10 @@ static void init_rope_inv_freq(QmxModel *model) {
     if (model->has_rope_profiles && model->num_rope_profiles > 0u) {
         for (uint32_t p = 0u; p < (uint32_t)model->num_rope_profiles; p++) {
             const QmxExtRopeProfile *rp = &model->rope_profiles[p];
-            uint32_t rot = (rp->rotary_dim > 0u) ? (uint32_t)rp->rotary_dim : model->rotary_dim;
+            uint32_t rot  = (rp->rotary_dim > 0u) ? (uint32_t)rp->rotary_dim : model->rotary_dim;
+            uint32_t fdim = (rp->freq_dim > 0u) ? (uint32_t)rp->freq_dim : rot;
             float sf = (rp->scale_factor > 0.0f) ? rp->scale_factor : 1.0f;
-            init_rope_inv_freq_one(s->rope_inv_freq + (size_t)p * stride, rot,
+            init_rope_inv_freq_one(s->rope_inv_freq + (size_t)p * stride, rot, fdim,
                                    rp->theta, rp->scale_type, sf, model->orig_max_seq_len);
         }
         return;
@@ -773,7 +845,7 @@ static void init_rope_inv_freq(QmxModel *model) {
     float scale_factor = (h->version >= QMX_VERSION_1_1 && h->rope_scale_factor > 0.0f)
                        ? h->rope_scale_factor
                        : ((dim <= 3072u) ? 32.0f : 8.0f);
-    init_rope_inv_freq_one(s->rope_inv_freq, model->rotary_dim, h->rope_theta,
+    init_rope_inv_freq_one(s->rope_inv_freq, model->rotary_dim, model->rotary_dim, h->rope_theta,
                            scale_type, scale_factor, model->orig_max_seq_len);
 }
 
@@ -828,6 +900,7 @@ static int qmx_parse_ext_tlv(const QmxSource *src, uint64_t ext_off64, uint64_t 
             for (uint32_t i = 0u; i < cnt; i++) {
                 QmxExtRopeProfile rp;
                 if (qmx_src_read(src, val_off + (uint64_t)i * sizeof(rp), &rp, sizeof(rp)) != 0) return -1;
+                if (rp.freq_dim > 0u && (rp.freq_dim > 512u || (rp.freq_dim % 2u) != 0u)) return -1;
                 if (!(rp.theta > 1.0f && rp.theta < 1e12f) ||
                     rp.scale_type > QMX_ROPE_SCALE_YARN ||
                     (rp.rotary_dim > 0u && (rp.rotary_dim > 512u || (rp.rotary_dim % 2u) != 0u))) {
@@ -862,6 +935,20 @@ static int qmx_parse_ext_tlv(const QmxSource *src, uint64_t ext_off64, uint64_t 
             }
             plan->num_recipes      = (uint8_t)cnt;
             plan->has_recipe_table = 1u;
+            handled = 1;
+        } else if (ch.tag == (uint16_t)QMX_TAG_PLE_CONFIG) {
+            if (ch.size < (uint32_t)sizeof(QmxExtPleConfig)) return -1;
+            QmxExtPleConfig pc;
+            if (qmx_src_read(src, val_off, &pc, sizeof(pc)) != 0) return -1;
+            if (pc.ple_dim == 0u || pc.ple_dim > 2048u || pc.ple_dim > plan->header.intermediate_dim ||
+                pc.ple_vocab_size == 0u || pc.ple_vocab_size > plan->header.vocab_size ||
+                !(pc.tok_scale > 0.0f && pc.tok_scale < 1e4f) ||
+                !(pc.proj_scale > 0.0f && pc.proj_scale < 1e4f) ||
+                !(pc.mix_scale > 0.0f && pc.mix_scale < 1e4f)) {
+                return -1;
+            }
+            plan->ple_cfg = pc;
+            plan->has_ple = 1u;
             handled = 1;
         }
 
@@ -1155,6 +1242,9 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
         qmx_add_aligned_u64(&base_arena64, quant_cols_bytes64, QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)h->recipe_count, QMX_CACHE_ALIGN) != 0 ||
         (plan->has_moe && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)sizeof(QmxLayerMoE), QMX_CACHE_ALIGN) != 0) ||
+        (plan->has_ple && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)sizeof(QmxLayerPle), QMX_CACHE_ALIGN) != 0) ||
+        (plan->has_ple && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)plan->ple_cfg.ple_dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0) ||
+        (plan->has_ple && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)plan->ple_cfg.ple_dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0) ||
         (plan->has_layer_desc && qmx_add_aligned_u64(&base_arena64, (uint64_t)n_layers * (uint64_t)sizeof(QmxLayerCfg), QMX_CACHE_ALIGN) != 0) ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
         qmx_add_aligned_u64(&base_arena64, (uint64_t)dim * (uint64_t)sizeof(float), QMX_CACHE_ALIGN) != 0 ||
@@ -1400,6 +1490,8 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     model->model_meta        = plan.model_meta;
     model->has_moe           = plan.has_moe;
     model->moe_cfg           = plan.moe_cfg;
+    model->has_ple           = plan.has_ple;
+    model->ple_cfg           = plan.ple_cfg;
     model->max_head_dim      = plan.max_head_dim;
     model->max_rotary_dim    = plan.max_rotary_dim;
     model->max_kv_dim        = plan.max_kv_dim;
@@ -1552,6 +1644,17 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
             return -1;
         }
         memset(model->layer_moe, 0, (size_t)h->num_layers * sizeof(QmxLayerMoE));
+    }
+    if (plan.has_ple) {
+        size_t ple_total = (size_t)h->num_layers * (size_t)plan.ple_cfg.ple_dim;
+        model->layer_ple     = (QmxLayerPle *)qmx_arena_alloc(&model->arena, (size_t)h->num_layers * sizeof(QmxLayerPle), QMX_CACHE_ALIGN);
+        model->state.ple_buf = (float *)qmx_arena_alloc(&model->arena, ple_total * sizeof(float), QMX_CACHE_ALIGN);
+        model->state.ple_tmp = (float *)qmx_arena_alloc(&model->arena, ple_total * sizeof(float), QMX_CACHE_ALIGN);
+        if (!model->layer_ple || !model->state.ple_buf || !model->state.ple_tmp) {
+            qmx_free(model);
+            return -1;
+        }
+        memset(model->layer_ple, 0, (size_t)h->num_layers * sizeof(QmxLayerPle));
     }
     if (plan.has_layer_desc) {
         model->layer_cfg = (QmxLayerCfg *)qmx_arena_alloc(&model->arena, (size_t)h->num_layers * sizeof(QmxLayerCfg), QMX_CACHE_ALIGN);
@@ -2461,6 +2564,11 @@ void qmx_free(QmxModel *model) {
         free(model->batch_ws);
         model->batch_ws = NULL;
         model->batch_ws_cap = 0;
+    }
+    if (model->ple_batch_ws) {
+        free(model->ple_batch_ws);
+        model->ple_batch_ws = NULL;
+        model->ple_batch_cap = 0u;
     }
 #endif
     qmx_arena_free(&model->arena);

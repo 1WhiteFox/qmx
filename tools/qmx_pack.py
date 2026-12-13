@@ -33,6 +33,7 @@ QMX_TAG_RECIPE_TABLE  = 0x0001
 QMX_TAG_LAYER_DESC    = 0x0002
 QMX_TAG_ROPE_PROFILES = 0x0003
 QMX_TAG_MOE_CONFIG    = 0x0004
+QMX_TAG_PLE_CONFIG    = 0x0005
 QMX_TAG_MODEL_META    = 0x0010
 
 EXT_TAG_NAMES = {
@@ -40,6 +41,7 @@ EXT_TAG_NAMES = {
     QMX_TAG_LAYER_DESC:    "LAYER_DESC",
     QMX_TAG_ROPE_PROFILES: "ROPE_PROFILES",
     QMX_TAG_MOE_CONFIG:    "MOE_CONFIG",
+    QMX_TAG_PLE_CONFIG:    "PLE_CONFIG",
     QMX_TAG_MODEL_META:    "MODEL_META",
 }
 
@@ -108,6 +110,7 @@ QMX_OP_QK_NORM      = 0x0E
 QMX_OP_SCALE_MUL    = 0x0F
 QMX_OP_SILU         = 0x10
 QMX_OP_MOE_FFN      = 0x11
+QMX_OP_PLE_MIX      = 0x12
 
 QMX_MOE_FLAG_NORM_TOPK    = 1 << 0
 QMX_MOE_FLAG_SIGMOID_GATE = 1 << 1
@@ -135,6 +138,7 @@ OPCODE_NAMES = {
     QMX_OP_SCALE_MUL:    "SCALE_MUL",
     QMX_OP_SILU:         "SILU",
     QMX_OP_MOE_FFN:      "MOE_FFN",
+    QMX_OP_PLE_MIX:      "PLE_MIX",
 }
 
 # Arena slots
@@ -153,6 +157,9 @@ TID_TOKEN_EMB      = 0x0001
 TID_RMS_FINAL      = 0x0002
 TID_LM_HEAD        = 0x0003
 TID_RMS_FINAL_BIAS = 0x0004
+TID_PLE_EMB        = 0x0005
+TID_PLE_PROJ       = 0x0006
+TID_PLE_PROJ_NORM  = 0x0007
 
 TID_ATTN_NORM      = 0x0100
 TID_ATTN_Q         = 0x0101
@@ -176,6 +183,7 @@ TID_FFN_DOWN       = 0x0203
 TID_FFN_SUBNORM    = 0x0204
 TID_FFN_NORM_BIAS  = 0x0205
 TID_FFN_POST_NORM  = 0x0206
+TID_LAYER_SCALE    = 0x0207
 
 TID_MOE_ROUTER      = 0x0300
 TID_MOE_GATE        = 0x0301
@@ -186,19 +194,26 @@ TID_MOE_SH_GATE     = 0x0305
 TID_MOE_SH_UP       = 0x0306
 TID_MOE_SH_DOWN     = 0x0307
 
+TID_PLE_INP_GATE    = 0x0310
+TID_PLE_PROJ_OUT    = 0x0311
+TID_PLE_POST_NORM   = 0x0312
+
 HEADER_FMT = "<IHHIIIIIIIIIIIIIIHHHHffIIIHHffffBBHIBBHI"
 DESC_FMT = "<32sHHBBHIIIIIHH"
 EXT_CHUNK_FMT = "<HHI"
 EXT_META_FMT = "<32s16sB15s"
 EXT_MOE_FMT = "<HHIIHBBf12s"
-EXT_ROPE_FMT = "<ffHBB4s"
+EXT_ROPE_FMT = "<ffHBBH2s"
 EXT_LDESC_FMT = "<BBHHHII"
 EXT_RECIPE_FMT = "<HHI"
+EXT_PLE_FMT = "<IIfffI8s"
 QMX_SWA_INHERIT = 0xFFFFFFFF
 QMX_ROPE_PROF_SPLIT_HALF = 1 << 0
 QMX_ROPE_PROF_INTERLEAVED = 1 << 1
+QMX_ROPE_PROF_PROPORTIONAL = 1 << 2
 QMX_ROPE_FLAG_SPLIT_HALF = 1 << 0
 QMX_ROPE_FLAG_Q_ONLY = 1 << 1
+QMX_ATTN_FLAG_SCALE_1 = 1 << 0
 assert struct.calcsize(HEADER_FMT) == 128
 assert struct.calcsize(DESC_FMT) == 64
 assert struct.calcsize(EXT_CHUNK_FMT) == 8
@@ -207,6 +222,21 @@ assert struct.calcsize(EXT_MOE_FMT) == 32
 assert struct.calcsize(EXT_ROPE_FMT) == 16
 assert struct.calcsize(EXT_LDESC_FMT) == 16
 assert struct.calcsize(EXT_RECIPE_FMT) == 8
+assert struct.calcsize(EXT_PLE_FMT) == 32
+
+
+def pack_ple_config_tlv(ple_dim: int, ple_vocab_size: int, tok_scale: float,
+                        proj_scale: float, mix_scale: float, flags: int = 0) -> bytes:
+    return struct.pack(
+        EXT_PLE_FMT,
+        int(ple_dim),
+        int(ple_vocab_size),
+        float(tok_scale),
+        float(proj_scale),
+        float(mix_scale),
+        int(flags),
+        b"\x00" * 8,
+    )
 
 
 def pack_recipe_table_tlv(entries: list) -> bytes:
@@ -226,7 +256,8 @@ def pack_rope_profiles_tlv(profiles: list) -> bytes:
             int(p.get("rotary_dim", 0)),
             int(p.get("scale_type", QMX_ROPE_SCALE_NONE)) & 0xFF,
             int(p.get("flags", 0)) & 0xFF,
-            b"\x00" * 4,
+            int(p.get("freq_dim", 0)),
+            b"\x00" * 2,
         ))
     return bytes(buf)
 
@@ -766,6 +797,9 @@ def build_layer_recipe(config: dict):
     ops = []
     # 1. Attention Norm + Q/(K/V) Projections
     kv_shared_reader = bool(config.get("kv_shared_reader", False))
+    has_v_norm = bool(config.get("has_v_norm", False))
+    k_eq_v = bool(config.get("k_eq_v", False))
+    attn_flags = QMX_ATTN_FLAG_SCALE_1 if bool(config.get("attn_scale_1", False)) else 0
     ops.append((norm_op, 0, TID_ATTN_NORM, BUF_X, BUF_XB))
     if has_norm_bias:
         ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_NORM_BIAS, BUF_XB, BUF_XB))
@@ -779,18 +813,26 @@ def build_layer_recipe(config: dict):
         ops.append((QMX_OP_MATMUL, 0, TID_ATTN_K, BUF_XB, BUF_K))
         if has_qkv_bias:
             ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_K_BIAS, BUF_K, BUF_K))
-        if has_qk_norm:
-            ops.append((QMX_OP_QK_NORM, 0, TID_ATTN_K_NORM, BUF_K, BUF_K))
-        ops.append((QMX_OP_MATMUL, 0, TID_ATTN_V, BUF_XB, BUF_V))
-        if has_qkv_bias:
-            ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_V_BIAS, BUF_V, BUF_V))
+        if k_eq_v:
+            if has_v_norm:
+                ops.append((QMX_OP_QK_NORM, 0, TID_NONE, BUF_K, BUF_V))
+            if has_qk_norm:
+                ops.append((QMX_OP_QK_NORM, 0, TID_ATTN_K_NORM, BUF_K, BUF_K))
+        else:
+            if has_qk_norm:
+                ops.append((QMX_OP_QK_NORM, 0, TID_ATTN_K_NORM, BUF_K, BUF_K))
+            ops.append((QMX_OP_MATMUL, 0, TID_ATTN_V, BUF_XB, BUF_V))
+            if has_qkv_bias:
+                ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_V_BIAS, BUF_V, BUF_V))
+            if has_v_norm:
+                ops.append((QMX_OP_QK_NORM, 0, TID_NONE, BUF_V, BUF_V))
 
     # 2. RoPE + Causal GQA Attention
     if kv_shared_reader:
         ops.append((QMX_OP_ROPE, rope_flags | QMX_ROPE_FLAG_Q_ONLY, TID_NONE, BUF_Q, BUF_Q))
     else:
         ops.append((QMX_OP_ROPE, rope_flags, TID_NONE, BUF_Q, BUF_K))
-    ops.append((QMX_OP_ATTN, 0, TID_NONE, BUF_Q, BUF_XB))
+    ops.append((QMX_OP_ATTN, attn_flags, TID_NONE, BUF_Q, BUF_XB))
 
     # 3. Optional BitNet SubNorm before Wo + Output Projection + Optional Post-Attn Norm + Residual
     if has_subnorm:
@@ -831,6 +873,10 @@ def build_layer_recipe(config: dict):
     if has_post_norm:
         ops.append((norm_op, 0, TID_FFN_POST_NORM, BUF_XB2, BUF_XB2))
     ops.append((QMX_OP_RESIDUAL_ADD, 0, TID_NONE, BUF_XB2, BUF_X))
+    if config.get("has_ple", False):
+        ops.append((QMX_OP_PLE_MIX, 0, TID_NONE, BUF_X, BUF_X))
+    if config.get("has_layer_scale", False):
+        ops.append((QMX_OP_SCALE_MUL, 0, TID_LAYER_SCALE, BUF_X, BUF_X))
 
     recipe_bytes = bytearray()
     for op, flg, tid, src, dst in ops:
@@ -1122,6 +1168,316 @@ def build_tokenizer_from_karpathy_bin(bin_path: str, vocab_size: int) -> bytes:
     return serialize_qmx_tokenizer(vocab_pieces, merges_tuples, 1, 2, -1, False)
 
 
+def _build_gemma4_layout_and_recipes(config_base: dict, layer_specs: list):
+    """Build deduplicated RECIPE_TABLE + LAYER_DESC for Gemma 4 (E2B/E4B/12B/31B)."""
+    recipes = []
+    rec_map = {}
+    layer_descs = []
+    for ls in layer_specs:
+        rkey = (
+            bool(ls["kv_shared"]),
+            bool(ls["k_eq_v"]),
+            bool(ls["has_ple"]),
+            bool(ls["has_layer_scale"]),
+            bool(ls.get("is_moe", False)),
+        )
+        if rkey not in rec_map:
+            rcfg = dict(config_base)
+            rcfg["kv_shared_reader"] = rkey[0]
+            rcfg["k_eq_v"]           = rkey[1]
+            rcfg["has_ple"]          = rkey[2]
+            rcfg["has_layer_scale"]  = rkey[3]
+            rcfg["is_moe"]           = rkey[4]
+            rcfg["has_v_norm"]       = True
+            rcfg["attn_scale_1"]     = True
+            rec_map[rkey] = len(recipes)
+            recipes.append(build_layer_recipe(rcfg))
+        layer_descs.append({
+            "recipe_id": rec_map[rkey],
+            "rope_profile_id": int(ls["rope_profile_id"]),
+            "kv_src_layer": int(ls["kv_src_layer"]),
+            "head_dim": int(ls["head_dim"]),
+            "num_kv_heads": int(ls["num_kv_heads"]),
+            "swa_window": int(ls["swa_window"]),
+            "layer_flags": 0,
+        })
+    return recipes, layer_descs
+
+
+def _load_gemma4_hf(model_dir, cfg, text_cfg, handles, key_to_handle, prefix, max_seq_override):
+    def has_t(k): return k in key_to_handle
+    def get_t(k):
+        h = key_to_handle.get(k)
+        return None if h is None else h.get_tensor(k).astype(np.float32)
+
+    dim = int(text_cfg["hidden_size"])
+    base_inter = int(text_cfg["intermediate_size"])
+    n_layers = int(text_cfg["num_hidden_layers"])
+    n_heads = int(text_cfg["num_attention_heads"])
+    n_kv_local = int(text_cfg.get("num_key_value_heads", n_heads))
+    n_kv_global = int(text_cfg.get("num_global_key_value_heads") or n_kv_local)
+    hd_local = int(text_cfg.get("head_dim", dim // n_heads))
+    hd_global = int(text_cfg.get("global_head_dim") or hd_local)
+    rms_eps = float(text_cfg.get("rms_norm_eps", 1e-6))
+    vocab_size = int(text_cfg["vocab_size"])
+    native_seq = int(text_cfg.get("max_position_embeddings", 131072))
+    seq_len = max_seq_override if max_seq_override > 0 else min(native_seq, 4096)
+    swa_win = int(text_cfg.get("sliding_window") or 512)
+    logit_cap = float(text_cfg.get("final_logit_softcapping") or 30.0)
+
+    layer_types = list(text_cfg.get("layer_types") or [])
+    if len(layer_types) != n_layers:
+        pat = int(text_cfg.get("sliding_window_pattern") or 5)
+        layer_types = ["full_attention" if ((i + 1) % pat == 0) else "sliding_attention" for i in range(n_layers)]
+
+    rp_cfg = text_cfg.get("rope_parameters") or {}
+    rp_s = rp_cfg.get("sliding_attention") or {}
+    rp_f = rp_cfg.get("full_attention") or {}
+    theta_local = float(rp_s.get("rope_theta") or text_cfg.get("rope_local_base_freq") or 10000.0)
+    theta_global = float(rp_f.get("rope_theta") or text_cfg.get("rope_theta") or 1000000.0)
+    prf_global = float(rp_f.get("partial_rotary_factor") or text_cfg.get("partial_rotary_factor") or 0.25)
+    rot_global = (int(hd_global * prf_global) & ~1) or hd_global
+    global_rope_flags = QMX_ROPE_PROF_SPLIT_HALF | (QMX_ROPE_PROF_PROPORTIONAL if rot_global < hd_global else 0)
+    rope_profiles = [
+        {"theta": theta_local,  "scale_factor": 1.0, "rotary_dim": hd_local,   "freq_dim": hd_local,  "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF},
+        {"theta": theta_global, "scale_factor": 1.0, "rotary_dim": rot_global, "freq_dim": hd_global, "scale_type": QMX_ROPE_SCALE_NONE, "flags": global_rope_flags},
+    ]
+
+    num_shared = int(text_cfg.get("num_kv_shared_layers") or 0)
+    first_shared = max(0, n_layers - num_shared)
+    last_donor = {"sliding_attention": 0xFFFF, "full_attention": 0xFFFF}
+    for i in range(first_shared):
+        last_donor[layer_types[i]] = i
+
+    ple_dim = int(text_cfg.get("hidden_size_per_layer_input") or 0)
+    has_ple = (ple_dim > 0) and has_t(f"{prefix}embed_tokens_per_layer.weight")
+    ple_vocab = int(text_cfg.get("vocab_size_per_layer_input") or vocab_size) if has_ple else 0
+    double_wide = bool(text_cfg.get("use_double_wide_mlp", False))
+    k_eq_v_cfg = bool(text_cfg.get("attention_k_eq_v", False))
+    inter_max = base_inter * 2 if (double_wide and num_shared > 0) else base_inter
+
+    shared_cls = bool(text_cfg.get("tie_word_embeddings", True)) or (not has_t(f"{prefix}lm_head.weight") and not has_t("lm_head.weight"))
+    lm_head_k = f"{prefix}lm_head.weight" if has_t(f"{prefix}lm_head.weight") else "lm_head.weight"
+    tok_bytes = build_tokenizer_from_hf(model_dir, vocab_size)
+
+    specs = [
+        ("token_emb.weight", TID_TOKEN_EMB, 0xFFFF, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{prefix}embed_tokens.weight": get_t(k)),
+        ("rms_final.weight", TID_RMS_FINAL, 0xFFFF, False, QMX_PIN_CRITICAL,     lambda k=f"{prefix}norm.weight": get_t(k)),
+    ]
+    if not shared_cls:
+        specs.append(("lm_head.weight", TID_LM_HEAD, 0xFFFF, True, QMX_PIN_STREAM_ONLY, lambda k=lm_head_k: get_t(k)))
+    if has_ple:
+        specs.extend([
+            ("ple_emb.weight",       TID_PLE_EMB,       0xFFFF, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{prefix}embed_tokens_per_layer.weight": get_t(k)),
+            ("ple_proj.weight",      TID_PLE_PROJ,      0xFFFF, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{prefix}per_layer_model_projection.weight": get_t(k)),
+            ("ple_proj_norm.weight", TID_PLE_PROJ_NORM, 0xFFFF, False, QMX_PIN_CRITICAL,     lambda k=f"{prefix}per_layer_projection_norm.weight": get_t(k)),
+        ])
+
+    layer_specs = []
+    for l in range(n_layers):
+        lp = f"{prefix}layers.{l}."
+        is_full = (layer_types[l] == "full_attention")
+        is_sh = (l >= first_shared) or (not has_t(f"{lp}self_attn.k_proj.weight"))
+        kv_src = last_donor[layer_types[l]] if is_sh else 0xFFFF
+        is_kev = (not is_sh) and ((k_eq_v_cfg and is_full) or (not has_t(f"{lp}self_attn.v_proj.weight")))
+        has_ls = has_t(f"{lp}layer_scalar")
+        l_hd = hd_global if is_full else hd_local
+        l_nkv = n_kv_global if is_full else n_kv_local
+
+        specs.extend([
+            (f"blk.{l}.attn_norm",      TID_ATTN_NORM,      l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}input_layernorm.weight": get_t(k)),
+            (f"blk.{l}.attn_q",         TID_ATTN_Q,         l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{lp}self_attn.q_proj.weight": get_t(k)),
+            (f"blk.{l}.attn_q_norm",    TID_ATTN_Q_NORM,    l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}self_attn.q_norm.weight": get_t(k)),
+        ])
+        if not is_sh:
+            specs.extend([
+                (f"blk.{l}.attn_k",      TID_ATTN_K,      l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{lp}self_attn.k_proj.weight": get_t(k)),
+                (f"blk.{l}.attn_k_norm", TID_ATTN_K_NORM, l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}self_attn.k_norm.weight": get_t(k)),
+            ])
+            if not is_kev:
+                specs.append((f"blk.{l}.attn_v", TID_ATTN_V, l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{lp}self_attn.v_proj.weight": get_t(k)))
+        specs.extend([
+            (f"blk.{l}.attn_wo",        TID_ATTN_WO,        l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{lp}self_attn.o_proj.weight": get_t(k)),
+            (f"blk.{l}.attn_post_norm", TID_ATTN_POST_NORM, l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}post_attention_layernorm.weight": get_t(k)),
+            (f"blk.{l}.ffn_norm",       TID_FFN_NORM,       l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}pre_feedforward_layernorm.weight": get_t(k)),
+            (f"blk.{l}.ffn_gate",       TID_FFN_GATE,       l, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{lp}mlp.gate_proj.weight": get_t(k)),
+            (f"blk.{l}.ffn_up",         TID_FFN_UP,         l, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{lp}mlp.up_proj.weight": get_t(k)),
+            (f"blk.{l}.ffn_down",       TID_FFN_DOWN,       l, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{lp}mlp.down_proj.weight": get_t(k)),
+            (f"blk.{l}.ffn_post_norm",  TID_FFN_POST_NORM,  l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}post_feedforward_layernorm.weight": get_t(k)),
+        ])
+        if has_ple:
+            specs.extend([
+                (f"blk.{l}.ple_inp_gate",  TID_PLE_INP_GATE,  l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{lp}per_layer_input_gate.weight": get_t(k)),
+                (f"blk.{l}.ple_proj_out",  TID_PLE_PROJ_OUT,  l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{lp}per_layer_projection.weight": get_t(k)),
+                (f"blk.{l}.ple_post_norm", TID_PLE_POST_NORM, l, False, QMX_PIN_CRITICAL,     lambda k=f"{lp}post_per_layer_input_norm.weight": get_t(k)),
+            ])
+        if has_ls:
+            specs.append((f"blk.{l}.layer_scale", TID_LAYER_SCALE, l, False, QMX_PIN_CRITICAL, lambda k=f"{lp}layer_scalar": get_t(k).reshape(1)))
+
+        layer_specs.append({
+            "kv_shared": is_sh, "k_eq_v": is_kev, "has_ple": has_ple, "has_layer_scale": has_ls,
+            "rope_profile_id": 1 if is_full else 0, "kv_src_layer": kv_src,
+            "head_dim": l_hd, "num_kv_heads": l_nkv, "swa_window": 0 if is_full else swa_win,
+        })
+
+    base_rcfg = {
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False,
+        "has_qk_norm": True, "has_post_norm": True, "use_layernorm": False,
+        "has_norm_bias": False, "activation": "geglu", "rope_split_half": True,
+    }
+    recipes, layer_descs = _build_gemma4_layout_and_recipes(base_rcfg, layer_specs)
+    config = {
+        "vocab_size": vocab_size, "max_seq_len": seq_len, "hidden_dim": dim, "intermediate_dim": inter_max,
+        "num_layers": n_layers, "num_heads": n_heads, "num_kv_heads": n_kv_local,
+        "head_dim": hd_local, "rotary_dim": hd_local, "rms_norm_eps": rms_eps, "rope_theta": theta_local,
+        "emb_scale": math.sqrt(float(dim)), "logit_softcap": logit_cap, "attn_softcap": 0.0,
+        "shared_classifier": shared_cls, "rope_split_half": True, "llama3_rope_scale": False,
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False, "has_subnorm_weights": False,
+        "activation": "geglu", "is_bitnet": False,
+        "has_ple": has_ple, "ple_dim": ple_dim, "ple_vocab_size": ple_vocab,
+        "ple_tok_scale": math.sqrt(float(ple_dim)) if has_ple else 1.0,
+        "ple_proj_scale": 1.0 / math.sqrt(float(dim)),
+        "ple_mix_scale": 1.0 / math.sqrt(2.0),
+        "recipes": recipes, "rope_profiles": rope_profiles, "layer_descs": layer_descs,
+        "arch_name": "gemma4", "tokenizer_bytes": tok_bytes,
+        "_cleanup": lambda hs=handles: [h.close() for h in hs],
+    }
+    return config, specs
+
+
+def _load_gemma4_gguf(g, meta, mget, max_seq_override):
+    dim = int(mget("embedding_length"))
+    n_layers = int(mget("block_count"))
+    n_heads = int(mget("attention.head_count"))
+    raw_nkv = mget("attention.head_count_kv", n_heads)
+    nkv_per_layer = [int(x) for x in raw_nkv] if isinstance(raw_nkv, (list, tuple)) else [int(raw_nkv)] * n_layers
+    raw_ffn = mget("feed_forward_length")
+    inter_max = max(int(x) for x in raw_ffn) if isinstance(raw_ffn, (list, tuple)) else int(raw_ffn)
+    hd_global = int(mget("attention.key_length", dim // n_heads))
+    hd_local = int(mget("attention.key_length_swa", hd_global))
+    rms_eps = float(mget("attention.layer_norm_rms_epsilon", 1e-6))
+    native_seq = int(mget("context_length", 131072))
+    seq_len = max_seq_override if max_seq_override > 0 else min(native_seq, 4096)
+    emb_s = g.tensor_shape("token_embd.weight")
+    vocab_size = int(emb_s[0]) if emb_s else len(meta.get("tokenizer.ggml.tokens", []))
+    swa_win = int(mget("attention.sliding_window", 512) or 512)
+    logit_cap = float(mget("final_logit_softcapping", 30.0) or 30.0)
+
+    pat_raw = mget("attention.sliding_window_pattern", None)
+    if isinstance(pat_raw, (list, tuple)) and len(pat_raw) == n_layers:
+        is_full_layer = [not bool(x) for x in pat_raw]
+    else:
+        pat_i = int(pat_raw) if (pat_raw is not None and int(pat_raw) >= 2) else 5
+        is_full_layer = [((i + 1) % pat_i == 0) for i in range(n_layers)]
+
+    theta_local = float(mget("rope.freq_base_swa", 10000.0) or 10000.0)
+    theta_global = float(mget("rope.freq_base", 1000000.0) or 1000000.0)
+    rot_local = int(mget("rope.dimension_count_swa", hd_local) or hd_local)
+    rot_global = int(mget("rope.dimension_count", hd_global) or hd_global)
+    global_rope_flags = QMX_ROPE_PROF_SPLIT_HALF | (QMX_ROPE_PROF_PROPORTIONAL if rot_global < hd_global else 0)
+    rope_profiles = [
+        {"theta": theta_local,  "scale_factor": 1.0, "rotary_dim": rot_local,  "freq_dim": hd_local,  "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF},
+        {"theta": theta_global, "scale_factor": 1.0, "rotary_dim": rot_global, "freq_dim": hd_global, "scale_type": QMX_ROPE_SCALE_NONE, "flags": global_rope_flags},
+    ]
+
+    num_shared = int(mget("attention.shared_kv_layers", 0) or 0)
+    first_shared = max(0, n_layers - num_shared)
+    last_donor = {False: 0xFFFF, True: 0xFFFF}
+    for i in range(first_shared):
+        if g.has_tensor(f"blk.{i}.attn_k.weight"):
+            last_donor[is_full_layer[i]] = i
+
+    ple_dim = int(mget("embedding_length_per_layer_input", 0) or 0)
+    has_ple = (ple_dim > 0) and g.has_tensor("per_layer_token_embd.weight")
+    ple_vocab = int(g.tensor_shape("per_layer_token_embd.weight")[0]) if has_ple else 0
+    shared_cls = not g.has_tensor("output.weight")
+    tok_bytes = build_tokenizer_from_gguf(meta, vocab_size)
+
+    specs = [
+        ("token_emb.weight", TID_TOKEN_EMB, 0xFFFF, True,  QMX_PIN_LATENCY_SENS, lambda: g.get_tensor("token_embd.weight")),
+        ("rms_final.weight", TID_RMS_FINAL, 0xFFFF, False, QMX_PIN_CRITICAL,     lambda: g.get_tensor("output_norm.weight")),
+    ]
+    if not shared_cls:
+        specs.append(("lm_head.weight", TID_LM_HEAD, 0xFFFF, True, QMX_PIN_STREAM_ONLY, lambda: g.get_tensor("output.weight")))
+    if has_ple:
+        specs.extend([
+            ("ple_emb.weight",       TID_PLE_EMB,       0xFFFF, True,  QMX_PIN_STREAM_ONLY,  lambda: g.get_tensor("per_layer_token_embd.weight")),
+            ("ple_proj.weight",      TID_PLE_PROJ,      0xFFFF, True,  QMX_PIN_LATENCY_SENS, lambda: g.get_tensor("per_layer_model_proj.weight")),
+            ("ple_proj_norm.weight", TID_PLE_PROJ_NORM, 0xFFFF, False, QMX_PIN_CRITICAL,     lambda: g.get_tensor("per_layer_proj_norm.weight")),
+        ])
+
+    layer_specs = []
+    for l in range(n_layers):
+        bp = f"blk.{l}."
+        is_full = is_full_layer[l]
+        is_sh = (l >= first_shared) or (not g.has_tensor(f"{bp}attn_k.weight"))
+        kv_src = last_donor[is_full] if is_sh else 0xFFFF
+        is_kev = (not is_sh) and (not g.has_tensor(f"{bp}attn_v.weight"))
+        ls_key = f"{bp}layer_output_scale.weight" if g.has_tensor(f"{bp}layer_output_scale.weight") else None
+        has_ls = ls_key is not None
+        l_hd = hd_global if is_full else hd_local
+        l_nkv = nkv_per_layer[l]
+
+        specs.extend([
+            (f"blk.{l}.attn_norm",      TID_ATTN_NORM,      l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}attn_norm.weight": g.get_tensor(k)),
+            (f"blk.{l}.attn_q",         TID_ATTN_Q,         l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{bp}attn_q.weight": g.get_tensor(k)),
+            (f"blk.{l}.attn_q_norm",    TID_ATTN_Q_NORM,    l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}attn_q_norm.weight": g.get_tensor(k)),
+        ])
+        if not is_sh:
+            specs.extend([
+                (f"blk.{l}.attn_k",      TID_ATTN_K,      l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{bp}attn_k.weight": g.get_tensor(k)),
+                (f"blk.{l}.attn_k_norm", TID_ATTN_K_NORM, l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}attn_k_norm.weight": g.get_tensor(k)),
+            ])
+            if not is_kev:
+                specs.append((f"blk.{l}.attn_v", TID_ATTN_V, l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{bp}attn_v.weight": g.get_tensor(k)))
+        specs.extend([
+            (f"blk.{l}.attn_wo",        TID_ATTN_WO,        l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{bp}attn_output.weight": g.get_tensor(k)),
+            (f"blk.{l}.attn_post_norm", TID_ATTN_POST_NORM, l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}post_attention_norm.weight": g.get_tensor(k)),
+            (f"blk.{l}.ffn_norm",       TID_FFN_NORM,       l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}ffn_norm.weight": g.get_tensor(k)),
+            (f"blk.{l}.ffn_gate",       TID_FFN_GATE,       l, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{bp}ffn_gate.weight": g.get_tensor(k)),
+            (f"blk.{l}.ffn_up",         TID_FFN_UP,         l, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{bp}ffn_up.weight": g.get_tensor(k)),
+            (f"blk.{l}.ffn_down",       TID_FFN_DOWN,       l, True,  QMX_PIN_STREAM_ONLY,  lambda k=f"{bp}ffn_down.weight": g.get_tensor(k)),
+            (f"blk.{l}.ffn_post_norm",  TID_FFN_POST_NORM,  l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}post_ffw_norm.weight": g.get_tensor(k)),
+        ])
+        if has_ple:
+            specs.extend([
+                (f"blk.{l}.ple_inp_gate",  TID_PLE_INP_GATE,  l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{bp}inp_gate.weight": g.get_tensor(k)),
+                (f"blk.{l}.ple_proj_out",  TID_PLE_PROJ_OUT,  l, True,  QMX_PIN_LATENCY_SENS, lambda k=f"{bp}proj.weight": g.get_tensor(k)),
+                (f"blk.{l}.ple_post_norm", TID_PLE_POST_NORM, l, False, QMX_PIN_CRITICAL,     lambda k=f"{bp}post_norm.weight": g.get_tensor(k)),
+            ])
+        if has_ls:
+            specs.append((f"blk.{l}.layer_scale", TID_LAYER_SCALE, l, False, QMX_PIN_CRITICAL, lambda k=ls_key: g.get_tensor(k).reshape(1)))
+
+        layer_specs.append({
+            "kv_shared": is_sh, "k_eq_v": is_kev, "has_ple": has_ple, "has_layer_scale": has_ls,
+            "rope_profile_id": 1 if is_full else 0, "kv_src_layer": kv_src,
+            "head_dim": l_hd, "num_kv_heads": l_nkv, "swa_window": 0 if is_full else swa_win,
+        })
+
+    base_rcfg = {
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False,
+        "has_qk_norm": True, "has_post_norm": True, "use_layernorm": False,
+        "has_norm_bias": False, "activation": "geglu", "rope_split_half": True,
+    }
+    recipes, layer_descs = _build_gemma4_layout_and_recipes(base_rcfg, layer_specs)
+    config = {
+        "vocab_size": vocab_size, "max_seq_len": seq_len, "hidden_dim": dim, "intermediate_dim": inter_max,
+        "num_layers": n_layers, "num_heads": n_heads, "num_kv_heads": nkv_per_layer[0],
+        "head_dim": hd_local, "rotary_dim": rot_local, "rms_norm_eps": rms_eps, "rope_theta": theta_local,
+        "emb_scale": math.sqrt(float(dim)), "logit_softcap": logit_cap, "attn_softcap": 0.0,
+        "shared_classifier": shared_cls, "rope_split_half": True, "llama3_rope_scale": False,
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False, "has_subnorm_weights": False,
+        "activation": "geglu", "is_bitnet": False,
+        "has_ple": has_ple, "ple_dim": ple_dim, "ple_vocab_size": ple_vocab,
+        "ple_tok_scale": math.sqrt(float(ple_dim)) if has_ple else 1.0,
+        "ple_proj_scale": 1.0 / math.sqrt(float(dim)),
+        "ple_mix_scale": 1.0 / math.sqrt(2.0),
+        "recipes": recipes, "rope_profiles": rope_profiles, "layer_descs": layer_descs,
+        "arch_name": "gemma4", "tokenizer_bytes": tok_bytes,
+    }
+    return config, specs
+
+
 def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
     if os.path.isdir(repo_or_dir):
         model_dir = repo_or_dir
@@ -1142,6 +1498,8 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
     model_type = str(text_cfg.get("model_type", cfg.get("model_type", ""))).lower()
     is_bitnet = ("bitnet" in archs) or ("bitnet" in model_type)
     is_gemma = ("gemma" in model_type) or ("gemma" in archs)
+    is_gemma4 = ("gemma4" in model_type) or ("gemma4" in archs)
+    is_gemma_plus1 = is_gemma and (not is_gemma4)
 
     hidden_act = str(text_cfg.get("hidden_act", text_cfg.get("hidden_activation", text_cfg.get("activation_function", "silu")))).lower()
     if "relu2" in hidden_act or "squared" in hidden_act:
@@ -1204,7 +1562,14 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
         for k in h.keys():
             key_to_handle[k] = h
 
-    prefix = "language_model.model." if "language_model.model.embed_tokens.weight" in key_to_handle else "model."
+    if "model.language_model.embed_tokens.weight" in key_to_handle:
+        prefix = "model.language_model."
+    elif "language_model.model.embed_tokens.weight" in key_to_handle:
+        prefix = "language_model.model."
+    else:
+        prefix = "model."
+    if is_gemma4:
+        return _load_gemma4_hf(model_dir, cfg, text_cfg, handles, key_to_handle, prefix, max_seq_override)
 
     def has_t(name: str) -> bool:
         return name in key_to_handle
@@ -1217,7 +1582,7 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
 
     def get_norm_t(name: str):
         arr = get_t(name)
-        if arr is not None and is_gemma:
+        if arr is not None and is_gemma_plus1:
             arr = arr + 1.0
         return arr
 
@@ -1931,7 +2296,7 @@ def build_tokenizer_from_gguf(meta: dict, vocab_size: int) -> bytes:
             bos_id = i
         elif eos_id < 0 and s in ("</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>", "<\uff5cend\u2581of\u2581sentence\uff5c>"):
             eos_id = i
-        elif eot_id < 0 and s in ("<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|end|>"):
+        elif eot_id < 0 and s in ("<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<turn|>", "<|end|>"):
             eot_id = i
     if eos_id < 0:
         eos_id = eot_id if eot_id >= 0 else 2
@@ -1941,7 +2306,7 @@ def build_tokenizer_from_gguf(meta: dict, vocab_size: int) -> bytes:
             return b""
         if is_special or (piece_str.startswith("<|") and piece_str.endswith("|>")) or piece_str in (
             "<s>", "</s>", "<unk>", "<pad>", "<bos>", "<eos>",
-            "<start_of_turn>", "<end_of_turn>", "<think>", "</think>",
+            "<start_of_turn>", "<end_of_turn>", "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<think>", "</think>",
         ):
             return piece_str.encode("utf-8")
         if piece_str.startswith("<0x") and piece_str.endswith(">") and len(piece_str) == 6:
@@ -2021,6 +2386,8 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
     arch = str(meta.get("general.architecture", "llama")).lower()
     is_bitnet = ("bitnet" in arch)
     is_gemma = ("gemma" in arch)
+    if arch == "gemma4":
+        return _load_gemma4_gguf(g, meta, mget, max_seq_override)
 
     def mget(suffix: str, default=None):
         key = f"{arch}.{suffix}"
@@ -2146,7 +2513,7 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
         activation = "swiglu"
 
     neox_archs = (
-        "qwen2", "qwen3", "qwen2moe", "qwen3moe", "olmoe", "phi3", "gemma", "gemma2", "gemma3",
+        "qwen2", "qwen3", "qwen2moe", "qwen3moe", "olmoe", "phi3", "gemma", "gemma2", "gemma3", "gemma4",
         "gptneox", "stablelm", "starcoder2", "falcon", "olmo2", "smollm3",
     )
     rope_split_half = (arch in neox_archs)
@@ -2592,6 +2959,92 @@ def build_dummy_moe_model(num_experts: int = 4, top_k: int = 2, with_shared: boo
     return config, specs
 
 
+def build_dummy_gemma4_model():
+    rng = np.random.default_rng(42026)
+    dim, inter_base, n_layers, n_heads, n_kv = 64, 96, 4, 4, 2
+    inter_max = inter_base * 2
+    ple_dim, vocab_size, seq_len = 32, 256, 128
+    vocab_pieces = [bytes([i]) for i in range(vocab_size)]
+    tok_bytes = serialize_qmx_tokenizer(vocab_pieces, [], 1, 2, -1, False)
+
+    rope_profiles = [
+        {"theta": 10000.0,   "scale_factor": 1.0, "rotary_dim": 16, "freq_dim": 16, "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF},
+        {"theta": 1000000.0, "scale_factor": 1.0, "rotary_dim": 16, "freq_dim": 32, "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF | QMX_ROPE_PROF_PROPORTIONAL},
+    ]
+    layer_descs = [
+        {"recipe_id": 0, "rope_profile_id": 0, "kv_src_layer": 0xFFFF, "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
+        {"recipe_id": 1, "rope_profile_id": 1, "kv_src_layer": 0xFFFF, "head_dim": 32, "num_kv_heads": 2, "swa_window": 0, "layer_flags": 0},
+        {"recipe_id": 2, "rope_profile_id": 0, "kv_src_layer": 0,      "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
+        {"recipe_id": 2, "rope_profile_id": 1, "kv_src_layer": 1,      "head_dim": 32, "num_kv_heads": 2, "swa_window": 0, "layer_flags": 0},
+    ]
+    base_rcfg = {
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False,
+        "has_qk_norm": True, "has_v_norm": True, "attn_scale_1": True,
+        "has_post_norm": True, "use_layernorm": False, "has_norm_bias": False,
+        "activation": "geglu", "rope_split_half": True,
+        "has_ple": True, "has_layer_scale": True,
+    }
+    rec0 = build_layer_recipe(dict(base_rcfg, kv_shared_reader=False, k_eq_v=False))
+    rec1 = build_layer_recipe(dict(base_rcfg, kv_shared_reader=False, k_eq_v=True))
+    rec2 = build_layer_recipe(dict(base_rcfg, kv_shared_reader=True,  k_eq_v=False))
+
+    ple_total = n_layers * ple_dim
+    specs = [
+        ("token_emb.weight",     TID_TOKEN_EMB,     0xFFFF, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (vocab_size, dim)).astype(np.float32)),
+        ("rms_final.weight",     TID_RMS_FINAL,     0xFFFF, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+        ("ple_emb.weight",       TID_PLE_EMB,       0xFFFF, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (vocab_size, ple_total)).astype(np.float32)),
+        ("ple_proj.weight",      TID_PLE_PROJ,      0xFFFF, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (ple_total, dim)).astype(np.float32)),
+        ("ple_proj_norm.weight", TID_PLE_PROJ_NORM, 0xFFFF, False, QMX_PIN_CRITICAL,     np.ones(ple_dim, dtype=np.float32)),
+    ]
+    for l, ld in enumerate(layer_descs):
+        l_hd = ld["head_dim"]
+        l_qd = n_heads * l_hd
+        l_kvd = ld["num_kv_heads"] * l_hd
+        l_inter = inter_max if ld["kv_src_layer"] != 0xFFFF else inter_base
+        specs.extend([
+            (f"blk.{l}.attn_norm",      TID_ATTN_NORM,      l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.attn_q",         TID_ATTN_Q,         l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_qd, dim)).astype(np.float32)),
+            (f"blk.{l}.attn_q_norm",    TID_ATTN_Q_NORM,    l, False, QMX_PIN_CRITICAL,     np.ones(l_hd, dtype=np.float32)),
+        ])
+        if ld["kv_src_layer"] == 0xFFFF:
+            specs.extend([
+                (f"blk.{l}.attn_k",      TID_ATTN_K,      l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)),
+                (f"blk.{l}.attn_k_norm", TID_ATTN_K_NORM, l, False, QMX_PIN_CRITICAL,     np.ones(l_hd, dtype=np.float32)),
+            ])
+            if ld["recipe_id"] == 0:
+                specs.append((f"blk.{l}.attn_v", TID_ATTN_V, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)))
+        specs.extend([
+            (f"blk.{l}.attn_wo",        TID_ATTN_WO,        l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, l_qd)).astype(np.float32)),
+            (f"blk.{l}.attn_post_norm", TID_ATTN_POST_NORM, l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.ffn_norm",       TID_FFN_NORM,       l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.ffn_gate",       TID_FFN_GATE,       l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (l_inter, dim)).astype(np.float32)),
+            (f"blk.{l}.ffn_up",         TID_FFN_UP,         l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (l_inter, dim)).astype(np.float32)),
+            (f"blk.{l}.ffn_down",       TID_FFN_DOWN,       l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (dim, l_inter)).astype(np.float32)),
+            (f"blk.{l}.ffn_post_norm",  TID_FFN_POST_NORM,  l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.ple_inp_gate",   TID_PLE_INP_GATE,   l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (ple_dim, dim)).astype(np.float32)),
+            (f"blk.{l}.ple_proj_out",   TID_PLE_PROJ_OUT,   l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, ple_dim)).astype(np.float32)),
+            (f"blk.{l}.ple_post_norm",  TID_PLE_POST_NORM,  l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
+            (f"blk.{l}.layer_scale",    TID_LAYER_SCALE,    l, False, QMX_PIN_CRITICAL,     np.array([0.85], dtype=np.float32)),
+        ])
+
+    config = {
+        "vocab_size": vocab_size, "max_seq_len": seq_len, "hidden_dim": dim, "intermediate_dim": inter_max,
+        "num_layers": n_layers, "num_heads": n_heads, "num_kv_heads": n_kv,
+        "head_dim": 16, "rotary_dim": 16, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+        "emb_scale": math.sqrt(float(dim)), "logit_softcap": 30.0,
+        "shared_classifier": True, "rope_split_half": True, "llama3_rope_scale": False,
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False, "has_subnorm_weights": False,
+        "activation": "geglu", "is_bitnet": False,
+        "has_ple": True, "ple_dim": ple_dim, "ple_vocab_size": vocab_size,
+        "ple_tok_scale": math.sqrt(float(ple_dim)),
+        "ple_proj_scale": 1.0 / math.sqrt(float(dim)),
+        "ple_mix_scale": 1.0 / math.sqrt(2.0),
+        "recipes": [rec0, rec1, rec2], "rope_profiles": rope_profiles, "layer_descs": layer_descs,
+        "arch_name": "gemma4_dummy", "tokenizer_bytes": tok_bytes,
+    }
+    return config, specs
+
+
 def build_dummy_v12_model():
     rng = np.random.default_rng(12026)
     dim, inter_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len = 64, 128, 3, 4, 2, 256, 128
@@ -2779,6 +3232,19 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
         ext_chunks.insert(0, (QMX_TAG_ROPE_PROFILES, QMX_EXT_FLAG_CRITICAL, pack_rope_profiles_tlv(config["rope_profiles"])))
     if config.get("layer_descs"):
         ext_chunks.append((QMX_TAG_LAYER_DESC, QMX_EXT_FLAG_CRITICAL, pack_layer_desc_tlv(config["layer_descs"])))
+    if config.get("has_ple", False):
+        ext_chunks.append((
+            QMX_TAG_PLE_CONFIG,
+            QMX_EXT_FLAG_CRITICAL,
+            pack_ple_config_tlv(
+                ple_dim=config["ple_dim"],
+                ple_vocab_size=config.get("ple_vocab_size", config["vocab_size"]),
+                tok_scale=config.get("ple_tok_scale", math.sqrt(float(config["ple_dim"]))),
+                proj_scale=config.get("ple_proj_scale", 1.0 / math.sqrt(float(config["hidden_dim"]))),
+                mix_scale=config.get("ple_mix_scale", 1.0 / math.sqrt(2.0)),
+                flags=config.get("ple_flags", 0),
+            ),
+        ))
     if config.get("is_moe", False):
         ext_chunks.insert(0, (
             QMX_TAG_MOE_CONFIG,
@@ -3125,9 +3591,12 @@ def inspect_qmx(path: str):
                     cnt = csz // 16
                     parts = []
                     for ri in range(cnt):
-                        th, sf, rd, st, flg, _ = struct.unpack_from(EXT_ROPE_FMT, cval, ri * 16)
-                        parts.append(f"P{ri}(theta={th:.0f},rot={rd},flg=0x{flg:02X})")
+                        th, sf, rd, st, flg, fd, _ = struct.unpack_from(EXT_ROPE_FMT, cval, ri * 16)
+                        parts.append(f"P{ri}(theta={th:.0f},rot={rd}/{fd or rd},flg=0x{flg:02X})")
                     detail = " -> " + ", ".join(parts)
+                elif ctag == QMX_TAG_PLE_CONFIG and csz >= 32:
+                    pd, pv, ts, ps, ms, pf, _ = struct.unpack_from(EXT_PLE_FMT, cval, 0)
+                    detail = f" -> ple_dim={pd}, ple_vocab={pv}, scales=({ts:.2f},{ps:.3f},{ms:.3f})"
                 elif ctag == QMX_TAG_RECIPE_TABLE and csz >= 8:
                     cnt = csz // 8
                     rparts = []
@@ -3172,6 +3641,7 @@ def main():
     parser.add_argument("--dummy", action="store_true", help="Generate synthetic micro-model for testing")
     parser.add_argument("--dummy-moe", action="store_true", help="Generate synthetic 4-expert Sparse MoE micro-model for testing")
     parser.add_argument("--dummy-v12", action="store_true", help="Generate synthetic heterogeneous v1.2 (Dual RoPE + Shared KV) micro-model")
+    parser.add_argument("--dummy-gemma4", action="store_true", help="Generate synthetic Gemma 4 E2B/E4B (p-RoPE, k_eq_v, v_norm, Shared KV, Double-Wide MLP, PLE) micro-model")
     parser.add_argument("--output", "-o", type=str, help="Output .qmx file path")
     parser.add_argument("--quant", "-q", choices=["binary", "ternary", "q4", "q8", "q4_r32", "q8_r32"], default="q4")
     parser.add_argument("--max-seq", type=int, default=0, help="Override max_seq_len stored in cartridge header")
@@ -3213,6 +3683,11 @@ def main():
             compact = False
     elif args.dummy_v12:
         cfg, t_specs = build_dummy_v12_model()
+        hybrid = False
+        if compact is None:
+            compact = False
+    elif args.dummy_gemma4:
+        cfg, t_specs = build_dummy_gemma4_model()
         hybrid = False
         if compact is None:
             compact = False

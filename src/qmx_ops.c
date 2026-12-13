@@ -281,16 +281,22 @@ void qmx_layernorm_scalar(float * QMX_RESTRICT out, const float * QMX_RESTRICT x
 
 void qmx_qk_rmsnorm_scalar(float * QMX_RESTRICT vec, const float * QMX_RESTRICT weight,
                            uint32_t total_dim, uint32_t head_size, float eps) {
-    if (!vec || !weight || head_size == 0) return;
-    for (uint32_t base = 0; base < total_dim; base += head_size) {
+    if (!vec || head_size == 0u) return;
+    for (uint32_t base = 0u; base < total_dim; base += head_size) {
         float *h = vec + base;
         float ss = 0.0f;
-        for (uint32_t j = 0; j < head_size; j++) {
+        for (uint32_t j = 0u; j < head_size; j++) {
             ss += h[j] * h[j];
         }
         ss = 1.0f / qmx_sqrtf(ss / (float)head_size + eps);
-        for (uint32_t j = 0; j < head_size; j++) {
-            h[j] = weight[j] * (ss * h[j]);
+        if (weight != NULL) {
+            for (uint32_t j = 0u; j < head_size; j++) {
+                h[j] = weight[j] * (ss * h[j]);
+            }
+        } else {
+            for (uint32_t j = 0u; j < head_size; j++) {
+                h[j] = ss * h[j];
+            }
         }
     }
 }
@@ -328,29 +334,30 @@ void qmx_rope_apply_partial(float * QMX_RESTRICT q, float * QMX_RESTRICT k,
     if (half_rot == 0u) return;
 
     if (split_half) {
+        uint32_t pair_stride = (split_half == 2) ? (head_size / 2u) : half_rot;
         if (q != NULL) {
-            for (uint32_t base = 0; base < q_dim; base += head_size) {
+            for (uint32_t base = 0u; base < q_dim; base += head_size) {
                 float *qh = q + base;
-                for (uint32_t i = 0; i < half_rot; i++) {
+                for (uint32_t i = 0u; i < half_rot; i++) {
                     float cr = fcr[i];
                     float ci = fci[i];
                     float q0 = qh[i];
-                    float q1 = qh[i + half_rot];
-                    qh[i]            = q0 * cr - q1 * ci;
-                    qh[i + half_rot] = q0 * ci + q1 * cr;
+                    float q1 = qh[i + pair_stride];
+                    qh[i]               = q0 * cr - q1 * ci;
+                    qh[i + pair_stride] = q0 * ci + q1 * cr;
                 }
             }
         }
         if (k != NULL) {
-            for (uint32_t base = 0; base < kv_dim; base += head_size) {
+            for (uint32_t base = 0u; base < kv_dim; base += head_size) {
                 float *kh = k + base;
-                for (uint32_t i = 0; i < half_rot; i++) {
+                for (uint32_t i = 0u; i < half_rot; i++) {
                     float cr = fcr[i];
                     float ci = fci[i];
                     float k0 = kh[i];
-                    float k1 = kh[i + half_rot];
-                    kh[i]            = k0 * cr - k1 * ci;
-                    kh[i + half_rot] = k0 * ci + k1 * cr;
+                    float k1 = kh[i + pair_stride];
+                    kh[i]               = k0 * cr - k1 * ci;
+                    kh[i + pair_stride] = k0 * ci + k1 * cr;
                 }
             }
         }

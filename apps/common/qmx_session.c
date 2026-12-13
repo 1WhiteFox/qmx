@@ -453,6 +453,10 @@ size_t qmx_session_format_prompt(const QmxTokenizer *tok, int has_tok,
             n = snprintf(out_buf, out_cap,
                          "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>%s<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C><think>\n",
                          raw_input);
+        } else if (tpl == QMX_CHAT_GEMMA4) {
+            n = snprintf(out_buf, out_cap,
+                         "<|turn>user\n%s<turn|>\n<|turn>model\n",
+                         raw_input);
         } else {
             n = snprintf(out_buf, out_cap,
                          "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n",
