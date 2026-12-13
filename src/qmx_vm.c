@@ -2178,9 +2178,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                 case QMX_OP_QK_NORM:
                     if (w && w->data) {
                         uint32_t vec_dim = (db == QMX_BUF_K) ? kv_dim : q_dim;
+                        uint32_t norm_step = (w->cols == vec_dim) ? vec_dim : head_size;
                         for (int b = 0; b < B; b++) {
                             float *dst_b = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
-                            qmx_qk_rmsnorm_scalar(dst_b, (const float *)w->data, vec_dim, head_size, eps);
+                            qmx_qk_rmsnorm_scalar(dst_b, (const float *)w->data, vec_dim, norm_step, eps);
                         }
                     }
                     break;
@@ -2268,9 +2269,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                         }
                                     } else if (sub->op == QMX_OP_QK_NORM && sw && sw->data) {
                                         uint32_t vec_dim = (sub->dst_buf == QMX_BUF_K) ? kv_dim : q_dim;
+                                        uint32_t norm_step = (sw->cols == vec_dim) ? vec_dim : head_size;
                                         for (int b = 0; b < B; b++) {
                                             float *dst_b = vm_resolve_slot(model, b_slots, b, sub->dst_buf, l, base_pos + b);
-                                            qmx_qk_rmsnorm_scalar(dst_b, (const float *)sw->data, vec_dim, head_size, eps);
+                                            qmx_qk_rmsnorm_scalar(dst_b, (const float *)sw->data, vec_dim, norm_step, eps);
                                         }
                                     }
                                 }

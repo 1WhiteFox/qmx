@@ -478,7 +478,10 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                     }
                 } else if (inst->op == QMX_OP_QK_NORM) {
                     uint32_t l_head = model->layer_cfg ? (uint32_t)model->layer_cfg[l].head_dim : head_size;
-                    if (!w || w->quant_type != QMX_QUANT_FP32 || (w->cols != l_head && w->cols != dst_cap)) {
+                    uint32_t l_vdim = (inst->dst_buf == QMX_BUF_K)
+                                    ? (model->layer_cfg ? model->layer_cfg[l].kv_dim : model->kv_dim)
+                                    : (model->layer_cfg ? model->layer_cfg[l].q_dim  : model->q_dim);
+                    if (!w || w->quant_type != QMX_QUANT_FP32 || (w->cols != l_head && w->cols != l_vdim)) {
                         return -1;
                     }
                 } else if (inst->op == QMX_OP_SUBNORM) {

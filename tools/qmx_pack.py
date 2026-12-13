@@ -1170,8 +1170,17 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
             rope_scale_type = QMX_ROPE_SCALE_YARN
 
     dim = int(text_cfg["hidden_size"])
-    hidden_dim = int(text_cfg["intermediate_size"])
     n_layers = int(text_cfg["num_hidden_layers"])
+    moe_num_experts = int(text_cfg.get("num_experts") or text_cfg.get("n_routed_experts") or text_cfg.get("num_local_experts") or 0)
+    is_moe = (moe_num_experts >= 2)
+    moe_top_k = int(text_cfg.get("num_experts_per_tok") or text_cfg.get("top_k") or (2 if is_moe else 0))
+    moe_exp_inter = int(text_cfg.get("moe_intermediate_size") or text_cfg.get("intermediate_size") or 0) if is_moe else 0
+    moe_sh_inter = int(text_cfg.get("shared_expert_intermediate_size") or 0) if is_moe else 0
+    if is_moe and moe_sh_inter == 0 and int(text_cfg.get("n_shared_experts") or 0) > 0:
+        moe_sh_inter = int(text_cfg["n_shared_experts"]) * moe_exp_inter
+    hidden_dim = int(text_cfg.get("intermediate_size") or moe_exp_inter)
+    if is_moe:
+        hidden_dim = max(hidden_dim, moe_exp_inter, moe_sh_inter)
     n_heads = int(text_cfg["num_attention_heads"])
     n_kv_heads = int(text_cfg.get("num_key_value_heads", n_heads))
     head_dim = int(text_cfg.get("head_dim", dim // n_heads))
@@ -1214,6 +1223,51 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
 
     fused_qkv = (not has_t(f"{prefix}layers.0.self_attn.q_proj.weight")) and has_t(f"{prefix}layers.0.self_attn.qkv_proj.weight")
     fused_gate_up = (not has_t(f"{prefix}layers.0.mlp.gate_proj.weight")) and has_t(f"{prefix}layers.0.mlp.gate_up_proj.weight")
+
+    moe_first_layer = int(text_cfg.get("first_k_dense_replace") or 0) if is_moe else 0
+    moe_dense_layers = set(int(x) for x in (text_cfg.get("mlp_only_layers") or [])) if is_moe else set()
+    dec_sparse_step = int(text_cfg.get("decoder_sparse_step") or 1) if is_moe else 1
+    if is_moe and dec_sparse_step > 1:
+        for l_idx in range(n_layers):
+            if ((l_idx + 1) % dec_sparse_step) != 0:
+                moe_dense_layers.add(l_idx)
+    if is_moe:
+        for l_idx in range(moe_first_layer):
+            moe_dense_layers.add(l_idx)
+        probe_l = next((i for i in range(n_layers) if i not in moe_dense_layers), 0)
+        p_lp = f"{prefix}layers.{probe_l}."
+        if not (has_t(f"{p_lp}mlp.gate.weight") or has_t(f"{p_lp}block_sparse_moe.gate.weight")):
+            is_moe = False
+
+    moe_use_recipes = False
+    moe_act_type = QMX_MOE_ACT_RELU2 if activation == "relu2" else (QMX_MOE_ACT_GEGLU if activation == "geglu" else QMX_MOE_ACT_SWIGLU)
+    moe_flags = 0
+    moe_route_scale = float(text_cfg.get("routed_scaling_factor") or 1.0)
+    if is_moe:
+        default_norm = ("mixtral" in model_type) or ("qwen3" in model_type) or ("deepseek" in model_type)
+        if bool(text_cfg.get("norm_topk_prob", default_norm)):
+            moe_flags |= QMX_MOE_FLAG_NORM_TOPK
+        if str(text_cfg.get("scoring_func", "softmax")).lower() == "sigmoid":
+            moe_flags |= QMX_MOE_FLAG_SIGMOID_GATE
+        probe_l = next((i for i in range(n_layers) if i not in moe_dense_layers), 0)
+        p_lp = f"{prefix}layers.{probe_l}."
+        has_sh = (
+            has_t(f"{p_lp}mlp.shared_expert.gate_proj.weight")
+            or has_t(f"{p_lp}mlp.shared_experts.gate_proj.weight")
+        )
+        if has_sh:
+            moe_flags |= QMX_MOE_FLAG_HAS_SHARED
+            if moe_sh_inter == 0:
+                sh_k = f"{p_lp}mlp.shared_expert.gate_proj.weight" if has_t(f"{p_lp}mlp.shared_expert.gate_proj.weight") else f"{p_lp}mlp.shared_experts.gate_proj.weight"
+                moe_sh_inter = int(get_t(sh_k).shape[0])
+                hidden_dim = max(hidden_dim, moe_sh_inter)
+        else:
+            moe_sh_inter = 0
+        # Non-prefix dense layers need a 2-recipe RECIPE_TABLE (R0=dense, R1=MoE)
+        expected_prefix = set(range(moe_first_layer))
+        if moe_dense_layers != expected_prefix:
+            moe_use_recipes = True
+            moe_first_layer = 0
 
     has_qkv_bias = has_t(f"{prefix}layers.0.self_attn.q_proj.bias")
     has_o_bias = has_t(f"{prefix}layers.0.self_attn.o_proj.bias")
@@ -1355,17 +1409,65 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
             if has_norm_bias:
                 specs.append((f"blk.{l}.ffn_norm_bias", TID_FFN_NORM_BIAS, l, False, QMX_PIN_CRITICAL, lambda k=f"{lp}post_attention_layernorm.bias": get_t(k)))
 
-        if fused_gate_up:
-            gk = f"{lp}mlp.gate_up_proj.weight"
-            specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, make_slice_loader(gk, 0, hidden_dim)))
-            specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, make_slice_loader(gk, hidden_dim, 2 * hidden_dim)))
-        else:
-            specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{lp}mlp.gate_proj.weight": get_t(k)))
-            specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{lp}mlp.up_proj.weight": get_t(k)))
+        if is_moe and (l not in moe_dense_layers):
+            is_mixtral_keys = has_t(f"{lp}block_sparse_moe.gate.weight")
+            r_key = f"{lp}block_sparse_moe.gate.weight" if is_mixtral_keys else f"{lp}mlp.gate.weight"
+            rb_key = (
+                f"{lp}block_sparse_moe.gate.bias" if has_t(f"{lp}block_sparse_moe.gate.bias")
+                else (f"{lp}mlp.gate.bias" if has_t(f"{lp}mlp.gate.bias")
+                      else (f"{lp}mlp.gate.e_score_correction_bias" if has_t(f"{lp}mlp.gate.e_score_correction_bias") else None))
+            )
+            specs.append((f"blk.{l}.moe_router", TID_MOE_ROUTER, l, True, QMX_PIN_CRITICAL, lambda k=r_key: get_t(k)))
+            if rb_key:
+                specs.append((f"blk.{l}.moe_router_bias", TID_MOE_ROUTER_BIAS, l, False, QMX_PIN_CRITICAL, lambda k=rb_key: get_t(k)))
 
-        if has_subnorm_weights:
-            specs.append((f"blk.{l}.ffn_subnorm", TID_FFN_SUBNORM, l, False, QMX_PIN_CRITICAL, lambda k=f"{lp}mlp.ffn_layernorm.weight": get_t(k)))
-        specs.append((f"blk.{l}.ffn_down", TID_FFN_DOWN, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{lp}mlp.down_proj.weight": get_t(k)))
+            def make_hf_bank(layer_p: str, role: str, mixtral_mode: bool, n_e: int):
+                def _load():
+                    if mixtral_mode:
+                        suf = {"gate": "w1", "up": "w3", "down": "w2"}[role]
+                        mats = [get_t(f"{layer_p}block_sparse_moe.experts.{e}.{suf}.weight") for e in range(n_e)]
+                        return stack_expert_bank(mats)
+                    if has_t(f"{layer_p}mlp.experts.0.gate_proj.weight"):
+                        suf = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}[role]
+                        mats = [get_t(f"{layer_p}mlp.experts.{e}.{suf}.weight") for e in range(n_e)]
+                        return stack_expert_bank(mats)
+                    if role in ("gate", "up") and has_t(f"{layer_p}mlp.experts.gate_up_proj"):
+                        raw3d = get_t(f"{layer_p}mlp.experts.gate_up_proj")
+                        if raw3d.shape[1] == 2 * moe_exp_inter:
+                            sl = raw3d[:, :moe_exp_inter, :] if role == "gate" else raw3d[:, moe_exp_inter:, :]
+                        else:
+                            raw3d = np.transpose(raw3d, (0, 2, 1))
+                            sl = raw3d[:, :moe_exp_inter, :] if role == "gate" else raw3d[:, moe_exp_inter:, :]
+                        return stack_expert_bank_3d(sl)
+                    if role == "down" and has_t(f"{layer_p}mlp.experts.down_proj"):
+                        raw3d = get_t(f"{layer_p}mlp.experts.down_proj")
+                        if raw3d.shape[1] != dim and raw3d.shape[2] == dim:
+                            raw3d = np.transpose(raw3d, (0, 2, 1))
+                        return stack_expert_bank_3d(raw3d)
+                    raise RuntimeError(f"Unsupported HF MoE expert tensor naming under {layer_p}")
+                return _load
+
+            specs.append((f"blk.{l}.moe_gate", TID_MOE_GATE, l, True, QMX_PIN_STREAM_ONLY, make_hf_bank(lp, "gate", is_mixtral_keys, moe_num_experts)))
+            specs.append((f"blk.{l}.moe_up",   TID_MOE_UP,   l, True, QMX_PIN_STREAM_ONLY, make_hf_bank(lp, "up",   is_mixtral_keys, moe_num_experts)))
+            specs.append((f"blk.{l}.moe_down", TID_MOE_DOWN, l, True, QMX_PIN_STREAM_ONLY, make_hf_bank(lp, "down", is_mixtral_keys, moe_num_experts)))
+
+            if (moe_flags & QMX_MOE_FLAG_HAS_SHARED) != 0:
+                sh_p = f"{lp}mlp.shared_expert." if has_t(f"{lp}mlp.shared_expert.gate_proj.weight") else f"{lp}mlp.shared_experts."
+                specs.append((f"blk.{l}.moe_sh_gate", TID_MOE_SH_GATE, l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{sh_p}gate_proj.weight": get_t(k)))
+                specs.append((f"blk.{l}.moe_sh_up",   TID_MOE_SH_UP,   l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{sh_p}up_proj.weight": get_t(k)))
+                specs.append((f"blk.{l}.moe_sh_down", TID_MOE_SH_DOWN, l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{sh_p}down_proj.weight": get_t(k)))
+        else:
+            if fused_gate_up:
+                gk = f"{lp}mlp.gate_up_proj.weight"
+                specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, make_slice_loader(gk, 0, hidden_dim)))
+                specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, make_slice_loader(gk, hidden_dim, 2 * hidden_dim)))
+            else:
+                specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{lp}mlp.gate_proj.weight": get_t(k)))
+                specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{lp}mlp.up_proj.weight": get_t(k)))
+
+            if has_subnorm_weights:
+                specs.append((f"blk.{l}.ffn_subnorm", TID_FFN_SUBNORM, l, False, QMX_PIN_CRITICAL, lambda k=f"{lp}mlp.ffn_layernorm.weight": get_t(k)))
+            specs.append((f"blk.{l}.ffn_down", TID_FFN_DOWN, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{lp}mlp.down_proj.weight": get_t(k)))
         if has_post_norm:
             specs.append((f"blk.{l}.ffn_post_norm", TID_FFN_POST_NORM, l, False, QMX_PIN_CRITICAL, lambda k=f"{lp}post_feedforward_layernorm.weight": get_norm_t(k)))
 
@@ -1401,10 +1503,35 @@ def load_hf_safetensors(repo_or_dir: str, max_seq_override: int = 0):
         "has_subnorm_weights": has_subnorm_weights,
         "activation": activation,
         "is_bitnet": is_bitnet,
+        "is_moe": is_moe,
+        "moe_num_experts": moe_num_experts,
+        "moe_top_k": moe_top_k,
+        "moe_expert_inter_dim": moe_exp_inter,
+        "moe_shared_inter_dim": moe_sh_inter,
+        "moe_first_layer": moe_first_layer,
+        "moe_act_type": moe_act_type,
+        "moe_flags": moe_flags,
+        "moe_route_scale": moe_route_scale,
         "arch_name": model_type or "hf",
         "tokenizer_bytes": tok_bytes,
         "_cleanup": lambda hs=handles: [h.close() for h in hs],
     }
+    if is_moe and moe_use_recipes:
+        rec_dense = build_layer_recipe(dict(config, is_moe=False))
+        rec_moe   = build_layer_recipe(dict(config, is_moe=True))
+        config["recipes"] = [rec_dense, rec_moe]
+        config["layer_descs"] = [
+            {
+                "recipe_id": 0 if (l_i in moe_dense_layers) else 1,
+                "rope_profile_id": 0,
+                "kv_src_layer": 0xFFFF,
+                "head_dim": 0,
+                "num_kv_heads": 0,
+                "swa_window": QMX_SWA_INHERIT,
+                "layer_flags": 0,
+            }
+            for l_i in range(n_layers)
+        ]
     return config, specs
 
 
@@ -1963,6 +2090,25 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
     q_dim = n_heads * head_dim
     kv_dim = n_kv_heads * head_dim
 
+    moe_num_experts = int(mget("expert_count", 0) or 0)
+    is_moe = (moe_num_experts >= 2)
+    moe_top_k = int(mget("expert_used_count", 2 if is_moe else 0) or 0)
+    moe_first_layer = int(mget("leading_dense_block_count", 0) or 0) if is_moe else 0
+    moe_exp_inter = int(mget("expert_feed_forward_length", 0) or 0) if is_moe else 0
+    moe_sh_inter = int(mget("expert_shared_feed_forward_length", 0) or 0) if is_moe else 0
+    if is_moe:
+        probe_l = moe_first_layer if moe_first_layer < n_layers else 0
+        if moe_exp_inter <= 0:
+            ex_s = g.tensor_shape(f"blk.{probe_l}.ffn_gate_exps.weight") or g.tensor_shape(f"blk.{probe_l}.ffn_gate.0.weight")
+            if ex_s is not None:
+                moe_exp_inter = int(ex_s[1] if len(ex_s) == 3 else ex_s[0])
+        if moe_sh_inter <= 0:
+            sh_s = g.tensor_shape(f"blk.{probe_l}.ffn_gate_shexp.weight")
+            if sh_s is not None:
+                moe_sh_inter = int(sh_s[0])
+            elif int(mget("expert_shared_count", 0) or 0) > 0:
+                moe_sh_inter = int(mget("expert_shared_count")) * moe_exp_inter
+
     if hidden_dim <= 0:
         gs = g.tensor_shape("blk.0.ffn_gate.weight") or g.tensor_shape("blk.0.ffn_up.weight")
         if gs is not None:
@@ -1971,6 +2117,8 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
             fgu = g.tensor_shape("blk.0.ffn_gate_up.weight")
             if fgu is not None:
                 hidden_dim = int(fgu[0]) // 2
+    if is_moe:
+        hidden_dim = max(hidden_dim, moe_exp_inter, moe_sh_inter)
 
     native_seq_len = int(mget("context_length", 4096))
     seq_len = max_seq_override if max_seq_override > 0 else min(native_seq_len, 4096)
@@ -1998,10 +2146,40 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
         activation = "swiglu"
 
     neox_archs = (
-        "qwen2", "qwen3", "phi3", "gemma", "gemma2", "gemma3",
+        "qwen2", "qwen3", "qwen2moe", "qwen3moe", "olmoe", "phi3", "gemma", "gemma2", "gemma3",
         "gptneox", "stablelm", "starcoder2", "falcon", "olmo2", "smollm3",
     )
     rope_split_half = (arch in neox_archs)
+
+    moe_act_type = QMX_MOE_ACT_RELU2 if activation == "relu2" else (QMX_MOE_ACT_GEGLU if activation == "geglu" else QMX_MOE_ACT_SWIGLU)
+    moe_flags = 0
+    moe_route_scale = float(mget("expert_weights_scale", 1.0) or 1.0)
+    moe_dense_layers = set()
+    moe_use_recipes = False
+    if is_moe:
+        default_norm = ("mixtral" in arch) or ("qwen3" in arch) or ("deepseek" in arch)
+        if bool(mget("expert_weights_norm", default_norm)):
+            moe_flags |= QMX_MOE_FLAG_NORM_TOPK
+        if int(mget("expert_gating_func", 1) or 1) == 2:
+            moe_flags |= QMX_MOE_FLAG_SIGMOID_GATE
+        for l_idx in range(n_layers):
+            bp_i = f"blk.{l_idx}."
+            if not (g.has_tensor(f"{bp_i}ffn_gate_inp.weight")):
+                moe_dense_layers.add(l_idx)
+        probe_l = next((i for i in range(n_layers) if i not in moe_dense_layers), 0)
+        if g.has_tensor(f"blk.{probe_l}.ffn_gate_shexp.weight"):
+            moe_flags |= QMX_MOE_FLAG_HAS_SHARED
+            if moe_sh_inter <= 0:
+                moe_sh_inter = int(g.tensor_shape(f"blk.{probe_l}.ffn_gate_shexp.weight")[0])
+                hidden_dim = max(hidden_dim, moe_sh_inter)
+        else:
+            moe_sh_inter = 0
+        if moe_dense_layers != set(range(moe_first_layer)):
+            if len(moe_dense_layers) == n_layers:
+                is_moe = False
+            else:
+                moe_use_recipes = True
+                moe_first_layer = 0
 
     fused_qkv = (not g.has_tensor("blk.0.attn_q.weight")) and g.has_tensor("blk.0.attn_qkv.weight")
     fused_gate_up = (not g.has_tensor("blk.0.ffn_gate.weight")) and g.has_tensor("blk.0.ffn_gate_up.weight")
@@ -2088,17 +2266,41 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
         if has_norm_bias:
             specs.append((f"blk.{l}.ffn_norm_bias", TID_FFN_NORM_BIAS, l, False, QMX_PIN_CRITICAL, lambda k=f"{bp}ffn_norm.bias": g.get_tensor(k)))
 
-        if fused_gate_up:
-            gk = f"{bp}ffn_gate_up.weight"
-            specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, make_slice(gk, 0, hidden_dim)))
-            specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, make_slice(gk, hidden_dim, 2 * hidden_dim)))
-        else:
-            specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{bp}ffn_gate.weight": g.get_tensor(k)))
-            specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{bp}ffn_up.weight": g.get_tensor(k)))
+        if is_moe and (l not in moe_dense_layers):
+            specs.append((f"blk.{l}.moe_router", TID_MOE_ROUTER, l, True, QMX_PIN_CRITICAL, lambda k=f"{bp}ffn_gate_inp.weight": g.get_tensor(k)))
+            rb_k = f"{bp}ffn_gate_inp.bias" if g.has_tensor(f"{bp}ffn_gate_inp.bias") else (f"{bp}exp_probs_b.bias" if g.has_tensor(f"{bp}exp_probs_b.bias") else None)
+            if rb_k:
+                specs.append((f"blk.{l}.moe_router_bias", TID_MOE_ROUTER_BIAS, l, False, QMX_PIN_CRITICAL, lambda k=rb_k: g.get_tensor(k)))
 
-        if has_subnorm_weights:
-            specs.append((f"blk.{l}.ffn_subnorm", TID_FFN_SUBNORM, l, False, QMX_PIN_CRITICAL, lambda k=f"{bp}ffn_sub_norm.weight": g.get_tensor(k)))
-        specs.append((f"blk.{l}.ffn_down", TID_FFN_DOWN, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{bp}ffn_down.weight": g.get_tensor(k)))
+            def make_gguf_bank(layer_p: str, role: str, n_e: int):
+                def _load():
+                    k3d = f"{layer_p}ffn_{role}_exps.weight"
+                    if g.has_tensor(k3d):
+                        return stack_expert_bank_3d(g.get_tensor(k3d))
+                    mats = [g.get_tensor(f"{layer_p}ffn_{role}.{e}.weight") for e in range(n_e)]
+                    return stack_expert_bank(mats)
+                return _load
+
+            specs.append((f"blk.{l}.moe_gate", TID_MOE_GATE, l, True, QMX_PIN_STREAM_ONLY, make_gguf_bank(bp, "gate", moe_num_experts)))
+            specs.append((f"blk.{l}.moe_up",   TID_MOE_UP,   l, True, QMX_PIN_STREAM_ONLY, make_gguf_bank(bp, "up",   moe_num_experts)))
+            specs.append((f"blk.{l}.moe_down", TID_MOE_DOWN, l, True, QMX_PIN_STREAM_ONLY, make_gguf_bank(bp, "down", moe_num_experts)))
+
+            if (moe_flags & QMX_MOE_FLAG_HAS_SHARED) != 0:
+                specs.append((f"blk.{l}.moe_sh_gate", TID_MOE_SH_GATE, l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{bp}ffn_gate_shexp.weight": g.get_tensor(k)))
+                specs.append((f"blk.{l}.moe_sh_up",   TID_MOE_SH_UP,   l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{bp}ffn_up_shexp.weight": g.get_tensor(k)))
+                specs.append((f"blk.{l}.moe_sh_down", TID_MOE_SH_DOWN, l, True, QMX_PIN_LATENCY_SENS, lambda k=f"{bp}ffn_down_shexp.weight": g.get_tensor(k)))
+        else:
+            if fused_gate_up:
+                gk = f"{bp}ffn_gate_up.weight"
+                specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, make_slice(gk, 0, hidden_dim)))
+                specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, make_slice(gk, hidden_dim, 2 * hidden_dim)))
+            else:
+                specs.append((f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{bp}ffn_gate.weight": g.get_tensor(k)))
+                specs.append((f"blk.{l}.ffn_up", TID_FFN_UP, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{bp}ffn_up.weight": g.get_tensor(k)))
+
+            if has_subnorm_weights:
+                specs.append((f"blk.{l}.ffn_subnorm", TID_FFN_SUBNORM, l, False, QMX_PIN_CRITICAL, lambda k=f"{bp}ffn_sub_norm.weight": g.get_tensor(k)))
+            specs.append((f"blk.{l}.ffn_down", TID_FFN_DOWN, l, True, QMX_PIN_STREAM_ONLY, lambda k=f"{bp}ffn_down.weight": g.get_tensor(k)))
         if has_post_norm:
             specs.append((f"blk.{l}.ffn_post_norm", TID_FFN_POST_NORM, l, False, QMX_PIN_CRITICAL, lambda k=f"{bp}post_ffw_norm.weight": g.get_tensor(k)))
 
@@ -2134,9 +2336,34 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
         "has_subnorm_weights": has_subnorm_weights,
         "activation": activation,
         "is_bitnet": is_bitnet,
+        "is_moe": is_moe,
+        "moe_num_experts": moe_num_experts,
+        "moe_top_k": moe_top_k,
+        "moe_expert_inter_dim": moe_exp_inter,
+        "moe_shared_inter_dim": moe_sh_inter,
+        "moe_first_layer": moe_first_layer,
+        "moe_act_type": moe_act_type,
+        "moe_flags": moe_flags,
+        "moe_route_scale": moe_route_scale,
         "arch_name": arch or "llama",
         "tokenizer_bytes": tok_bytes,
     }
+    if is_moe and moe_use_recipes:
+        rec_dense = build_layer_recipe(dict(config, is_moe=False))
+        rec_moe   = build_layer_recipe(dict(config, is_moe=True))
+        config["recipes"] = [rec_dense, rec_moe]
+        config["layer_descs"] = [
+            {
+                "recipe_id": 0 if (l_i in moe_dense_layers) else 1,
+                "rope_profile_id": 0,
+                "kv_src_layer": 0xFFFF,
+                "head_dim": 0,
+                "num_kv_heads": 0,
+                "swa_window": QMX_SWA_INHERIT,
+                "layer_flags": 0,
+            }
+            for l_i in range(n_layers)
+        ]
     return config, specs
 
 
@@ -2277,6 +2504,15 @@ def stack_expert_bank(experts: list) -> np.ndarray:
             e_mat = np.pad(e_mat, ((0, pr), (0, 0)), mode="constant")
         padded.append(e_mat.astype(np.float32, copy=False))
     return np.ascontiguousarray(np.vstack(padded), dtype=np.float32)
+
+
+def stack_expert_bank_3d(arr3d: np.ndarray) -> np.ndarray:
+    assert arr3d.ndim == 3, f"Expected 3D expert tensor, got shape {arr3d.shape}"
+    e_cnt, r, c = arr3d.shape
+    pr = (TILE_ROWS - (r % TILE_ROWS)) % TILE_ROWS
+    if pr > 0:
+        arr3d = np.pad(arr3d, ((0, 0), (0, pr), (0, 0)), mode="constant")
+    return np.ascontiguousarray(arr3d.astype(np.float32, copy=False).reshape(e_cnt * (r + pr), c))
 
 
 def build_dummy_moe_model(num_experts: int = 4, top_k: int = 2, with_shared: bool = True):
@@ -2466,7 +2702,11 @@ def estimate_param_count(config: dict) -> int:
     head_dim = config.get("head_dim", dim // config["num_heads"])
     q_dim = config["num_heads"] * head_dim
     kv_dim = config["num_kv_heads"] * head_dim
-    per_layer = dim * (2 * q_dim + 2 * kv_dim + 3 * inter)
+    if config.get("is_moe", False):
+        ffn_p = 3 * dim * (config["moe_num_experts"] * config["moe_expert_inter_dim"] + config.get("moe_shared_inter_dim", 0))
+    else:
+        ffn_p = 3 * dim * inter
+    per_layer = dim * (2 * q_dim + 2 * kv_dim) + ffn_p
     emb = config["vocab_size"] * dim * (1 if config.get("shared_classifier", True) else 2)
     return emb + layers * per_layer
 

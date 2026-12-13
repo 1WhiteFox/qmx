@@ -595,11 +595,162 @@ def test_ggml_kquants_and_iq4_bit_exact():
     assert np.allclose(got.ravel(), np.array(ref, dtype=np.float32), atol=1e-5), "IQ4_XS mismatch"
 
 
+def test_moe_gguf_and_hf_import():
+    rng = np.random.default_rng(202602)
+    dim, inter, exp_inter, sh_inter = 64, 128, 64, 32
+    n_layers, n_heads, n_kv, vocab, ctx = 2, 4, 2, 256, 128
+    n_exp, top_k = 4, 2
+    kv_dim = (dim // n_heads) * n_kv
+
+    # --- 1. Synthetic GGUF MoE (L0 dense + L1 3D-bank MoE + shared expert) ---
+    tokens = [f"<0x{i:02X}>" if i < 32 or i >= 127 else chr(i) for i in range(vocab)]
+    tokens[0], tokens[1], tokens[2] = "<unk>", "<s>", "</s>"
+    tok_types = [1] * vocab
+    tok_types[0] = tok_types[1] = tok_types[2] = 3
+
+    kvs = [
+        ("general.architecture", pack.GGUF_VAL_STRING, "qwen3moe"),
+        ("general.alignment", pack.GGUF_VAL_UINT32, 32),
+        ("qwen3moe.embedding_length", pack.GGUF_VAL_UINT32, dim),
+        ("qwen3moe.feed_forward_length", pack.GGUF_VAL_UINT32, inter),
+        ("qwen3moe.expert_feed_forward_length", pack.GGUF_VAL_UINT32, exp_inter),
+        ("qwen3moe.expert_shared_feed_forward_length", pack.GGUF_VAL_UINT32, sh_inter),
+        ("qwen3moe.expert_count", pack.GGUF_VAL_UINT32, n_exp),
+        ("qwen3moe.expert_used_count", pack.GGUF_VAL_UINT32, top_k),
+        ("qwen3moe.leading_dense_block_count", pack.GGUF_VAL_UINT32, 1),
+        ("qwen3moe.block_count", pack.GGUF_VAL_UINT32, n_layers),
+        ("qwen3moe.attention.head_count", pack.GGUF_VAL_UINT32, n_heads),
+        ("qwen3moe.attention.head_count_kv", pack.GGUF_VAL_UINT32, n_kv),
+        ("qwen3moe.context_length", pack.GGUF_VAL_UINT32, ctx),
+        ("qwen3moe.rope.freq_base", pack.GGUF_VAL_FLOAT32, 1000000.0),
+        ("qwen3moe.attention.layer_norm_rms_epsilon", pack.GGUF_VAL_FLOAT32, 1e-6),
+        ("tokenizer.ggml.model", pack.GGUF_VAL_STRING, "llama"),
+        ("tokenizer.ggml.tokens", pack.GGUF_VAL_ARRAY, (pack.GGUF_VAL_STRING, tokens)),
+        ("tokenizer.ggml.token_type", pack.GGUF_VAL_ARRAY, (pack.GGUF_VAL_INT32, tok_types)),
+        ("tokenizer.ggml.bos_token_id", pack.GGUF_VAL_UINT32, 1),
+        ("tokenizer.ggml.eos_token_id", pack.GGUF_VAL_UINT32, 2),
+    ]
+
+    tensors = [
+        ("token_embd.weight", rng.normal(0.0, 0.05, (vocab, dim)).astype(np.float32), pack.GGML_TYPE_F16),
+        ("output_norm.weight", np.ones(dim, dtype=np.float32), pack.GGML_TYPE_F32),
+    ]
+    for l in range(n_layers):
+        tensors.extend([
+            (f"blk.{l}.attn_norm.weight", np.ones(dim, dtype=np.float32), pack.GGML_TYPE_F32),
+            (f"blk.{l}.attn_q.weight", rng.normal(0, 0.05, (dim, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+            (f"blk.{l}.attn_k.weight", rng.normal(0, 0.05, (kv_dim, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+            (f"blk.{l}.attn_v.weight", rng.normal(0, 0.05, (kv_dim, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+            (f"blk.{l}.attn_output.weight", rng.normal(0, 0.05, (dim, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+            (f"blk.{l}.ffn_norm.weight", np.ones(dim, dtype=np.float32), pack.GGML_TYPE_F32),
+        ])
+        if l == 0:
+            tensors.extend([
+                ("blk.0.ffn_gate.weight", rng.normal(0, 0.05, (inter, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+                ("blk.0.ffn_up.weight",   rng.normal(0, 0.05, (inter, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+                ("blk.0.ffn_down.weight", rng.normal(0, 0.05, (dim, inter)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+            ])
+        else:
+            tensors.extend([
+                ("blk.1.ffn_gate_inp.weight",   rng.normal(0, 0.25, (n_exp, dim)).astype(np.float32), pack.GGML_TYPE_F32),
+                ("blk.1.ffn_gate_exps.weight",  rng.normal(0, 0.05, (n_exp, exp_inter, dim)).astype(np.float32), pack.GGML_TYPE_Q4_0),
+                ("blk.1.ffn_up_exps.weight",    rng.normal(0, 0.05, (n_exp, exp_inter, dim)).astype(np.float32), pack.GGML_TYPE_Q4_0),
+                ("blk.1.ffn_down_exps.weight",  rng.normal(0, 0.05, (n_exp, dim, exp_inter)).astype(np.float32), pack.GGML_TYPE_Q4_0),
+                ("blk.1.ffn_gate_shexp.weight", rng.normal(0, 0.05, (sh_inter, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+                ("blk.1.ffn_up_shexp.weight",   rng.normal(0, 0.05, (sh_inter, dim)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+                ("blk.1.ffn_down_shexp.weight", rng.normal(0, 0.05, (dim, sh_inter)).astype(np.float32), pack.GGML_TYPE_Q8_0),
+            ])
+
+    # --- 2. Synthetic HF SafeTensors MoE (OLMoE-style: full-vector QK-Norm + per-expert tensors) ---
+    def write_safetensors(st_path: str, tdic: dict):
+        hdr = {}
+        blobs = bytearray()
+        for k, arr in tdic.items():
+            a = np.ascontiguousarray(arr, dtype=np.float32)
+            raw = a.tobytes()
+            start = len(blobs)
+            blobs.extend(raw)
+            hdr[k] = {"dtype": "F32", "shape": list(a.shape), "data_offsets": [start, len(blobs)]}
+        hb = json.dumps(hdr).encode("utf-8")
+        with open(st_path, "wb") as f:
+            f.write(struct.pack("<Q", len(hb)))
+            f.write(hb)
+            f.write(blobs)
+
+    with tempfile.TemporaryDirectory() as td:
+        gguf_p = os.path.join(td, "qwen3moe_micro.gguf")
+        out_gguf_qmx = os.path.join(td, "qwen3moe_micro.qmx")
+        write_test_gguf(gguf_p, kvs, tensors)
+        subprocess.run(
+            [sys.executable, "tools/qmx_pack.py", "--gguf", gguf_p, "-q", "q4_r32", "-o", out_gguf_qmx],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+        hf_dir = os.path.join(td, "olmoe_hf")
+        os.makedirs(hf_dir, exist_ok=True)
+        with open(os.path.join(hf_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "model_type": "olmoe",
+                "hidden_size": dim,
+                "intermediate_size": exp_inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": n_heads,
+                "num_key_value_heads": n_kv,
+                "vocab_size": vocab,
+                "max_position_embeddings": ctx,
+                "num_experts": n_exp,
+                "num_experts_per_tok": top_k,
+                "norm_topk_prob": False,
+                "tie_word_embeddings": True,
+            }, f)
+        hf_tensors = {
+            "model.embed_tokens.weight": rng.normal(0, 0.05, (vocab, dim)),
+            "model.norm.weight": np.ones(dim),
+        }
+        for l in range(2):
+            p = f"model.layers.{l}."
+            hf_tensors[f"{p}input_layernorm.weight"] = np.ones(dim)
+            hf_tensors[f"{p}self_attn.q_proj.weight"] = rng.normal(0, 0.05, (dim, dim))
+            hf_tensors[f"{p}self_attn.k_proj.weight"] = rng.normal(0, 0.05, (kv_dim, dim))
+            hf_tensors[f"{p}self_attn.v_proj.weight"] = rng.normal(0, 0.05, (kv_dim, dim))
+            hf_tensors[f"{p}self_attn.q_norm.weight"] = np.ones(dim)
+            hf_tensors[f"{p}self_attn.k_norm.weight"] = np.ones(kv_dim)
+            hf_tensors[f"{p}self_attn.o_proj.weight"] = rng.normal(0, 0.05, (dim, dim))
+            hf_tensors[f"{p}post_attention_layernorm.weight"] = np.ones(dim)
+            hf_tensors[f"{p}mlp.gate.weight"] = rng.normal(0, 0.25, (n_exp, dim))
+            for e in range(n_exp):
+                hf_tensors[f"{p}mlp.experts.{e}.gate_proj.weight"] = rng.normal(0, 0.05, (exp_inter, dim))
+                hf_tensors[f"{p}mlp.experts.{e}.up_proj.weight"]   = rng.normal(0, 0.05, (exp_inter, dim))
+                hf_tensors[f"{p}mlp.experts.{e}.down_proj.weight"] = rng.normal(0, 0.05, (dim, exp_inter))
+        write_safetensors(os.path.join(hf_dir, "model.safetensors"), hf_tensors)
+        out_hf_qmx = os.path.join(td, "olmoe_micro.qmx")
+        subprocess.run(
+            [sys.executable, "tools/qmx_pack.py", "--hf", hf_dir, "-q", "q4_r32", "-o", out_hf_qmx],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+        if os.path.exists("./qmx"):
+            for qp in (out_gguf_qmx, out_hf_qmx):
+                r_ram = subprocess.run(
+                    ["./qmx", "-m", qp, "-p", "Hello", "-n", "6", "-t", "0.0", "-b", "scalar", "--verify-crc"],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                r_str = subprocess.run(
+                    ["./qmx", "-m", qp, "-p", "Hello", "-n", "6", "-t", "0.0", "-b", "scalar", "--stream"],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                assert "[CRC] Verified OK" in r_ram.stderr
+                chk1 = r_ram.stderr.split("step0_checksum=")[1].split()[0]
+                chk2 = r_str.stderr.split("step0_checksum=")[1].split()[0]
+                assert chk1 == chk2, f"MoE RAM vs STREAM checksum mismatch on {qp}: {chk1} vs {chk2}"
+
+
 def main():
     test_imatrix_weighted_error_reduction()
     test_imatrix_formats_and_aliases()
     test_gguf_import_all_types_and_e2e()
     test_ggml_kquants_and_iq4_bit_exact()
+    test_moe_gguf_and_hf_import()
     # Pre-flight fallback check: unsupported IQ2_XXS tensor fails fast with clear hint
     with tempfile.TemporaryDirectory() as td:
         bad_gguf = os.path.join(td, "bad_iq2.gguf")
