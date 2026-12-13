@@ -34,3 +34,5 @@ dist_486/
 dist_486.zip
 stm32_qmx/
 stm32_qmx.zip
+dl_cache/
+*repomix*.md

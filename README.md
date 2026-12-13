@@ -141,7 +141,7 @@ Link libqmx.a or drop the amalgamated dist/qmx.h + dist/qmx.c pair (generated vi
 
 ## What's Next
 
-v1.4.0 Stable is out with full GGUF K-quant/IQ4 import, DeepSeek-R1 support, embedded Web UI, and native Windows/Linux release bundles. The next major milestone is the companion repository **GPA (Graphics Parent Accelerator)** — a universal GPU/NPU engine plugged into QMX via Plugin ABI v1.1, scaling from legacy non-unified shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) all the way to Vulkan, ROCm, CUDA, and embedded ARM64 NPUs without adding a single graphics dependency to the QMX core.
+v1.5.0 Stable is out with the extensible `.qmx v1.2` TLV cartridge format, sparse MoE (`Mixtral`, `Qwen2/3-MoE`, `OLMoE`), full **Gemma 4** support (`E2B` / `E4B` / `12B` / `31B`: proportional `p-RoPE`, `k_eq_v`, `v_norm`, Shared KV, Double-Wide MLP, row-streamed Per-Layer Embeddings, and `<|turn>` chat template), plus chunked streaming GGUF packing. The next major milestone is the companion repository **GPA (Graphics Parent Accelerator)** — a universal GPU/NPU engine plugged into QMX via Plugin ABI v1.1, scaling from legacy non-unified shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) all the way to Vulkan, ROCm, CUDA, and embedded ARM64 NPUs without adding a single graphics dependency to the QMX core.
 
 ## Disclaimer & AI Disclosure
 

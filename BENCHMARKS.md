@@ -1,6 +1,6 @@
 # QMX Runtime Benchmarks & Quality Methodology
 
-Verified performance, memory footprint, and perplexity measurements for **QMX Runtime v1.4.0-rc1** with reproducible commands (`tools/bench_suite.py`, `qmx`, `qmx-ppl`, `qmx-server`).
+Verified performance, memory footprint, and perplexity measurements for **QMX Runtime v1.5.0** with reproducible commands (`tools/bench_suite.py`, `qmx`, `qmx-ppl`, `qmx-server`).
 
 ## 1. Testbed & Methodology
 
@@ -36,6 +36,7 @@ python3 tools/bench_suite.py \
 | `Phi-3-mini-4k-instruct` | 3.82B | `q4_r32` (`lm4`) | 8 | **26.09 – 26.24** | 256 MB | **2.40** |
 | `Qwen3-4B` (`hyb-Q8`) | 4.02B | `q4_r32` + `Q8 emb` | 8 | **23.31 – 23.48** | - | - |
 | `Qwen3-4B` (`lm4-Q4`) | 4.02B | `q4_r32` | 8 | **24.77 – 25.19** | 256 MB (ext4) | **7.53** |
+| `Gemma-4-E2B-it` (`v1.2`, PLE) | 4.6B (2.3B eff.) | `q4_r32` + `Q8 PLE proj` | 8 | **38.25 – 38.41** | 256 MB (Win64) | **10.16** |
 
 ### Head-to-Head vs `llama.cpp 2.80.1` (`Qwen3-4B`, Win64, 8 threads, ctx=1024, FP16 KV)
 
@@ -90,3 +91,12 @@ Measured on `qwen25_05b_q4_r32.qmx` (`AVX-512`, `-j 8`, `--kv16`, `-c 1024`, Cha
 | Prefix KV Reuse — Turn 0 (cold system prompt) | `0 / 367` | 2,724.81 | Full 367-tok prefill + cold mmap |
 | Prefix KV Reuse — Turn 1 (repeated prefix) | `366 / 1` | **21.82** | **>100× TTFT speedup** |
 | Prefix KV Reuse — Turn 2 (multi-turn dialog) | `369 / 15` | **68.70** | Reuses system prompt + previous assistant reply |
+
+## 7. Gemma 4 E2B-it (`.qmx v1.2`: `p-RoPE` + Shared KV + Streamed PLE)
+
+Verified on official `ggml-org/gemma-4-E2B-it-GGUF` packed to `gemma4_e2b_q4_r32.qmx` (`2.45 GiB`, 35 layers, 20 shared-KV layers, `ple_emb` `262,144 × 8,960` = `1.17 GB`, `Q4_ROW32` with `Q8_ROW32` on `ple_proj` & `ple_inp_gate`, native Win64 `qmx_win64.exe`, 8 threads, `--kv16`):
+
+| Mode | Backend | Runtime Arena / Pinned RAM | Prefill (tok/s) | Decode (tok/s) | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **RAM** (`-j 8 --kv16`) | `AVX-512` | **4.68 – 5.25 MB** arena | **89.93 – 97.35** | **38.25 – 38.41** | Shared KV cuts KV allocation across 20/35 layers |
+| **STREAM** (`--max-ram 256`) | `AVX2` | **25.54 MB** arena / **230.4 MB** pinned | **78.85** | **10.16** | `1.17 GB` PLE table streamed 1 row (~5 KB) per token |
