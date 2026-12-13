@@ -595,10 +595,10 @@ static void run_tui_session(QmxModel *model, int num_threads,
 
             char formatted_prompt[512];
             int is_qa_wrapped = 0;
-            (void)qmx_session_format_prompt(tokenizer, *has_tok, sess->input_buf,
-                                            (gen.pos == 0), 1,
-                                            formatted_prompt, sizeof(formatted_prompt),
-                                            &is_qa_wrapped);
+            (void)qmx_session_format_prompt_ex(&info, tokenizer, *has_tok, sess->input_buf,
+                                               (gen.pos == 0), 1,
+                                               formatted_prompt, sizeof(formatted_prompt),
+                                               &is_qa_wrapped);
 
             int max_prompt_cap = (int)info.max_seq_len - 16;
             if (max_prompt_cap < 16) max_prompt_cap = 16;
@@ -726,6 +726,7 @@ static char *read_stdin_prompt(void) {
 }
 
 int main(int argc, char **argv) {
+    qmx_app_init_utf8_args(&argc, &argv);
     const char *prompt = NULL;
     const char *prompt_file = NULL;
     char *prompt_file_buf = NULL;
@@ -983,6 +984,9 @@ int main(int argc, char **argv) {
                     if (cap < 64ULL * 1024ULL * 1024ULL) cap = 64ULL * 1024ULL * 1024ULL;
                     if (cap > (uint64_t)(~(size_t)0)) cap = (uint64_t)(~(size_t)0);
                     max_ram_bytes = (size_t)cap;
+                    fprintf(stderr, "[Auto] Model (%.1f MB) > available RAM (%.1f MB) -> STREAM (cap %.1f MB; use --no-autotune for RAM)\n",
+                            (double)msz / (1024.0 * 1024.0), (double)avail_ram / (1024.0 * 1024.0),
+                            (double)cap / (1024.0 * 1024.0));
                 }
             }
         }

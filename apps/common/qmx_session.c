@@ -420,16 +420,17 @@ int qmx_session_scan_models(QmxSession *sess, const char *dir_path) {
     return sess->model_count;
 }
 
-size_t qmx_session_format_prompt(const QmxTokenizer *tok, int has_tok,
-                                 const char *raw_input, int is_first_turn,
-                                 int allow_qa_prefix,
-                                 char *out_buf, size_t out_cap,
-                                 int *out_wrapped) {
+size_t qmx_session_format_prompt_ex(const QmxModelInfo *info,
+                                    const QmxTokenizer *tok, int has_tok,
+                                    const char *raw_input, int is_first_turn,
+                                    int allow_qa_prefix,
+                                    char *out_buf, size_t out_cap,
+                                    int *out_wrapped) {
     if (out_wrapped) *out_wrapped = 0;
     if (!out_buf || out_cap == 0u) return 0u;
     if (!raw_input) raw_input = "";
 
-    QmxChatTemplate tpl = qmx_app_detect_chat_template(tok, has_tok);
+    QmxChatTemplate tpl = qmx_app_detect_chat_template_ex(info, tok, has_tok);
     int n = 0;
     if (raw_input[0] == '!') {
         n = snprintf(out_buf, out_cap, "%s", raw_input + 1);
@@ -457,6 +458,10 @@ size_t qmx_session_format_prompt(const QmxTokenizer *tok, int has_tok,
             n = snprintf(out_buf, out_cap,
                          "<|turn>user\n%s<turn|>\n<|turn>model\n",
                          raw_input);
+        } else if (tpl == QMX_CHAT_TULU) {
+            n = snprintf(out_buf, out_cap,
+                         "<|user|>\n%s\n<|assistant|>\n",
+                         raw_input);
         } else {
             n = snprintf(out_buf, out_cap,
                          "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n",
@@ -472,4 +477,13 @@ size_t qmx_session_format_prompt(const QmxTokenizer *tok, int has_tok,
         return 0u;
     }
     return ((size_t)n >= out_cap) ? (out_cap - 1u) : (size_t)n;
+}
+
+size_t qmx_session_format_prompt(const QmxTokenizer *tok, int has_tok,
+                                 const char *raw_input, int is_first_turn,
+                                 int allow_qa_prefix,
+                                 char *out_buf, size_t out_cap,
+                                 int *out_wrapped) {
+    return qmx_session_format_prompt_ex(NULL, tok, has_tok, raw_input, is_first_turn,
+                                        allow_qa_prefix, out_buf, out_cap, out_wrapped);
 }

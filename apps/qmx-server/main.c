@@ -43,6 +43,7 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    qmx_app_init_utf8_args(&argc, &argv);
     QmxServerConfig cfg = qmx_server_config_default();
     cfg.default_gen.max_tokens = 256;
     int threads = 0;

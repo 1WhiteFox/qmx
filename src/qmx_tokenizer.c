@@ -746,6 +746,56 @@ static int bpe_merge_heap(const QmxTokenizer *tok, int is_byte_level,
 
 #endif
 
+static int utf8_codepoint_len(const unsigned char *p) {
+    unsigned char b0 = p[0];
+    if (b0 < 0x80u) return 1;
+    if ((b0 & 0xE0u) == 0xC0u) {
+        return ((p[1] & 0xC0u) == 0x80u) ? 2 : 1;
+    }
+    if ((b0 & 0xF0u) == 0xE0u) {
+        return ((p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) ? 3 : 1;
+    }
+    if ((b0 & 0xF8u) == 0xF0u) {
+        return ((p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) ? 4 : 1;
+    }
+    return 1;
+}
+
+static int32_t tokenizer_find_utf8_char(const QmxTokenizer *tok, const char *ch, int clen) {
+    if (!tok || !tok->string_pool || !tok->vocab_offsets || clen < 2 || clen > 4) return -1;
+    uint32_t vsz = tok->header.vocab_size;
+    const uint32_t *offs = tok->vocab_offsets;
+    const char *pool = tok->string_pool;
+    int32_t best_id = -1;
+    uint32_t best_sc = 0u;
+    unsigned char c0 = (unsigned char)ch[0];
+    unsigned char c1 = (unsigned char)ch[1];
+
+    for (uint32_t i = 0u; i < vsz; i++) {
+        const char *s = pool + offs[i];
+        if ((unsigned char)s[0] != c0 || (unsigned char)s[1] != c1) continue;
+        if (clen == 2) {
+            if (s[2] != '\0') continue;
+        } else if (clen == 3) {
+            if (s[2] != ch[2] || s[3] != '\0') continue;
+        } else {
+            if (s[2] != ch[2] || s[3] != ch[3] || s[4] != '\0') continue;
+        }
+        if (is_special_id(tok, (int)i)) continue;
+        if (best_id < 0) {
+            best_id = (int32_t)i;
+        } else {
+            if (best_sc == 0u) best_sc = tokenizer_left_merge_count(tok, (uint32_t)best_id);
+            uint32_t sc = tokenizer_left_merge_count(tok, i);
+            if (sc > best_sc) {
+                best_id = (int32_t)i;
+                best_sc = sc;
+            }
+        }
+    }
+    return best_id;
+}
+
 void qmx_tokenizer_encode(const QmxTokenizer *tok, const char *text,
                           int *tokens, int *n_tokens, int max_tokens, int add_bos) {
     if (!n_tokens) return;
@@ -790,6 +840,15 @@ void qmx_tokenizer_encode(const QmxTokenizer *tok, const char *text,
         work_tokens[count++] = tok->space_tok_id;
     }
 
+#ifdef QMX_NO_MALLOC
+    enum { QMX_CP_CACHE_SZ = 32 };
+#else
+    enum { QMX_CP_CACHE_SZ = 128 };
+#endif
+    uint32_t cp_keys[QMX_CP_CACHE_SZ];
+    int32_t  cp_vals[QMX_CP_CACHE_SZ];
+    int      cp_cache_inited = 0;
+
     const char *p = text;
     while (*p != '\0' && count < work_cap) {
         if (*p == '<') {
@@ -806,6 +865,33 @@ void qmx_tokenizer_encode(const QmxTokenizer *tok, const char *text,
                 }
             }
             if (matched_special) continue;
+        }
+
+        if (!is_byte_level && (unsigned char)(*p) >= 0xC0u) {
+            int clen = utf8_codepoint_len((const unsigned char *)p);
+            if (clen >= 2) {
+                if (!cp_cache_inited) {
+                    memset(cp_keys, 0, sizeof(cp_keys));
+                    cp_cache_inited = 1;
+                }
+                uint32_t key = (uint32_t)(unsigned char)p[0] | ((uint32_t)(unsigned char)p[1] << 8u);
+                if (clen >= 3) key |= ((uint32_t)(unsigned char)p[2] << 16u);
+                if (clen == 4) key |= ((uint32_t)(unsigned char)p[3] << 24u);
+                uint32_t slot = ((key * 2654435761u) >> 24u) & (uint32_t)(QMX_CP_CACHE_SZ - 1);
+                int32_t ctid;
+                if (cp_keys[slot] == key) {
+                    ctid = cp_vals[slot];
+                } else {
+                    ctid = tokenizer_find_utf8_char(tok, p, clen);
+                    cp_keys[slot] = key;
+                    cp_vals[slot] = ctid;
+                }
+                if (ctid >= 0) {
+                    work_tokens[count++] = (int)ctid;
+                    p += clen;
+                    continue;
+                }
+            }
         }
 
         unsigned char b = (unsigned char)(*p++);

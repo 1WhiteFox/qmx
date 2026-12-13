@@ -2481,6 +2481,11 @@ void qmx_get_model_info(const QmxModel *model, QmxModelInfo *out) {
                           : (uint64_t)model->header.tokenizer_offset;
     out->tokenizer_size   = (uint64_t)model->header.tokenizer_size;
     out->num_threads      = model->num_threads;
+    if (model->has_model_meta) {
+        strncpy(out->arch_name, model->model_meta.arch_name, sizeof(out->arch_name) - 1u);
+        out->arch_name[sizeof(out->arch_name) - 1u] = '\0';
+        out->chat_template_hint = model->model_meta.chat_template_hint;
+    }
 }
 
 void qmx_get_stats(const QmxModel *model, QmxStats *out) {

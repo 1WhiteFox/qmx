@@ -283,10 +283,54 @@ static void test_sampler_and_stop(void) {
     }
 }
 
+static void test_spm_utf8_cyrillic(void) {
+    const char *vocab[] = {
+        "<unk>", "<s>", "</s>", "<0xD0>", "<0x9E>",
+        "\xD0\x9E", "\xD0\xB1", "\xD0\x9E\xD0\xB1"
+    };
+    uint32_t vocab_size = (uint32_t)(sizeof(vocab) / sizeof(vocab[0]));
+    uint32_t offsets[8];
+    uint8_t pool[64];
+    uint32_t pool_pos = 0u;
+    for (uint32_t i = 0; i < vocab_size; i++) {
+        offsets[i] = pool_pos;
+        size_t sl = strlen(vocab[i]);
+        memcpy(pool + pool_pos, vocab[i], sl + 1u);
+        pool_pos += (uint32_t)(sl + 1u);
+    }
+    while ((pool_pos & 3u) != 0u) pool[pool_pos++] = 0u;
+
+    QmxBpeMergeEntry merge0 = { 5u, 6u, 7u, 0u };
+    QmxTokenizerHeader th = { QMX_TOKENIZER_MAGIC, vocab_size, 1u, 4u, 1, 2, -1, 0u };
+    QMX_ALIGNED(16) uint8_t buf[256];
+    size_t pos = 0;
+    memcpy(buf + pos, &th, sizeof(th)); pos += sizeof(th);
+    memcpy(buf + pos, offsets, sizeof(offsets)); pos += sizeof(offsets);
+    memcpy(buf + pos, &pool_pos, sizeof(pool_pos)); pos += sizeof(pool_pos);
+    memcpy(buf + pos, pool, pool_pos); pos += pool_pos;
+    memcpy(buf + pos, &merge0, sizeof(merge0)); pos += sizeof(merge0);
+
+    QmxTokenizer tok;
+    if (qmx_tokenizer_load_from_memory(&tok, buf, pos) != 0) {
+        fprintf(stderr, "[FAIL] SPM UTF-8 Cyrillic tokenizer load failed\n");
+        g_failures++;
+        return;
+    }
+    int ids[16];
+    int n = 0;
+    qmx_tokenizer_encode(&tok, "\xD0\x9E\xD0\xB1", ids, &n, 16, 0);
+    if (n != 1 || ids[0] != 7) {
+        fprintf(stderr, "[FAIL] SPM UTF-8 Cyrillic merge failed (n=%d, ids[0]=%d)\n", n, n > 0 ? ids[0] : -1);
+        g_failures++;
+    }
+    qmx_tokenizer_free(&tok);
+}
+
 int main(int argc, char **argv) {
     const char *dummy_qmx = (argc > 1) ? argv[1] : "dummy.qmx";
     test_bpe_tokenizer(dummy_qmx);
     test_bpe_split_digits();
+    test_spm_utf8_cyrillic();
     test_sampler_and_stop();
 
     if (g_failures == 0) {

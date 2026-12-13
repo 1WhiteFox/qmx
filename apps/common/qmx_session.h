@@ -58,6 +58,12 @@ int  qmx_session_input_append_byte(QmxSession *sess, char ch);
 
 int  qmx_session_scan_models(QmxSession *sess, const char *dir_path);
 
+size_t qmx_session_format_prompt_ex(const QmxModelInfo *info,
+                                    const QmxTokenizer *tok, int has_tok,
+                                    const char *raw_input, int is_first_turn,
+                                    int allow_qa_prefix,
+                                    char *out_buf, size_t out_cap,
+                                    int *out_wrapped);
 size_t qmx_session_format_prompt(const QmxTokenizer *tok, int has_tok,
                                  const char *raw_input, int is_first_turn,
                                  int allow_qa_prefix,

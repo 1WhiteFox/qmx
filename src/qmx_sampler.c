@@ -196,6 +196,7 @@ int qmx_check_stop_sequence(char *tail_window, size_t window_cap,
         strstr(tail_window, "<|im_end|>") ||
         strstr(tail_window, "<|endoftext|>") ||
         strstr(tail_window, "<end_of_turn>") ||
+        strstr(tail_window, "<turn|>") ||
         strstr(tail_window, "<|end|>") ||
         strstr(tail_window, "</s>")) {
         return 1;
@@ -203,7 +204,8 @@ int qmx_check_stop_sequence(char *tail_window, size_t window_cap,
     if (check_qa &&
         (strstr(tail_window, "\nQuestion:") ||
          strstr(tail_window, "\nQ:") ||
-         strstr(tail_window, "\nUser:"))) {
+         strstr(tail_window, "\nUser:") ||
+         strstr(tail_window, "\n<|user|>"))) {
         return 1;
     }
     return 0;

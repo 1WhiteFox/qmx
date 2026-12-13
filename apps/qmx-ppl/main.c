@@ -45,6 +45,7 @@ static int ppl_logits_cb(int token_idx, int pos, const float *logits,
 }
 
 int main(int argc, char **argv) {
+    qmx_app_init_utf8_args(&argc, &argv);
     const char *text_inline = NULL;
     const char *text_file = NULL;
     const char *profile_name = NULL;

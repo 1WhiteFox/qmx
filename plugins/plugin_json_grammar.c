@@ -1046,6 +1046,7 @@ static int jg_classify_token(const QmxTokenizer *tok, uint32_t id, const char *r
             strcmp(raw_piece, "<|im_end|>") == 0 ||
             strcmp(raw_piece, "<|endoftext|>") == 0 ||
             strcmp(raw_piece, "<end_of_turn>") == 0 ||
+            strcmp(raw_piece, "<turn|>") == 0 ||
             strcmp(raw_piece, "<|end|>") == 0 ||
             strcmp(raw_piece, "</s>") == 0) {
             return 2;

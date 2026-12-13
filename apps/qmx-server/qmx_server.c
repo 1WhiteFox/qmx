@@ -553,6 +553,19 @@ static int format_chat_prompt(QmxChatTemplate tpl,
         return dyn_append_str(out, "<|assistant|>\n");
     }
 
+    if (tpl == QMX_CHAT_TULU) {
+        for (size_t i = 0u; i < n_msgs; i++) {
+            const char *trole = (strcmp(msgs[i].role, "assistant") == 0) ? "assistant"
+                              : ((strcmp(msgs[i].role, "system") == 0) ? "system" : "user");
+            if (dyn_append_str(out, "<|") != 0 ||
+                dyn_append_str(out, trole) != 0 ||
+                dyn_append_str(out, "|>\n") != 0 ||
+                dyn_append_str(out, msgs[i].content) != 0 ||
+                dyn_append_str(out, "\n") != 0) return -1;
+        }
+        return dyn_append_str(out, "<|assistant|>\n");
+    }
+
     if (tpl == QMX_CHAT_DEEPSEEK) {
         for (size_t i = 0u; i < n_msgs; i++) {
             if (strcmp(msgs[i].role, "system") == 0) {
@@ -1382,7 +1395,7 @@ static void handle_runtime_reload(QmxServer *srv, qmx_srv_sock_t cli,
     srv->cfg.load_params   = new_lp;
     srv->requested_backend = new_backend;
     srv->requested_threads = new_threads;
-    srv->chat_tpl          = qmx_app_detect_chat_template(srv->has_tok ? &srv->tok : NULL, srv->has_tok);
+    srv->chat_tpl          = qmx_app_detect_chat_template_ex(&ni, srv->has_tok ? &srv->tok : NULL, srv->has_tok);
     srv_derive_model_id_str(new_path, model_changed ? NULL : srv->cfg.model_alias, srv->model_id);
     int ncap = (ni.max_seq_len >= 16u) ? (int)ni.max_seq_len : 16;
     srv->kv_tokens = (int *)malloc((size_t)ncap * sizeof(int));
@@ -2070,7 +2083,8 @@ int qmx_server_init(QmxServer *srv, const QmxServerConfig *cfg) {
         qmx_app_reload_tokenizer(&info, srv->cfg.model_uri, 0u, NULL, &srv->tok, &srv->has_tok);
     }
 
-    srv->chat_tpl = qmx_app_detect_chat_template(srv->has_tok ? &srv->tok : NULL, srv->has_tok);
+    { QmxModelInfo mi; qmx_get_model_info(&srv->model, &mi);
+      srv->chat_tpl = qmx_app_detect_chat_template_ex(&mi, srv->has_tok ? &srv->tok : NULL, srv->has_tok); }
     derive_model_id(srv->cfg.model_uri, srv->cfg.model_alias, srv->model_id);
     snprintf(srv->active_model_path, sizeof(srv->active_model_path), "%s", srv->cfg.model_uri);
     srv->requested_backend = srv->cfg.load_params.backend;

@@ -57,7 +57,8 @@ typedef enum {
     QMX_CHAT_GEMMA2   = 3,
     QMX_CHAT_PHI3     = 4,
     QMX_CHAT_DEEPSEEK = 5,
-    QMX_CHAT_GEMMA4   = 6
+    QMX_CHAT_GEMMA4   = 6,
+    QMX_CHAT_TULU     = 7
 } QmxChatTemplate;
 
 typedef struct {
@@ -77,6 +78,7 @@ float           qmx_app_parse_f32(const char *s, float min_v, float max_v, float
 QmxBackend      qmx_app_parse_backend(const char *s);
 QmxBackend      qmx_app_cycle_backend(QmxBackend cur);
 QmxChatTemplate qmx_app_detect_chat_template(const QmxTokenizer *tok, int has_tok);
+QmxChatTemplate qmx_app_detect_chat_template_ex(const QmxModelInfo *info, const QmxTokenizer *tok, int has_tok);
 
 int qmx_app_load_cfg_file(const char *path, QmxRuntimeCfg *out_cfg);
 int qmx_app_save_cfg_file(const char *path, const QmxModelInfo *info, const char *model_path,
@@ -90,6 +92,8 @@ int  qmx_app_load_uri_model(const char *uri, const QmxLoadParams *lp,
                             QmxModel *model, QmxTokenizer *tok, int *has_tok);
 int  qmx_app_load_uri_model_ex(const char *uri, const QmxLoadParams *lp, int verify_crc,
                                QmxModel *model, QmxTokenizer *tok, int *has_tok);
+
+void qmx_app_init_utf8_args(int *argc_io, char ***argv_io);
 
 int qmx_app_run_cli(QmxModel *model, const QmxTokenizer *tok, int has_tok,
                     const char *prompt, const QmxGenParams *params, int debug_tokens);

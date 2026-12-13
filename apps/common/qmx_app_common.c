@@ -35,6 +35,103 @@ __attribute__((used, noinline)) void __qmx_i586_trampoline_cave(void) {
 }
 #endif
 
+#if defined(_WIN32) && !defined(QMX_WIN98_COMPAT)
+void qmx_app_init_utf8_args(int *argc_io, char ***argv_io) {
+    SetConsoleOutputCP(65001u);
+    SetConsoleCP(65001u);
+    if (!argc_io || !argv_io) return;
+    LPCWSTR wcmd = GetCommandLineW();
+    if (!wcmd || wcmd[0] == L'\0') return;
+    int need = WideCharToMultiByte(CP_UTF8, 0, wcmd, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return;
+    char *u8 = (char *)malloc((size_t)need);
+    if (!u8) return;
+    if (WideCharToMultiByte(CP_UTF8, 0, wcmd, -1, u8, need, NULL, NULL) <= 0) {
+        free(u8);
+        return;
+    }
+
+    int cap = 16;
+    int cnt = 0;
+    char **out_argv = (char **)malloc((size_t)cap * sizeof(char *));
+    char *dst_buf = (char *)malloc((size_t)need + 1u);
+    if (!out_argv || !dst_buf) {
+        free(out_argv);
+        free(dst_buf);
+        free(u8);
+        return;
+    }
+
+    const char *p = u8;
+    char *w = dst_buf;
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (*p != '\0') {
+        out_argv[cnt++] = w;
+        if (*p == '"') {
+            p++;
+            while (*p != '\0' && *p != '"') *w++ = *p++;
+            if (*p == '"') p++;
+        } else {
+            while (*p != '\0' && *p != ' ' && *p != '\t') *w++ = *p++;
+        }
+        *w++ = '\0';
+    }
+
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        if (cnt + 1 >= cap) {
+            cap *= 2;
+            char **nv = (char **)realloc(out_argv, (size_t)cap * sizeof(char *));
+            if (!nv) { free(out_argv); free(dst_buf); free(u8); return; }
+            out_argv = nv;
+        }
+        out_argv[cnt++] = w;
+        int in_q = 0;
+        while (*p != '\0') {
+            if (!in_q && (*p == ' ' || *p == '\t')) break;
+            if (*p == '\\') {
+                int bs = 0;
+                while (*p == '\\') { bs++; p++; }
+                if (*p == '"') {
+                    for (int k = 0; k < bs / 2; k++) *w++ = '\\';
+                    if (bs & 1) {
+                        *w++ = '"';
+                        p++;
+                    } else {
+                        if (in_q && p[1] == '"') { *w++ = '"'; p += 2; }
+                        else { in_q = !in_q; p++; }
+                    }
+                } else {
+                    for (int k = 0; k < bs; k++) *w++ = '\\';
+                }
+            } else if (*p == '"') {
+                if (in_q && p[1] == '"') { *w++ = '"'; p += 2; }
+                else { in_q = !in_q; p++; }
+            } else {
+                *w++ = *p++;
+            }
+        }
+        *w++ = '\0';
+    }
+    out_argv[cnt] = NULL;
+    free(u8);
+    if (cnt > 0) {
+        *argc_io = cnt;
+        *argv_io = out_argv;
+    } else {
+        free(out_argv);
+        free(dst_buf);
+    }
+}
+#else
+void qmx_app_init_utf8_args(int *argc_io, char ***argv_io) {
+    (void)argc_io;
+    (void)argv_io;
+}
+#endif
+
 int qmx_app_utf8_expected_len(unsigned char lead) {
     if (lead < 0x80) return 1;
     if ((lead & 0xE0) == 0xC0) return 2;
@@ -217,21 +314,33 @@ QmxBackend qmx_app_cycle_backend(QmxBackend cur) {
     return QMX_BACKEND_SCALAR;
 }
 
-QmxChatTemplate qmx_app_detect_chat_template(const QmxTokenizer *tok, int has_tok) {
-    if (!has_tok || !tok) return QMX_CHAT_NONE;
-    for (uint32_t i = 0; i < tok->special_count; i++) {
-        const char *sp = qmx_tokenizer_piece(tok, tok->special_ids[i]);
-        if (strcmp(sp, "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>") == 0) return QMX_CHAT_DEEPSEEK;
+QmxChatTemplate qmx_app_detect_chat_template_ex(const QmxModelInfo *info, const QmxTokenizer *tok, int has_tok) {
+    if (info && info->chat_template_hint > 0u && info->chat_template_hint <= (uint8_t)QMX_CHAT_TULU) {
+        return (QmxChatTemplate)info->chat_template_hint;
     }
-    for (uint32_t i = 0; i < tok->special_count; i++) {
-        const char *sp = qmx_tokenizer_piece(tok, tok->special_ids[i]);
-        if (strcmp(sp, "<|start_header_id|>") == 0) return QMX_CHAT_LLAMA3;
-        if (strcmp(sp, "<|im_start|>") == 0)        return QMX_CHAT_CHATML;
-        if (strcmp(sp, "<|turn>") == 0)             return QMX_CHAT_GEMMA4;
-        if (strcmp(sp, "<start_of_turn>") == 0)     return QMX_CHAT_GEMMA2;
-        if (strcmp(sp, "<|assistant|>") == 0)       return QMX_CHAT_PHI3;
+    if (has_tok && tok) {
+        for (uint32_t i = 0; i < tok->special_count; i++) {
+            const char *sp = qmx_tokenizer_piece(tok, tok->special_ids[i]);
+            if (strcmp(sp, "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>") == 0) return QMX_CHAT_DEEPSEEK;
+        }
+        for (uint32_t i = 0; i < tok->special_count; i++) {
+            const char *sp = qmx_tokenizer_piece(tok, tok->special_ids[i]);
+            if (strcmp(sp, "<|start_header_id|>") == 0) return QMX_CHAT_LLAMA3;
+            if (strcmp(sp, "<|im_start|>") == 0)        return QMX_CHAT_CHATML;
+            if (strcmp(sp, "<|turn>") == 0)             return QMX_CHAT_GEMMA4;
+            if (strcmp(sp, "<start_of_turn>") == 0)     return QMX_CHAT_GEMMA2;
+            if (strcmp(sp, "<|assistant|>") == 0)       return QMX_CHAT_PHI3;
+        }
+    }
+    if (info && info->arch_name[0] != '\0') {
+        if (strcmp(info->arch_name, "olmoe") == 0)  return QMX_CHAT_TULU;
+        if (strcmp(info->arch_name, "gemma4") == 0) return QMX_CHAT_GEMMA4;
     }
     return QMX_CHAT_NONE;
+}
+
+QmxChatTemplate qmx_app_detect_chat_template(const QmxTokenizer *tok, int has_tok) {
+    return qmx_app_detect_chat_template_ex(NULL, tok, has_tok);
 }
 
 int qmx_app_load_cfg_file(const char *path, QmxRuntimeCfg *out_cfg) {
@@ -418,8 +527,8 @@ int qmx_app_run_cli(QmxModel *model, const QmxTokenizer *tok, int has_tok,
     size_t need_cap = strlen(prompt) + 192u;
     cli_prompt_heap = (char *)malloc(need_cap);
     if (cli_prompt_heap) {
-        (void)qmx_session_format_prompt(tok, has_tok, prompt, 1, 0,
-                                        cli_prompt_heap, need_cap, &is_chat_wrapped);
+        (void)qmx_session_format_prompt_ex(&info, tok, has_tok, prompt, 1, 0,
+                                           cli_prompt_heap, need_cap, &is_chat_wrapped);
         effective_prompt = cli_prompt_heap;
     }
 
