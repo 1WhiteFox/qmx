@@ -193,9 +193,12 @@ EXT_META_FMT = "<32s16sB15s"
 EXT_MOE_FMT = "<HHIIHBBf12s"
 EXT_ROPE_FMT = "<ffHBB4s"
 EXT_LDESC_FMT = "<BBHHHII"
+EXT_RECIPE_FMT = "<HHI"
 QMX_SWA_INHERIT = 0xFFFFFFFF
 QMX_ROPE_PROF_SPLIT_HALF = 1 << 0
 QMX_ROPE_PROF_INTERLEAVED = 1 << 1
+QMX_ROPE_FLAG_SPLIT_HALF = 1 << 0
+QMX_ROPE_FLAG_Q_ONLY = 1 << 1
 assert struct.calcsize(HEADER_FMT) == 128
 assert struct.calcsize(DESC_FMT) == 64
 assert struct.calcsize(EXT_CHUNK_FMT) == 8
@@ -203,6 +206,14 @@ assert struct.calcsize(EXT_META_FMT) == 64
 assert struct.calcsize(EXT_MOE_FMT) == 32
 assert struct.calcsize(EXT_ROPE_FMT) == 16
 assert struct.calcsize(EXT_LDESC_FMT) == 16
+assert struct.calcsize(EXT_RECIPE_FMT) == 8
+
+
+def pack_recipe_table_tlv(entries: list) -> bytes:
+    buf = bytearray()
+    for start, count in entries:
+        buf.extend(struct.pack(EXT_RECIPE_FMT, int(start), int(count), 0))
+    return bytes(buf)
 
 
 def pack_rope_profiles_tlv(profiles: list) -> bytes:
@@ -753,7 +764,8 @@ def build_layer_recipe(config: dict):
     norm_op = QMX_OP_LAYERNORM if use_layernorm else QMX_OP_RMSNORM
 
     ops = []
-    # 1. Attention Norm + Q/K/V Projections
+    # 1. Attention Norm + Q/(K/V) Projections
+    kv_shared_reader = bool(config.get("kv_shared_reader", False))
     ops.append((norm_op, 0, TID_ATTN_NORM, BUF_X, BUF_XB))
     if has_norm_bias:
         ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_NORM_BIAS, BUF_XB, BUF_XB))
@@ -763,17 +775,21 @@ def build_layer_recipe(config: dict):
         ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_Q_BIAS, BUF_Q, BUF_Q))
     if has_qk_norm:
         ops.append((QMX_OP_QK_NORM, 0, TID_ATTN_Q_NORM, BUF_Q, BUF_Q))
-    ops.append((QMX_OP_MATMUL, 0, TID_ATTN_K, BUF_XB, BUF_K))
-    if has_qkv_bias:
-        ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_K_BIAS, BUF_K, BUF_K))
-    if has_qk_norm:
-        ops.append((QMX_OP_QK_NORM, 0, TID_ATTN_K_NORM, BUF_K, BUF_K))
-    ops.append((QMX_OP_MATMUL, 0, TID_ATTN_V, BUF_XB, BUF_V))
-    if has_qkv_bias:
-        ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_V_BIAS, BUF_V, BUF_V))
+    if not kv_shared_reader:
+        ops.append((QMX_OP_MATMUL, 0, TID_ATTN_K, BUF_XB, BUF_K))
+        if has_qkv_bias:
+            ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_K_BIAS, BUF_K, BUF_K))
+        if has_qk_norm:
+            ops.append((QMX_OP_QK_NORM, 0, TID_ATTN_K_NORM, BUF_K, BUF_K))
+        ops.append((QMX_OP_MATMUL, 0, TID_ATTN_V, BUF_XB, BUF_V))
+        if has_qkv_bias:
+            ops.append((QMX_OP_ADD_BIAS, 0, TID_ATTN_V_BIAS, BUF_V, BUF_V))
 
     # 2. RoPE + Causal GQA Attention
-    ops.append((QMX_OP_ROPE, rope_flags, TID_NONE, BUF_Q, BUF_K))
+    if kv_shared_reader:
+        ops.append((QMX_OP_ROPE, rope_flags | QMX_ROPE_FLAG_Q_ONLY, TID_NONE, BUF_Q, BUF_Q))
+    else:
+        ops.append((QMX_OP_ROPE, rope_flags, TID_NONE, BUF_Q, BUF_K))
     ops.append((QMX_OP_ATTN, 0, TID_NONE, BUF_Q, BUF_XB))
 
     # 3. Optional BitNet SubNorm before Wo + Output Projection + Optional Post-Attn Norm + Residual
@@ -2343,6 +2359,7 @@ def build_dummy_moe_model(num_experts: int = 4, top_k: int = 2, with_shared: boo
 def build_dummy_v12_model():
     rng = np.random.default_rng(12026)
     dim, inter_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len = 64, 128, 3, 4, 2, 256, 128
+    num_experts, top_k, exp_inter, sh_inter = 4, 2, 64, 32
     vocab_pieces = [bytes([i]) for i in range(vocab_size)]
     tok_bytes = serialize_qmx_tokenizer(vocab_pieces, [], 1, 2, -1, False)
 
@@ -2350,10 +2367,11 @@ def build_dummy_v12_model():
         {"theta": 10000.0,   "scale_factor": 1.0, "rotary_dim": 16, "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_INTERLEAVED},
         {"theta": 1000000.0, "scale_factor": 1.0, "rotary_dim": 16, "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF},
     ]
+    # R0 (L0): Dense KV donor; R1 (L1): Q-only Shared-KV reader (0 K/V weights); R2 (L2): Global Attn + Sparse MoE
     layer_descs = [
         {"recipe_id": 0, "rope_profile_id": 0, "kv_src_layer": 0xFFFF, "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
-        {"recipe_id": 0, "rope_profile_id": 0, "kv_src_layer": 0,      "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
-        {"recipe_id": 0, "rope_profile_id": 1, "kv_src_layer": 0xFFFF, "head_dim": 32, "num_kv_heads": 2, "swa_window": 0, "layer_flags": 0},
+        {"recipe_id": 1, "rope_profile_id": 0, "kv_src_layer": 0,      "head_dim": 16, "num_kv_heads": 2, "swa_window": 4, "layer_flags": 0},
+        {"recipe_id": 2, "rope_profile_id": 1, "kv_src_layer": 0xFFFF, "head_dim": 32, "num_kv_heads": 2, "swa_window": 0, "layer_flags": 0},
     ]
 
     specs = [
@@ -2364,17 +2382,43 @@ def build_dummy_v12_model():
         l_hd = ld["head_dim"]
         l_qd = n_heads * l_hd
         l_kvd = ld["num_kv_heads"] * l_hd
-        specs.extend([
-            (f"blk.{l}.attn_norm", TID_ATTN_NORM, l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
-            (f"blk.{l}.attn_q",    TID_ATTN_Q,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_qd, dim)).astype(np.float32)),
-            (f"blk.{l}.attn_k",    TID_ATTN_K,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)),
-            (f"blk.{l}.attn_v",    TID_ATTN_V,    l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)),
-            (f"blk.{l}.attn_wo",   TID_ATTN_WO,   l, True,  QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, l_qd)).astype(np.float32)),
-            (f"blk.{l}.ffn_norm",  TID_FFN_NORM,  l, False, QMX_PIN_CRITICAL,     np.ones(dim, dtype=np.float32)),
-            (f"blk.{l}.ffn_gate",  TID_FFN_GATE,  l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (inter_dim, dim)).astype(np.float32)),
-            (f"blk.{l}.ffn_up",    TID_FFN_UP,    l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (inter_dim, dim)).astype(np.float32)),
-            (f"blk.{l}.ffn_down",  TID_FFN_DOWN,  l, True,  QMX_PIN_STREAM_ONLY,  rng.normal(0, 0.05, (dim, inter_dim)).astype(np.float32)),
-        ])
+        specs.append((f"blk.{l}.attn_norm", TID_ATTN_NORM, l, False, QMX_PIN_CRITICAL, np.ones(dim, dtype=np.float32)))
+        specs.append((f"blk.{l}.attn_q", TID_ATTN_Q, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_qd, dim)).astype(np.float32)))
+        if ld["kv_src_layer"] == 0xFFFF:
+            specs.append((f"blk.{l}.attn_k", TID_ATTN_K, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)))
+            specs.append((f"blk.{l}.attn_v", TID_ATTN_V, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (l_kvd, dim)).astype(np.float32)))
+        specs.append((f"blk.{l}.attn_wo", TID_ATTN_WO, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, l_qd)).astype(np.float32)))
+        specs.append((f"blk.{l}.ffn_norm", TID_FFN_NORM, l, False, QMX_PIN_CRITICAL, np.ones(dim, dtype=np.float32)))
+
+        if ld["recipe_id"] == 2:
+            gate_bank = stack_expert_bank([rng.normal(0, 0.05, (exp_inter, dim)) for _ in range(num_experts)])
+            up_bank   = stack_expert_bank([rng.normal(0, 0.05, (exp_inter, dim)) for _ in range(num_experts)])
+            down_bank = stack_expert_bank([rng.normal(0, 0.05, (dim, exp_inter)) for _ in range(num_experts)])
+            router_w  = rng.normal(0, 0.25, (num_experts, dim)).astype(np.float32)
+            specs.extend([
+                (f"blk.{l}.moe_router",  TID_MOE_ROUTER,  l, True, QMX_PIN_CRITICAL,     router_w),
+                (f"blk.{l}.moe_gate",    TID_MOE_GATE,    l, True, QMX_PIN_STREAM_ONLY,  gate_bank),
+                (f"blk.{l}.moe_up",      TID_MOE_UP,      l, True, QMX_PIN_STREAM_ONLY,  up_bank),
+                (f"blk.{l}.moe_down",    TID_MOE_DOWN,    l, True, QMX_PIN_STREAM_ONLY,  down_bank),
+                (f"blk.{l}.moe_sh_gate", TID_MOE_SH_GATE, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (sh_inter, dim)).astype(np.float32)),
+                (f"blk.{l}.moe_sh_up",   TID_MOE_SH_UP,   l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (sh_inter, dim)).astype(np.float32)),
+                (f"blk.{l}.moe_sh_down", TID_MOE_SH_DOWN, l, True, QMX_PIN_LATENCY_SENS, rng.normal(0, 0.05, (dim, sh_inter)).astype(np.float32)),
+            ])
+        else:
+            specs.extend([
+                (f"blk.{l}.ffn_gate", TID_FFN_GATE, l, True, QMX_PIN_STREAM_ONLY, rng.normal(0, 0.05, (inter_dim, dim)).astype(np.float32)),
+                (f"blk.{l}.ffn_up",   TID_FFN_UP,   l, True, QMX_PIN_STREAM_ONLY, rng.normal(0, 0.05, (inter_dim, dim)).astype(np.float32)),
+                (f"blk.{l}.ffn_down", TID_FFN_DOWN, l, True, QMX_PIN_STREAM_ONLY, rng.normal(0, 0.05, (dim, inter_dim)).astype(np.float32)),
+            ])
+
+    base_rcfg = {
+        "has_qkv_bias": False, "has_o_bias": False, "has_subnorm": False,
+        "has_qk_norm": False, "has_post_norm": False, "use_layernorm": False,
+        "has_norm_bias": False, "activation": "swiglu", "rope_split_half": False,
+    }
+    rec0 = build_layer_recipe(dict(base_rcfg, kv_shared_reader=False, is_moe=False))
+    rec1 = build_layer_recipe(dict(base_rcfg, kv_shared_reader=True,  is_moe=False))
+    rec2 = build_layer_recipe(dict(base_rcfg, kv_shared_reader=False, is_moe=True))
 
     config = {
         "vocab_size": vocab_size,
@@ -2397,6 +2441,16 @@ def build_dummy_v12_model():
         "has_subnorm_weights": False,
         "activation": "swiglu",
         "is_bitnet": False,
+        "is_moe": True,
+        "moe_num_experts": num_experts,
+        "moe_top_k": top_k,
+        "moe_expert_inter_dim": exp_inter,
+        "moe_shared_inter_dim": sh_inter,
+        "moe_first_layer": 2,
+        "moe_act_type": QMX_MOE_ACT_SWIGLU,
+        "moe_flags": QMX_MOE_FLAG_NORM_TOPK | QMX_MOE_FLAG_HAS_SHARED,
+        "moe_route_scale": 1.0,
+        "recipes": [rec0, rec1, rec2],
         "rope_profiles": rope_profiles,
         "layer_descs": layer_descs,
         "arch_name": "dummy_v12_het",
@@ -2462,11 +2516,25 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
     if compact_align:
         flags |= QMX_FLAG_COMPACT_ALIGN
 
-    recipe_bytes, recipe_count = build_layer_recipe(config)
+    recipe_table_entries = None
+    if config.get("recipes"):
+        all_rb = bytearray()
+        recipe_table_entries = []
+        cur_start = 0
+        for rb, rcnt in config["recipes"]:
+            all_rb.extend(rb)
+            recipe_table_entries.append((cur_start, rcnt))
+            cur_start += rcnt
+        recipe_bytes = bytes(all_rb)
+        recipe_count = cur_start
+    else:
+        recipe_bytes, recipe_count = build_layer_recipe(config)
     per_tensor_scale = bool(config.get("is_bitnet", False))
     tok_bytes = config.get("tokenizer_bytes") or b""
 
     ext_chunks = list(config.get("ext_chunks") or [])
+    if recipe_table_entries:
+        ext_chunks.insert(0, (QMX_TAG_RECIPE_TABLE, QMX_EXT_FLAG_CRITICAL, pack_recipe_table_tlv(recipe_table_entries)))
     if config.get("rope_profiles"):
         ext_chunks.insert(0, (QMX_TAG_ROPE_PROFILES, QMX_EXT_FLAG_CRITICAL, pack_rope_profiles_tlv(config["rope_profiles"])))
     if config.get("layer_descs"):
@@ -2820,6 +2888,13 @@ def inspect_qmx(path: str):
                         th, sf, rd, st, flg, _ = struct.unpack_from(EXT_ROPE_FMT, cval, ri * 16)
                         parts.append(f"P{ri}(theta={th:.0f},rot={rd},flg=0x{flg:02X})")
                     detail = " -> " + ", ".join(parts)
+                elif ctag == QMX_TAG_RECIPE_TABLE and csz >= 8:
+                    cnt = csz // 8
+                    rparts = []
+                    for ri in range(cnt):
+                        rs, rc, _ = struct.unpack_from(EXT_RECIPE_FMT, cval, ri * 8)
+                        rparts.append(f"R{ri}[{rs}..{rs + rc - 1}]({rc})")
+                    detail = " -> " + ", ".join(rparts)
                 elif ctag == QMX_TAG_LAYER_DESC and csz >= 16:
                     cnt = csz // 16
                     sh_cnt = 0

@@ -302,7 +302,18 @@ typedef struct {
     uint32_t layer_flags;
     size_t   kv_off;
     size_t   kv_scale_off;
+    size_t   tensor_map_off;
 } QmxLayerCfg;
+
+typedef struct {
+    uint16_t start;
+    uint16_t count;
+    uint8_t  qkv_fuse_valid;
+    uint8_t  qkv_fuse_start;
+    uint8_t  qkv_fuse_end;
+    uint8_t  qkv_fuse_pc[3];
+    uint8_t  _pad[2];
+} QmxRecipeMeta;
 
 typedef struct {
     const QmxTensor *router;
@@ -340,6 +351,9 @@ typedef struct {
     QmxExtRopeProfile    rope_profiles[QMX_MAX_ROPE_PROFILES];
     uint8_t              has_layer_desc;
     QmxLayerCfg         *layer_cfg;
+    uint8_t              has_recipe_table;
+    uint8_t              num_recipes;
+    QmxRecipeMeta        recipes[QMX_MAX_RECIPES];
     size_t               kv_cache_bytes;
     float                emb_scale;
     float                logit_softcap;

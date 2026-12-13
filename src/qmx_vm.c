@@ -2109,15 +2109,22 @@ static void qmx_vm_exec_chunk(QmxModel *model,
             continue;
         }
 
-        const QmxTensor * const *layer_tensors = model->recipe_tensors + (size_t)l * h->recipe_count;
+        uint32_t r_id          = model->layer_cfg ? (uint32_t)model->layer_cfg[l].recipe_id : 0u;
+        const QmxRecipeMeta  *rm     = &model->recipes[r_id];
+        const QmxInstruction *rec    = model->recipe + rm->start;
+        const uint32_t       *rqcols = model->recipe_quant_cols + rm->start;
+        const uint8_t        *rfuse  = model->recipe_fuse ? (model->recipe_fuse + rm->start) : NULL;
+        uint32_t              r_cnt  = (uint32_t)rm->count;
+        const QmxTensor * const *layer_tensors = model->recipe_tensors +
+            (model->layer_cfg ? model->layer_cfg[l].tensor_map_off : ((size_t)l * (size_t)r_cnt));
         uint32_t head_size     = vm_layer_head_dim(model, l);
         uint32_t rotary_dim    = vm_layer_rotary_dim(model, l);
         uint32_t q_dim         = vm_layer_q_dim(model, l);
         uint32_t kv_dim        = vm_layer_kv_dim(model, l);
         float    inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
 
-        for (uint32_t pc = 0; pc < h->recipe_count; pc++) {
-            const QmxInstruction *inst = &model->recipe[pc];
+        for (uint32_t pc = 0; pc < r_cnt; pc++) {
+            const QmxInstruction *inst = &rec[pc];
             uint16_t sb = inst->src_buf;
             uint16_t db = inst->dst_buf;
             if (sb >= 8u || db >= 8u) continue;
@@ -2129,7 +2136,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
 
                 case QMX_OP_RMSNORM:
                     if (w && w->data) {
-                        if (model->recipe_fuse && model->recipe_fuse[pc] == QMX_FUSE_RMSNORM_QUANT && ops->rmsnorm_quant) {
+                        if (rfuse && rfuse[pc] == QMX_FUSE_RMSNORM_QUANT && ops->rmsnorm_quant) {
                             int need16 = qmx_backend_needs_xq16(model->backend);
                             for (int b = 0; b < B; b++) {
                                 ops->rmsnorm_quant(b_slots[b][sb], (const float *)w->data,
@@ -2190,10 +2197,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
 
                 case QMX_OP_QUANT_ACT: {
-                    uint32_t qcols = model->recipe_quant_cols[pc];
+                    uint32_t qcols = rqcols[pc];
                     if (model->layer_cfg != NULL) {
-                        for (uint32_t look = pc + 1u; look < h->recipe_count; look++) {
-                            uint8_t lop = model->recipe[look].op;
+                        for (uint32_t look = pc + 1u; look < r_cnt; look++) {
+                            uint8_t lop = rec[look].op;
                             if (lop == QMX_OP_MATMUL || lop == QMX_OP_MATMUL_ADD) {
                                 if (layer_tensors[look] != NULL) qcols = layer_tensors[look]->cols;
                                 break;
@@ -2211,12 +2218,12 @@ static void qmx_vm_exec_chunk(QmxModel *model,
 
                 case QMX_OP_MATMUL:
                 case QMX_OP_MATMUL_ADD:
-                    if (inst->op == QMX_OP_MATMUL && model->qkv_fuse_valid &&
-                        pc == (uint32_t)model->qkv_fuse_start &&
+                    if (inst->op == QMX_OP_MATMUL && rm->qkv_fuse_valid &&
+                        pc == (uint32_t)rm->qkv_fuse_start &&
                         model->pool && model->num_threads > 1) {
-                        const QmxTensor *w0 = layer_tensors[model->qkv_fuse_pc[0]];
-                        const QmxTensor *w1 = layer_tensors[model->qkv_fuse_pc[1]];
-                        const QmxTensor *w2 = layer_tensors[model->qkv_fuse_pc[2]];
+                        const QmxTensor *w0 = layer_tensors[rm->qkv_fuse_pc[0]];
+                        const QmxTensor *w1 = layer_tensors[rm->qkv_fuse_pc[1]];
+                        const QmxTensor *w2 = layer_tensors[rm->qkv_fuse_pc[2]];
                         if (w0 && w1 && w2 && w0->data && w0->scales &&
                             w1->data && w1->scales && w2->data && w2->scales) {
                             QmxQkvJob qj;
@@ -2231,7 +2238,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                             qj.w[0] = w0; qj.w[1] = w1; qj.w[2] = w2;
                             size_t total_work = 0u;
                             for (int m = 0; m < 3; m++) {
-                                uint16_t mdst = model->recipe[model->qkv_fuse_pc[m]].dst_buf;
+                                uint16_t mdst = rec[rm->qkv_fuse_pc[m]].dst_buf;
                                 for (int b = 0; b < B; b++) {
                                     qj.dst[m][b] = vm_resolve_slot(model, b_slots, b, mdst, l, base_pos + b);
                                 }
@@ -2250,8 +2257,8 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                 qj.chunk_tr = qmx_pick_ws_chunk(qj.total_tr, n_th);
                                 qj.next_tr  = 0u;
                                 qmx_pool_run(model->pool, n_th, exec_qkv_slice_job, &qj);
-                                for (uint32_t k = pc; k <= (uint32_t)model->qkv_fuse_end; k++) {
-                                    const QmxInstruction *sub = &model->recipe[k];
+                                for (uint32_t k = pc; k <= (uint32_t)rm->qkv_fuse_end; k++) {
+                                    const QmxInstruction *sub = &rec[k];
                                     const QmxTensor *sw = layer_tensors[k];
                                     if (sub->op == QMX_OP_ADD_BIAS && sw && sw->data) {
                                         const float *bias = (const float *)sw->data;
@@ -2267,14 +2274,14 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                         }
                                     }
                                 }
-                                pc = (uint32_t)model->qkv_fuse_end;
+                                pc = (uint32_t)rm->qkv_fuse_end;
                                 break;
                             }
                         }
                     }
 
-                    if (inst->op == QMX_OP_MATMUL && model->recipe_fuse &&
-                        model->recipe_fuse[pc] == QMX_FUSE_FFN_GATE_UP_SWIGLU) {
+                    if (inst->op == QMX_OP_MATMUL && rfuse &&
+                        rfuse[pc] == QMX_FUSE_FFN_GATE_UP_SWIGLU) {
                         const QmxTensor *wg = layer_tensors[pc];
                         const QmxTensor *wu = layer_tensors[pc + 1u];
                         if (wg && wu && wg->data && wg->scales && wu->data && wu->scales) {
@@ -2287,8 +2294,8 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                             size_t slot_b   = (size_t)inter_dim * sizeof(float);
                             if (need_g <= slot_b && need_u <= slot_b) {
                                 int need16 = qmx_backend_needs_xq16(model->backend);
-                                uint16_t g_slot = model->recipe[pc].dst_buf;
-                                uint16_t u_slot = model->recipe[pc + 1u].dst_buf;
+                                uint16_t g_slot = rec[pc].dst_buf;
+                                uint16_t u_slot = rec[pc + 1u].dst_buf;
                                 QmxFfnFusedJob fj;
                                 memset(&fj, 0, sizeof(fj));
                                 fj.ops          = ops;
@@ -2414,11 +2421,12 @@ static void qmx_vm_exec_chunk(QmxModel *model,
 
                 case QMX_OP_ROPE: {
                     int split_half = vm_layer_rope_split_half(model, l, inst->flags);
+                    int q_only     = ((inst->flags & QMX_ROPE_FLAG_Q_ONLY) != 0u) || vm_layer_is_kv_shared(model, l);
                     uint32_t rp    = vm_layer_rope_profile(model, l);
                     size_t r_off   = (size_t)rp * (size_t)rope_stride;
                     for (int b = 0; b < B; b++) {
                         float *q_ptr = vm_resolve_slot(model, b_slots, b, sb, l, base_pos + b);
-                        float *k_ptr = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
+                        float *k_ptr = q_only ? NULL : vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
                         qmx_rope_apply_partial(q_ptr, k_ptr, b_cos[b] + r_off, b_sin[b] + r_off,
                                                q_dim, kv_dim, head_size, rotary_dim, split_half);
                     }
@@ -2437,7 +2445,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
 
                 case QMX_OP_SWIGLU:
-                    if (model->recipe_fuse && model->recipe_fuse[pc] == QMX_FUSE_SWIGLU_QUANT) {
+                    if (rfuse && rfuse[pc] == QMX_FUSE_SWIGLU_QUANT) {
                         int need16 = qmx_backend_needs_xq16(model->backend);
                         if (ops->swiglu_quant) {
                             for (int b = 0; b < B; b++) {

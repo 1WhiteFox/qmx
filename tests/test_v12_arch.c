@@ -46,15 +46,22 @@ int main(int argc, char **argv) {
     EXPECT(qmx_load_ex(&m_ref, path, 0u, 0u, &lp) == 0, "Load v1.2 heterogeneous model (RAM FP32 KV)");
     if (g_failures) return 1;
 
+    EXPECT(m_ref.has_recipe_table == 1u && m_ref.num_recipes == 3u, "Parsed 3 VM recipes in RECIPE_TABLE");
     EXPECT(m_ref.has_rope_profiles == 1u && m_ref.num_rope_profiles == 2u, "Parsed 2 RoPE profiles");
     EXPECT(m_ref.has_layer_desc == 1u && m_ref.layer_cfg != NULL, "Parsed per-layer descriptors");
-    EXPECT(m_ref.layer_cfg[0].head_dim == 16u && m_ref.layer_cfg[0].is_kv_shared == 0u, "L0: head_dim=16 own KV");
-    EXPECT(m_ref.layer_cfg[1].is_kv_shared == 1u && m_ref.layer_cfg[1].kv_off == m_ref.layer_cfg[0].kv_off,
-           "L1: shares L0 KV cache offset");
-    EXPECT(m_ref.layer_cfg[2].head_dim == 32u && m_ref.layer_cfg[2].q_dim == 128u &&
+    EXPECT(m_ref.has_moe == 1u && m_ref.layer_moe != NULL && m_ref.layer_moe[2].router != NULL,
+           "L2 uses Sparse MoE FFN via Recipe 2");
+    EXPECT(m_ref.layer_cfg[0].recipe_id == 0u && m_ref.layer_cfg[0].head_dim == 16u && m_ref.layer_cfg[0].is_kv_shared == 0u,
+           "L0: Recipe 0, head_dim=16 own KV");
+    EXPECT(m_ref.layer_cfg[1].recipe_id == 1u && m_ref.layer_cfg[1].is_kv_shared == 1u &&
+           m_ref.layer_cfg[1].kv_off == m_ref.layer_cfg[0].kv_off,
+           "L1: Recipe 1 (Q-only), shares L0 KV cache offset");
+    EXPECT(qmx_find_tensor(&m_ref, 1u, QMX_TID_ATTN_K) == NULL && qmx_find_tensor(&m_ref, 1u, QMX_TID_ATTN_V) == NULL,
+           "L1 Shared-KV reader stores 0 K/V weight tensors");
+    EXPECT(m_ref.layer_cfg[2].recipe_id == 2u && m_ref.layer_cfg[2].head_dim == 32u && m_ref.layer_cfg[2].q_dim == 128u &&
            m_ref.layer_cfg[2].kv_dim == 64u && m_ref.layer_cfg[2].rope_profile_id == 1u &&
            m_ref.layer_cfg[2].swa_window == 0u,
-           "L2: head_dim=32, q_dim=128, kv_dim=64, RoPE profile 1, global attention");
+           "L2: Recipe 2 (MoE), head_dim=32, q_dim=128, kv_dim=64, RoPE profile 1, global attention");
 
     /* Exact KV memory check: only L0 (32) + L2 (64) = 96 floats/pos, NOT L0+L1+L2 (128) */
     QmxStats st0;
@@ -138,29 +145,69 @@ int main(int argc, char **argv) {
         qmx_free(&m_q8);
     }
 
-    /* 4. Negative TLV test: invalid kv_src_layer >= l rejected */
+    /* 4. Negative TLV tests: invalid kv_src_layer, invalid recipe_id, and OOB recipe entry */
     {
         FILE *fp = fopen(path, "rb");
         if (fp) {
             int64_t fsz = qmx_file_size64(fp);
-            uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
-            if (buf && fread(buf, 1, (size_t)fsz, fp) == (size_t)fsz) {
-                QmxHeader *h = (QmxHeader *)buf;
-                /* First chunk is ROPE_PROFILES (8 + 32 = 40 B), second is LAYER_DESC (8 + 48 B) */
-                size_t ldesc_off = (size_t)h->ext_offset + sizeof(QmxExtChunk) + 2u * sizeof(QmxExtRopeProfile) + sizeof(QmxExtChunk);
-                QmxExtLayerDesc ld0;
-                memcpy(&ld0, buf + ldesc_off, sizeof(ld0));
-                ld0.kv_src_layer = 0u; /* L0 cannot share KV with itself! */
-                memcpy(buf + ldesc_off, &ld0, sizeof(ld0));
-                h->file_crc32 = 0u;
-                h->header_crc32 = 0u;
-                h->header_crc32 = qmx_crc32(h, sizeof(QmxHeader));
+            uint8_t *orig = (uint8_t *)malloc((size_t)fsz);
+            uint8_t *buf  = (uint8_t *)malloc((size_t)fsz);
+            if (orig && buf && fread(orig, 1, (size_t)fsz, fp) == (size_t)fsz) {
+                QmxHeader *oh = (QmxHeader *)orig;
+                size_t ext_off = (size_t)oh->ext_offset;
+                size_t ext_sz  = (size_t)oh->ext_blocks * 64u;
+                size_t pos = 0u;
+                size_t rtab_off = 0u, ldesc_off = 0u;
+                while (pos + sizeof(QmxExtChunk) <= ext_sz) {
+                    QmxExtChunk ch;
+                    memcpy(&ch, orig + ext_off + pos, sizeof(ch));
+                    if (ch.tag == QMX_TAG_END) break;
+                    pos += sizeof(QmxExtChunk);
+                    if (ch.tag == QMX_TAG_RECIPE_TABLE) rtab_off  = ext_off + pos;
+                    if (ch.tag == QMX_TAG_LAYER_DESC)   ldesc_off = ext_off + pos;
+                    pos += (size_t)((ch.size + 7u) & ~7u);
+                }
 
-                QmxModel m_bad;
-                EXPECT(qmx_load_from_memory_ex(&m_bad, buf, (size_t)fsz, &lp) != 0,
-                       "Reject self-referential kv_src_layer on L0");
+                EXPECT(rtab_off > 0u && ldesc_off > 0u, "Located RECIPE_TABLE & LAYER_DESC in TLV");
+                if (ldesc_off > 0u) {
+                    memcpy(buf, orig, (size_t)fsz);
+                    QmxHeader *h = (QmxHeader *)buf;
+                    QmxExtLayerDesc ld0;
+                    memcpy(&ld0, buf + ldesc_off, sizeof(ld0));
+                    ld0.kv_src_layer = 0u;
+                    memcpy(buf + ldesc_off, &ld0, sizeof(ld0));
+                    h->file_crc32 = 0u; h->header_crc32 = 0u;
+                    h->header_crc32 = qmx_crc32(h, sizeof(QmxHeader));
+                    QmxModel m_bad;
+                    EXPECT(qmx_load_from_memory_ex(&m_bad, buf, (size_t)fsz, &lp) != 0,
+                           "Reject self-referential kv_src_layer on L0");
+
+                    memcpy(buf, orig, (size_t)fsz);
+                    h = (QmxHeader *)buf;
+                    memcpy(&ld0, buf + ldesc_off, sizeof(ld0));
+                    ld0.recipe_id = 7u; /* >= num_recipes (3) */
+                    memcpy(buf + ldesc_off, &ld0, sizeof(ld0));
+                    h->file_crc32 = 0u; h->header_crc32 = 0u;
+                    h->header_crc32 = qmx_crc32(h, sizeof(QmxHeader));
+                    EXPECT(qmx_load_from_memory_ex(&m_bad, buf, (size_t)fsz, &lp) != 0,
+                           "Reject out-of-range layer recipe_id");
+                }
+                if (rtab_off > 0u) {
+                    memcpy(buf, orig, (size_t)fsz);
+                    QmxHeader *h = (QmxHeader *)buf;
+                    QmxExtRecipeEntry re0;
+                    memcpy(&re0, buf + rtab_off, sizeof(re0));
+                    re0.count = 120u; /* start + count > header.recipe_count */
+                    memcpy(buf + rtab_off, &re0, sizeof(re0));
+                    h->file_crc32 = 0u; h->header_crc32 = 0u;
+                    h->header_crc32 = qmx_crc32(h, sizeof(QmxHeader));
+                    QmxModel m_bad;
+                    EXPECT(qmx_load_from_memory_ex(&m_bad, buf, (size_t)fsz, &lp) != 0,
+                           "Reject RECIPE_TABLE entry overflowing header.recipe_count");
+                }
             }
             free(buf);
+            free(orig);
             fclose(fp);
         }
     }
