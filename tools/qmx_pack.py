@@ -1350,9 +1350,9 @@ def _load_gemma4_gguf(g, meta, mget, max_seq_override):
     n_layers = int(mget("block_count"))
     n_heads = int(mget("attention.head_count"))
     raw_nkv = mget("attention.head_count_kv", n_heads)
-    nkv_per_layer = [int(x) for x in raw_nkv] if isinstance(raw_nkv, (list, tuple)) else [int(raw_nkv)] * n_layers
+    nkv_per_layer = [int(x) for x in raw_nkv] if isinstance(raw_nkv, (list, tuple, np.ndarray)) else [int(raw_nkv)] * n_layers
     raw_ffn = mget("feed_forward_length")
-    inter_max = max(int(x) for x in raw_ffn) if isinstance(raw_ffn, (list, tuple)) else int(raw_ffn)
+    inter_max = max(int(x) for x in raw_ffn) if isinstance(raw_ffn, (list, tuple, np.ndarray)) else int(raw_ffn)
     hd_global = int(mget("attention.key_length", dim // n_heads))
     hd_local = int(mget("attention.key_length_swa", hd_global))
     rms_eps = float(mget("attention.layer_norm_rms_epsilon", 1e-6))
@@ -1364,7 +1364,7 @@ def _load_gemma4_gguf(g, meta, mget, max_seq_override):
     logit_cap = float(mget("final_logit_softcapping", 30.0) or 30.0)
 
     pat_raw = mget("attention.sliding_window_pattern", None)
-    if isinstance(pat_raw, (list, tuple)) and len(pat_raw) == n_layers:
+    if isinstance(pat_raw, (list, tuple, np.ndarray)) and len(pat_raw) == n_layers:
         is_full_layer = [not bool(x) for x in pat_raw]
     else:
         pat_i = int(pat_raw) if (pat_raw is not None and int(pat_raw) >= 2) else 5
@@ -1374,6 +1374,11 @@ def _load_gemma4_gguf(g, meta, mget, max_seq_override):
     theta_global = float(mget("rope.freq_base", 1000000.0) or 1000000.0)
     rot_local = int(mget("rope.dimension_count_swa", hd_local) or hd_local)
     rot_global = int(mget("rope.dimension_count", hd_global) or hd_global)
+    if g.has_tensor("rope_freqs.weight"):
+        rf = g.get_tensor("rope_freqs.weight").reshape(-1)
+        active_pairs = int(np.sum(rf < 1e10))
+        if 0 < active_pairs < (hd_global // 2):
+            rot_global = active_pairs * 2
     global_rope_flags = QMX_ROPE_PROF_SPLIT_HALF | (QMX_ROPE_PROF_PROPORTIONAL if rot_global < hd_global else 0)
     rope_profiles = [
         {"theta": theta_local,  "scale_factor": 1.0, "rotary_dim": rot_local,  "freq_dim": hd_local,  "scale_type": QMX_ROPE_SCALE_NONE, "flags": QMX_ROPE_PROF_SPLIT_HALF},
@@ -1393,15 +1398,29 @@ def _load_gemma4_gguf(g, meta, mget, max_seq_override):
     shared_cls = not g.has_tensor("output.weight")
     tok_bytes = build_tokenizer_from_gguf(meta, vocab_size)
 
+    def _stream_2d(tname: str, chunk_rows: int = 2048):
+        sh = g.tensor_shape(tname)
+        return lambda k=tname, r=int(sh[0]), c=int(sh[1]), cr=chunk_rows: _ChunkedTensor2D(
+            r, c, lambda: g.iter_tensor_rows(k, cr)
+        )
+
+    ple_proj_scale = 1.0 / math.sqrt(float(dim))
+    if has_ple:
+        pm_probe = g.get_tensor("per_layer_model_proj.weight")
+        # llama.cpp convert_hf_to_gguf pre-scales per_layer_model_proj by 1/sqrt(dim) (std ~ 0.0006)
+        if float(pm_probe.std()) < 0.005:
+            ple_proj_scale = 1.0
+        del pm_probe
+
     specs = [
-        ("token_emb.weight", TID_TOKEN_EMB, 0xFFFF, True,  QMX_PIN_LATENCY_SENS, lambda: g.get_tensor("token_embd.weight")),
+        ("token_emb.weight", TID_TOKEN_EMB, 0xFFFF, True,  QMX_PIN_LATENCY_SENS, _stream_2d("token_embd.weight", 4096)),
         ("rms_final.weight", TID_RMS_FINAL, 0xFFFF, False, QMX_PIN_CRITICAL,     lambda: g.get_tensor("output_norm.weight")),
     ]
     if not shared_cls:
-        specs.append(("lm_head.weight", TID_LM_HEAD, 0xFFFF, True, QMX_PIN_STREAM_ONLY, lambda: g.get_tensor("output.weight")))
+        specs.append(("lm_head.weight", TID_LM_HEAD, 0xFFFF, True, QMX_PIN_STREAM_ONLY, _stream_2d("output.weight", 4096)))
     if has_ple:
         specs.extend([
-            ("ple_emb.weight",       TID_PLE_EMB,       0xFFFF, True,  QMX_PIN_STREAM_ONLY,  lambda: g.get_tensor("per_layer_token_embd.weight")),
+            ("ple_emb.weight",       TID_PLE_EMB,       0xFFFF, True,  QMX_PIN_STREAM_ONLY,  _stream_2d("per_layer_token_embd.weight", 2048)),
             ("ple_proj.weight",      TID_PLE_PROJ,      0xFFFF, True,  QMX_PIN_LATENCY_SENS, lambda: g.get_tensor("per_layer_model_proj.weight")),
             ("ple_proj_norm.weight", TID_PLE_PROJ_NORM, 0xFFFF, False, QMX_PIN_CRITICAL,     lambda: g.get_tensor("per_layer_proj_norm.weight")),
         ])
@@ -1470,7 +1489,7 @@ def _load_gemma4_gguf(g, meta, mget, max_seq_override):
         "activation": "geglu", "is_bitnet": False,
         "has_ple": has_ple, "ple_dim": ple_dim, "ple_vocab_size": ple_vocab,
         "ple_tok_scale": math.sqrt(float(ple_dim)) if has_ple else 1.0,
-        "ple_proj_scale": 1.0 / math.sqrt(float(dim)),
+        "ple_proj_scale": ple_proj_scale,
         "ple_mix_scale": 1.0 / math.sqrt(2.0),
         "recipes": recipes, "rope_profiles": rope_profiles, "layer_descs": layer_descs,
         "arch_name": "gemma4", "tokenizer_bytes": tok_bytes,
@@ -2221,6 +2240,30 @@ class NativeGGUF:
         info = self.tensors.get(name)
         return info["shape"] if info is not None else None
 
+    def iter_tensor_rows(self, name: str, chunk_rows: int = 2048):
+        info = self.tensors[name]
+        shape = info["shape"]
+        if len(shape) != 2:
+            raise ValueError(f"iter_tensor_rows requires 2D tensor, got {shape} for '{name}'")
+        rows, cols = int(shape[0]), int(shape[1])
+        ggml_type = info["type"]
+        if ggml_type not in _GGML_TYPE_SPEC:
+            tname = _GGML_TYPE_NAMES.get(ggml_type, f"type={ggml_type}")
+            raise ValueError(f"Unsupported GGUF tensor type {tname} for '{name}'")
+        _, blk_elems, blk_bytes = _GGML_TYPE_SPEC[ggml_type]
+        if (cols % blk_elems) != 0:
+            raise ValueError(f"GGUF tensor '{name}' cols={cols} not divisible by block size {blk_elems}")
+        row_bytes = (cols // blk_elems) * blk_bytes
+        chunk_rows = max(TILE_ROWS, (int(chunk_rows) // TILE_ROWS) * TILE_ROWS)
+        with open(self.path, "rb") as fp:
+            fp.seek(self.data_base + info["offset"])
+            r0 = 0
+            while r0 < rows:
+                take = min(chunk_rows, rows - r0)
+                raw = _gguf_read_exact(fp, take * row_bytes)
+                yield r0, _ggml_dequantize(raw, ggml_type, (take, cols))
+                r0 += take
+
     def get_tensor(self, name: str) -> np.ndarray:
         info = self.tensors.get(name)
         if info is None:
@@ -2387,7 +2430,7 @@ def load_gguf(gguf_path: str, max_seq_override: int = 0):
     is_bitnet = ("bitnet" in arch)
     is_gemma = ("gemma" in arch)
     if arch == "gemma4":
-        return _load_gemma4_gguf(g, meta, mget, max_seq_override)
+        return _load_gemma4_gguf(g, meta, lambda k, d=None: meta.get(f"{arch}.{k}", d), max_seq_override)
 
     def mget(suffix: str, default=None):
         key = f"{arch}.{suffix}"
@@ -3177,6 +3220,29 @@ def estimate_min_ram(config: dict, critical_bytes: int) -> int:
     return min(critical_bytes + kv_bytes + act_bytes + lru_bytes, 0xFFFFFFFF)
 
 
+class _ChunkedTensor2D:
+    def __init__(self, rows: int, cols: int, iter_fn):
+        self.rows = int(rows)
+        self.cols = int(cols)
+        self.iter_fn = iter_fn
+
+
+def _qmx_tile_byte_sizes(quant_type: int):
+    if quant_type == QMX_QUANT_BINARY_1BIT:
+        return 64, 4
+    if quant_type == QMX_QUANT_TERNARY_158:
+        return 128, 4
+    if quant_type == QMX_QUANT_Q4_SYM:
+        return 256, 4
+    if quant_type == QMX_QUANT_Q8_SYM:
+        return 512, 4
+    if quant_type == QMX_QUANT_Q4_ROW32:
+        return 256, TILE_ROWS * 2
+    if quant_type == QMX_QUANT_Q8_ROW32:
+        return 512, TILE_ROWS * 2
+    raise ValueError(f"Unsupported tiled quant_type: {quant_type}")
+
+
 def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
                hybrid_emb_q8: bool, compact_align: bool = None, lm_head_quant: int = None,
                imatrix_map: dict = None):
@@ -3320,14 +3386,18 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
             cur_abs = pad_file(f, tensor_align)
 
             if is_2d and tid != TID_MOE_ROUTER:
-                assert arr.ndim == 2
-                orig_rows, orig_cols = arr.shape
+                is_chunked = isinstance(arr, _ChunkedTensor2D)
+                if is_chunked:
+                    orig_rows, orig_cols = arr.rows, arr.cols
+                else:
+                    assert arr.ndim == 2
+                    orig_rows, orig_cols = arr.shape
                 if tid == TID_LM_HEAD or (tid == TID_TOKEN_EMB and config.get("shared_classifier", True)):
                     if lm_head_quant is not None:
                         use_qtype = lm_head_quant
                     else:
                         use_qtype = emb_qtype if hybrid_emb_q8 else primary_quant
-                elif tid == TID_TOKEN_EMB:
+                elif tid in (TID_TOKEN_EMB, TID_PLE_PROJ, TID_PLE_INP_GATE):
                     use_qtype = emb_qtype if hybrid_emb_q8 else primary_quant
                 else:
                     use_qtype = primary_quant
@@ -3335,18 +3405,48 @@ def export_qmx(output_path: str, config: dict, tensor_specs, primary_quant: int,
                 imp_vec = resolve_imatrix_vector(imatrix_map, name, orig_cols)
                 if imp_vec is not None:
                     imatrix_hits += 1
-                scales_b, data_b, _, _ = quantize_matrix_tiled(arr, use_qtype, per_tensor_scale, importance=imp_vec)
 
-                scales_off = cur_abs - payload_offset
-                f.write(scales_b)
-                cur_abs = pad_file(f, CACHE_ALIGN)
+                if is_chunked:
+                    tile_b, sc_b = _qmx_tile_byte_sizes(use_qtype)
+                    n_tr = align_up(orig_rows, TILE_ROWS) // TILE_ROWS
+                    n_tc = align_up(orig_cols, TILE_COLS) // TILE_COLS
+                    total_tiles = n_tr * n_tc
+                    scales_total = total_tiles * sc_b
+                    data_total = total_tiles * tile_b
+                    scales_abs = cur_abs
+                    scales_off = scales_abs - payload_offset
+                    data_abs = align_up(scales_abs + scales_total, CACHE_ALIGN)
+                    data_off = data_abs - payload_offset
+                    end_abs = align_up(data_abs + data_total, CACHE_ALIGN)
+                    f.seek(end_abs - 1)
+                    f.write(b"\x00")
+                    s_cur = scales_abs
+                    d_cur = data_abs
+                    for _, chunk_arr in arr.iter_fn():
+                        c_sc, c_da, _, _ = quantize_matrix_tiled(chunk_arr, use_qtype, False, importance=imp_vec)
+                        f.seek(s_cur)
+                        f.write(c_sc)
+                        s_cur += len(c_sc)
+                        f.seek(d_cur)
+                        f.write(c_da)
+                        d_cur += len(c_da)
+                        del chunk_arr, c_sc, c_da
+                    f.seek(end_abs)
+                    data_sz = data_total
+                    tile_rows = TILE_ROWS
+                else:
+                    scales_b, data_b, _, _ = quantize_matrix_tiled(arr, use_qtype, per_tensor_scale, importance=imp_vec)
 
-                data_off = cur_abs - payload_offset
-                f.write(data_b)
-                data_sz = len(data_b)
-                pad_file(f, CACHE_ALIGN)
-                tile_rows = TILE_ROWS
-                del scales_b, data_b
+                    scales_off = cur_abs - payload_offset
+                    f.write(scales_b)
+                    cur_abs = pad_file(f, CACHE_ALIGN)
+
+                    data_off = cur_abs - payload_offset
+                    f.write(data_b)
+                    data_sz = len(data_b)
+                    pad_file(f, CACHE_ALIGN)
+                    tile_rows = TILE_ROWS
+                    del scales_b, data_b
             else:
                 arr_f32 = np.ascontiguousarray(arr, dtype=np.float32)
                 if is_2d and arr_f32.ndim == 2:
