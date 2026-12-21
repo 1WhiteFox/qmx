@@ -143,6 +143,7 @@ void tui_printf(TuiEngine *tui, int x, int y, uint8_t attr, const char *fmt, ...
 void tui_draw_bar(TuiEngine *tui, int x, int y, int width, int current, int max, uint8_t fill_attr, uint8_t empty_attr);
 void tui_flip(TuiEngine *tui);
 int  tui_poll_key(void);
+int  tui_was_interrupted(void);
 void tui_toggle_lang(TuiEngine *tui);
 const char *tui_str(TuiEngine *tui, TuiStringId id);
 int  tui_utf8_cols(const char *s);

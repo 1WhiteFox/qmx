@@ -37,7 +37,8 @@ static int g_qmx_plg_layer_cnt = 0;
 int qmx_plugin_register(const QmxPluginDesc *desc) {
     if (!desc) return -1;
     if (desc->abi_version != QMX_PLUGIN_ABI_VERSION &&
-        desc->abi_version != QMX_PLUGIN_ABI_VERSION_1_1) {
+        desc->abi_version != QMX_PLUGIN_ABI_VERSION_1_1 &&
+        desc->abi_version != QMX_PLUGIN_ABI_VERSION_1_2) {
         return -1;
     }
     if (desc->struct_size != (uint32_t)sizeof(QmxPluginDesc)) return -1;
@@ -73,9 +74,19 @@ int qmx_plugin_register(const QmxPluginDesc *desc) {
         if (!desc->api.accel.accel_kind || desc->api.accel.accel_kind[0] == '\0' || !vt) {
             return -1;
         }
-        if (vt->struct_size != (uint32_t)sizeof(QmxAccelVTable) ||
-            vt->api_version != QMX_ACCEL_API_VERSION ||
-            !vt->bind_model || !vt->unbind_model || (!vt->exec_layers && !vt->exec_matmul)) {
+        if (vt->api_version == QMX_ACCEL_API_VERSION) {
+            if ((vt->struct_size != QMX_ACCEL_VTABLE_SIZE_1_0 &&
+                 vt->struct_size != (uint32_t)sizeof(QmxAccelVTable)) ||
+                !vt->bind_model || !vt->unbind_model || (!vt->exec_layers && !vt->exec_matmul)) {
+                return -1;
+            }
+        } else if (vt->api_version == QMX_ACCEL_API_VERSION_1_2) {
+            if (vt->struct_size != (uint32_t)sizeof(QmxAccelVTable) ||
+                (!vt->bind_model_v2 && !vt->bind_model) || !vt->unbind_model ||
+                (!vt->exec_layers_v2 && !vt->exec_layers && !vt->exec_matmul)) {
+                return -1;
+            }
+        } else {
             return -1;
         }
     } else {
@@ -96,8 +107,17 @@ int qmx_plugin_unregister(const char *name) {
         if (strcmp(d->name, name) == 0) {
             if (d->kind == QMX_PLUGIN_HOOK && g_qmx_plg_hook_cnt > 0) g_qmx_plg_hook_cnt--;
             else if (d->kind == QMX_PLUGIN_SAMPLER && g_qmx_plg_sampler_cnt > 0) g_qmx_plg_sampler_cnt--;
-            else if (d->kind == QMX_PLUGIN_BACKEND && d->api.backend.exec_layer && g_qmx_plg_layer_cnt > 0) {
-                g_qmx_plg_layer_cnt--;
+            else if (d->kind == QMX_PLUGIN_BACKEND) {
+                if (d->api.backend.exec_layer && g_qmx_plg_layer_cnt > 0) {
+                    g_qmx_plg_layer_cnt--;
+                }
+#ifndef QMX_NO_CUSTOM_BACKENDS
+                if (d->api.backend.ops && (unsigned)d->api.backend.slot < (unsigned)QMX_BACKEND_COUNT) {
+                    if (qmx_get_backend_ops(d->api.backend.slot) == d->api.backend.ops) {
+                        qmx_register_backend(d->api.backend.slot, NULL);
+                    }
+                }
+#endif
             }
             if (d->destroy) d->destroy(d->plugin_ctx);
             for (int j = i + 1; j < g_qmx_plg_cnt; j++) {
@@ -116,6 +136,13 @@ void qmx_plugin_clear_all(void) {
         const QmxPluginDesc *d = g_qmx_plg_list[g_qmx_plg_cnt - 1];
         g_qmx_plg_cnt--;
         g_qmx_plg_list[g_qmx_plg_cnt] = NULL;
+#ifndef QMX_NO_CUSTOM_BACKENDS
+        if (d && d->kind == QMX_PLUGIN_BACKEND && d->api.backend.ops &&
+            (unsigned)d->api.backend.slot < (unsigned)QMX_BACKEND_COUNT &&
+            qmx_get_backend_ops(d->api.backend.slot) == d->api.backend.ops) {
+            qmx_register_backend(d->api.backend.slot, NULL);
+        }
+#endif
         if (d && d->destroy) d->destroy(d->plugin_ctx);
     }
     g_qmx_plg_hook_cnt = 0;
@@ -160,6 +187,35 @@ const QmxPluginDesc *qmx_plugin_find_accel(const char *name_or_kind) {
         }
     }
     return NULL;
+}
+
+int qmx_plugin_probe_accel_devices(const char *name_or_kind,
+                                   QmxAccelDeviceInfo *out_devs,
+                                   int max_devs) {
+    if (!out_devs || max_devs <= 0) return 0;
+    int want_all = (!name_or_kind || name_or_kind[0] == '\0' ||
+                    strcmp(name_or_kind, "auto") == 0 || strcmp(name_or_kind, "all") == 0);
+    int total = 0;
+    if (want_all) {
+        for (int i = 0; i < g_qmx_plg_cnt && total < max_devs; i++) {
+            const QmxPluginDesc *d = g_qmx_plg_list[i];
+            if (d->kind != QMX_PLUGIN_ACCEL || !d->api.accel.vtable) continue;
+            const QmxAccelVTable *vt = d->api.accel.vtable;
+            if (vt->api_version >= QMX_ACCEL_API_VERSION_1_2 && vt->probe_devices) {
+                int n = vt->probe_devices(d->plugin_ctx, out_devs + total, max_devs - total);
+                if (n > 0) total += n;
+            }
+        }
+        return total;
+    }
+    const QmxPluginDesc *d = qmx_plugin_find_accel(name_or_kind);
+    if (!d || !d->api.accel.vtable) return 0;
+    const QmxAccelVTable *vt = d->api.accel.vtable;
+    if (vt->api_version >= QMX_ACCEL_API_VERSION_1_2 && vt->probe_devices) {
+        int n = vt->probe_devices(d->plugin_ctx, out_devs, max_devs);
+        return (n > 0) ? n : 0;
+    }
+    return 0;
 }
 
 int qmx_plugin_open_reader(const char *uri, QmxReader *out_reader) {
@@ -218,6 +274,9 @@ int qmx_plugin_count(void) { return 0; }
 const QmxPluginDesc *qmx_plugin_get(int index) { (void)index; return NULL; }
 const QmxPluginDesc *qmx_plugin_find(const char *name) { (void)name; return NULL; }
 const QmxPluginDesc *qmx_plugin_find_accel(const char *name_or_kind) { (void)name_or_kind; return NULL; }
+int qmx_plugin_probe_accel_devices(const char *name_or_kind, QmxAccelDeviceInfo *out_devs, int max_devs) {
+    (void)name_or_kind; (void)out_devs; (void)max_devs; return 0;
+}
 int qmx_plugin_open_reader(const char *uri, QmxReader *out_reader) { (void)uri; (void)out_reader; return -1; }
 int qmx_plugin_exec_layer(void *model_ptr, QmxBackend backend, uint32_t layer_idx, int batch_size, int base_pos) {
     (void)model_ptr; (void)backend; (void)layer_idx; (void)batch_size; (void)base_pos;
@@ -240,16 +299,46 @@ typedef struct {
 #else
     void   *handle;
 #endif
-    char    name[64];
+    const QmxPluginDesc *desc;
+    char    name[256];
 } QmxSharedPluginSlot;
 
 static QmxSharedPluginSlot g_qmx_plg_shared[QMX_MAX_PLUGINS];
 static int g_qmx_plg_shared_cnt = 0;
 
+#if defined(_WIN32)
+static int qmx_plg_utf8_to_wide(const char *src, WCHAR *dst, int dst_cap) {
+    if (!src || !dst || dst_cap <= 0) return -1;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, dst, dst_cap);
+    if (n > 0 && n <= dst_cap) return 0;
+    n = MultiByteToWideChar(CP_ACP, 0, src, -1, dst, dst_cap);
+    return (n > 0 && n <= dst_cap) ? 0 : -1;
+}
+
+static int qmx_plg_wide_to_utf8(const WCHAR *src, char *dst, int dst_cap) {
+    if (!src || !dst || dst_cap <= 0) return -1;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dst_cap, NULL, NULL);
+    return (n > 0 && n <= dst_cap) ? 0 : -1;
+}
+#endif
+
 int qmx_plugin_load_shared(const char *path) {
     if (!path || path[0] == '\0' || g_qmx_plg_shared_cnt >= QMX_MAX_PLUGINS) return -1;
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryA(path);
+    WCHAR wpath[1024];
+    if (qmx_plg_utf8_to_wide(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) != 0) return -1;
+    WCHAR wfull[1024];
+    DWORD flen = GetFullPathNameW(wpath, (DWORD)(sizeof(wfull) / sizeof(wfull[0])), wfull, NULL);
+    HMODULE h = NULL;
+    if (flen > 0u && flen < (DWORD)(sizeof(wfull) / sizeof(wfull[0]))) {
+        /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x0100) | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000) */
+        h = LoadLibraryExW(wfull, NULL, 0x00000100u | 0x00001000u);
+        if (!h && GetLastError() == ERROR_INVALID_PARAMETER) {
+            h = LoadLibraryExW(wfull, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+    } else {
+        h = LoadLibraryExW(wpath, NULL, 0u);
+    }
     if (!h) return -1;
     FARPROC sym = GetProcAddress(h, QMX_PLUGIN_ENTRY_SYMBOL);
     if (!sym) {
@@ -258,15 +347,18 @@ int qmx_plugin_load_shared(const char *path) {
     }
     QmxPluginEntryFn entry = NULL;
     memcpy(&entry, &sym, sizeof(entry));
-    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION_1_1);
+    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION_1_2);
+    if (!desc) desc = entry(QMX_PLUGIN_ABI_VERSION_1_1);
     if (!desc) desc = entry(QMX_PLUGIN_ABI_VERSION);
     if (!desc || qmx_plugin_register(desc) != 0) {
         FreeLibrary(h);
         return -1;
     }
     g_qmx_plg_shared[g_qmx_plg_shared_cnt].handle = h;
-    strncpy(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name, desc->name, 63u);
-    g_qmx_plg_shared[g_qmx_plg_shared_cnt].name[63] = '\0';
+    g_qmx_plg_shared[g_qmx_plg_shared_cnt].desc = desc;
+    strncpy(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name, desc->name,
+            sizeof(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name) - 1u);
+    g_qmx_plg_shared[g_qmx_plg_shared_cnt].name[sizeof(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name) - 1u] = '\0';
     g_qmx_plg_shared_cnt++;
     return 0;
 #else
@@ -279,15 +371,18 @@ int qmx_plugin_load_shared(const char *path) {
     }
     QmxPluginEntryFn entry = NULL;
     memcpy(&entry, &sym, sizeof(entry));
-    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION_1_1);
+    const QmxPluginDesc *desc = entry(QMX_PLUGIN_ABI_VERSION_1_2);
+    if (!desc) desc = entry(QMX_PLUGIN_ABI_VERSION_1_1);
     if (!desc) desc = entry(QMX_PLUGIN_ABI_VERSION);
     if (!desc || qmx_plugin_register(desc) != 0) {
         dlclose(h);
         return -1;
     }
     g_qmx_plg_shared[g_qmx_plg_shared_cnt].handle = h;
-    strncpy(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name, desc->name, 63u);
-    g_qmx_plg_shared[g_qmx_plg_shared_cnt].name[63] = '\0';
+    g_qmx_plg_shared[g_qmx_plg_shared_cnt].desc = desc;
+    strncpy(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name, desc->name,
+            sizeof(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name) - 1u);
+    g_qmx_plg_shared[g_qmx_plg_shared_cnt].name[sizeof(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name) - 1u] = '\0';
     g_qmx_plg_shared_cnt++;
     return 0;
 #endif
@@ -297,18 +392,24 @@ int qmx_plugin_load_dir(const char *dir_path) {
     if (!dir_path || dir_path[0] == '\0') return -1;
     int loaded = 0;
 #if defined(_WIN32)
-    char pattern[512];
-    snprintf(pattern, sizeof(pattern), "%s\\*.dll", dir_path);
-    WIN32_FIND_DATAA ffd;
-    HANDLE hf = FindFirstFileA(pattern, &ffd);
+    char pattern[1024];
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.dll", dir_path);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) return -1;
+    WCHAR wpat[1024];
+    if (qmx_plg_utf8_to_wide(pattern, wpat, (int)(sizeof(wpat) / sizeof(wpat[0]))) != 0) return -1;
+    WIN32_FIND_DATAW ffd;
+    HANDLE hf = FindFirstFileW(wpat, &ffd);
     if (hf == INVALID_HANDLE_VALUE) return -1;
     do {
         if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            char full[512];
-            snprintf(full, sizeof(full), "%s\\%s", dir_path, ffd.cFileName);
-            if (qmx_plugin_load_shared(full) == 0) loaded++;
+            char fname_u8[512];
+            if (qmx_plg_wide_to_utf8(ffd.cFileName, fname_u8, (int)sizeof(fname_u8)) == 0) {
+                char full[1024];
+                int fn = snprintf(full, sizeof(full), "%s\\%s", dir_path, fname_u8);
+                if (fn > 0 && (size_t)fn < sizeof(full) && qmx_plugin_load_shared(full) == 0) loaded++;
+            }
         }
-    } while (FindNextFileA(hf, &ffd));
+    } while (FindNextFileW(hf, &ffd));
     FindClose(hf);
     return loaded;
 #else
@@ -325,9 +426,9 @@ int qmx_plugin_load_dir(const char *dir_path) {
     while ((de = readdir(dp)) != NULL) {
         size_t nlen = strlen(de->d_name);
         if (nlen > ext_len && strcmp(de->d_name + nlen - ext_len, ext) == 0) {
-            char full[512];
-            snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
-            if (qmx_plugin_load_shared(full) == 0) loaded++;
+            char full[1024];
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn > 0 && (size_t)fn < sizeof(full) && qmx_plugin_load_shared(full) == 0) loaded++;
         }
     }
     closedir(dp);
@@ -338,7 +439,13 @@ int qmx_plugin_load_dir(const char *dir_path) {
 void qmx_plugin_unload_all_shared(void) {
     while (g_qmx_plg_shared_cnt > 0) {
         g_qmx_plg_shared_cnt--;
-        qmx_plugin_unregister(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name);
+        const QmxPluginDesc *d = g_qmx_plg_shared[g_qmx_plg_shared_cnt].desc;
+        if (d && d->name) {
+            qmx_plugin_unregister(d->name);
+        } else {
+            qmx_plugin_unregister(g_qmx_plg_shared[g_qmx_plg_shared_cnt].name);
+        }
+        g_qmx_plg_shared[g_qmx_plg_shared_cnt].desc = NULL;
 #if defined(_WIN32)
         if (g_qmx_plg_shared[g_qmx_plg_shared_cnt].handle) {
             FreeLibrary(g_qmx_plg_shared[g_qmx_plg_shared_cnt].handle);

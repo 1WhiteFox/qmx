@@ -29,6 +29,10 @@ extern "C" {
 #define QMX_PROF_F_PLUGIN_DIR    (1u << 19)
 #define QMX_PROF_F_ACCEL         (1u << 20)
 #define QMX_PROF_F_ACCEL_OPTS    (1u << 21)
+#define QMX_PROF_F_BURST         (1u << 22)
+#define QMX_PROF_F_BURST_CHUNK   (1u << 23)
+#define QMX_PROF_F_SPLIT_PCT     (1u << 24)
+#define QMX_PROF_F_DEVICES       (1u << 25)
 
 typedef struct {
     uint32_t   mask;
@@ -36,8 +40,9 @@ typedef struct {
     char       tokenizer[256];
     char       plugin[256];
     char       plugin_dir[256];
-    char       accel[64];
-    char       accel_opts[256];
+    char            accel[64];
+    char            accel_opts[256];
+    QmxBurstCliOpts burst;
     QmxBackend backend;
     QmxKvType  kv_type;
     int        threads;

@@ -217,18 +217,48 @@ static void verify_backend_ops(QmxBackend backend, const QmxBackendOps *ops, con
             check_near(ops->name, f_got[i], f_ref[i], 1e-3f);
         }
         if (ops->dot_f32_f16) {
-            float df16_ref = qmx_dot_f32_f16_scalar(w_norm, h_ref, cols);
-            float df16_got = ops->dot_f32_f16(w_norm, h_ref, cols);
-            check_near(ops->name, df16_got, df16_ref, 1e-3f);
+            static const uint32_t edge_lens[] = { 0u, 1u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 45u };
+            for (size_t li = 0; li < sizeof(edge_lens) / sizeof(edge_lens[0]); li++) {
+                uint32_t len = edge_lens[li];
+                float *ea = (len > 0u) ? (float *)malloc(len * sizeof(float)) : NULL;
+                uint16_t *eb = (len > 0u) ? (uint16_t *)malloc(len * sizeof(uint16_t)) : NULL;
+                if (len > 0u) {
+                    memcpy(ea, w_norm, len * sizeof(float));
+                    memcpy(eb, h_ref, len * sizeof(uint16_t));
+                }
+                float df16_ref = qmx_dot_f32_f16_scalar(ea, eb, len);
+                float df16_got = ops->dot_f32_f16(ea, eb, len);
+                check_near(ops->name, df16_got, df16_ref, 1e-3f);
+                free(ea);
+                free(eb);
+            }
         }
         if (ops->saxpy_f32_f16) {
-            float sy_ref[45], sy_got[45];
-            memcpy(sy_ref, w_norm, cols * sizeof(float));
-            memcpy(sy_got, w_norm, cols * sizeof(float));
-            qmx_saxpy_f32_f16_scalar(sy_ref, 0.375f, h_ref, cols);
-            ops->saxpy_f32_f16(sy_got, 0.375f, h_ref, cols);
-            for (uint32_t i = 0; i < cols; i++) {
-                check_near(ops->name, sy_got[i], sy_ref[i], 1e-3f);
+            static const uint32_t edge_lens[] = { 0u, 1u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 45u };
+            for (size_t li = 0; li < sizeof(edge_lens) / sizeof(edge_lens[0]); li++) {
+                uint32_t len = edge_lens[li];
+                float *sy_ref = (len > 0u) ? (float *)malloc((len + 1u) * sizeof(float)) : NULL;
+                float *sy_got = (len > 0u) ? (float *)malloc((len + 1u) * sizeof(float)) : NULL;
+                uint16_t *ex = (len > 0u) ? (uint16_t *)malloc(len * sizeof(uint16_t)) : NULL;
+                if (len > 0u) {
+                    memcpy(sy_ref, w_norm, len * sizeof(float));
+                    memcpy(sy_got, w_norm, len * sizeof(float));
+                    sy_ref[len] = 12345.0f;
+                    sy_got[len] = 12345.0f;
+                    memcpy(ex, h_ref, len * sizeof(uint16_t));
+                }
+                qmx_saxpy_f32_f16_scalar(sy_ref, 0.375f, ex, len);
+                ops->saxpy_f32_f16(sy_got, 0.375f, ex, len);
+                for (uint32_t i = 0; i < len; i++) {
+                    check_near(ops->name, sy_got[i], sy_ref[i], 1e-3f);
+                }
+                if (len > 0u && sy_got[len] != 12345.0f) {
+                    fprintf(stderr, "[FAIL] %s saxpy_f32_f16 wrote past end len=%u\n", ops->name, len);
+                    g_failures++;
+                }
+                free(sy_ref);
+                free(sy_got);
+                free(ex);
             }
         }
     }

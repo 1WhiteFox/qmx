@@ -1,0 +1,2448 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QMX Runtime — Локальный диалог</title>
+<style>
+:root{
+  color-scheme:light;
+  --font-sans:'Segoe UI Variable Text','Segoe UI','Inter',-apple-system,BlinkMacSystemFont,Roboto,'Helvetica Neue',sans-serif;
+  --font-mono:'JetBrains Mono','Cascadia Code',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --bg:#FAF9F6;
+  --sidebar:#F4F3EE;
+  --surface:#FFFFFF;
+  --surface-soft:rgba(255,255,255,0.72);
+  --hover:#EAE7DF;
+  --active:#E5E2D9;
+  --bubble:#E8E6DF;
+  --border:#E6E3DA;
+  --border-strong:#D4D0C5;
+  --fg:#1C1917;
+  --prose:#292524;
+  --muted:#78716C;
+  --muted2:#A8A29E;
+  --btn-bg:#1C1917;
+  --btn-fg:#FAF9F6;
+  --btn-hover:#44403C;
+  --code-bg:#F3F1EB;
+  --think-bg:#F4F3EE;
+  --think-border:#DDD9CE;
+  --ok:#15803D;
+  --err:#B91C1C;
+  --shadow:0 1px 2px rgba(28,25,23,0.04),0 6px 20px rgba(28,25,23,0.03);
+}
+html.dark{
+  color-scheme:dark;
+  --bg:#0E0E10;
+  --sidebar:#161618;
+  --surface:#18181B;
+  --surface-soft:rgba(24,24,27,0.72);
+  --hover:#232327;
+  --active:#27272C;
+  --bubble:#242428;
+  --border:#26262B;
+  --border-strong:#3A3A42;
+  --fg:#F4F4F5;
+  --prose:#E4E4E7;
+  --muted:#A1A1AA;
+  --muted2:#71717A;
+  --btn-bg:#F4F4F5;
+  --btn-fg:#0E0E10;
+  --btn-hover:#D4D4D8;
+  --code-bg:#1C1C20;
+  --think-bg:#161619;
+  --think-border:#2B2B31;
+  --ok:#4ADE80;
+  --err:#F87171;
+  --shadow:0 2px 10px rgba(0,0,0,0.35);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{
+  background:var(--bg);
+  color:var(--fg);
+  font-family:var(--font-sans);
+  font-size:15px;
+  line-height:1.6;
+  font-feature-settings:"cv02","cv03","cv04","cv11";
+  -webkit-font-smoothing:antialiased;
+  display:flex;
+  overflow:hidden;
+}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(120,113,108,0.24);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:rgba(120,113,108,0.42)}
+button,input,textarea,select{font-family:inherit;color:inherit}
+
+/* Hide native browser spin buttons */
+input[type=number]::-webkit-outer-spin-button,
+input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+input[type=number]{-moz-appearance:textfield;appearance:textfield}
+
+/* Minimal animated stepper controls (zero libs, no layout shift) */
+.step-pill{
+  display:inline-flex;align-items:center;gap:5px;
+  background:var(--bg);border:1px solid var(--border);border-radius:10px;
+  padding:0 5px 0 10px;height:30px;
+  transition:border-color .15s,background .15s;
+}
+.step-pill:hover,.step-pill:focus-within{border-color:var(--border-strong);background:var(--surface)}
+.step-pill .lbl{font-size:11.5px;color:var(--muted);user-select:none}
+.step-pill input[type=number]{
+  border:none;background:transparent;outline:none;
+  font:500 12.5px var(--font-mono);color:var(--fg);text-align:right;padding:0;
+}
+.step-pill.w-temp input{width:34px}
+.step-pill.w-max input{width:38px}
+
+.step-box{
+  display:flex;align-items:center;
+  background:var(--bg);border:1px solid var(--border);border-radius:10px;
+  padding:0 5px 0 11px;transition:border-color .15s,background .15s;
+}
+.step-box:hover,.step-box:focus-within{border-color:var(--border-strong);background:var(--surface)}
+.step-box input[type=number]{
+  flex:1;min-width:0;border:none;background:transparent;outline:none;
+  padding:8px 4px 8px 0;font:500 13px var(--font-mono);color:var(--fg);
+}
+.step-arrows{
+  display:flex;flex-direction:column;justify-content:center;gap:1px;
+  width:18px;flex-shrink:0;
+  opacity:0;transform:translateX(3px) scale(0.9);pointer-events:none;
+  transition:opacity .16s ease,transform .16s ease;
+}
+.step-pill:hover .step-arrows,.step-pill:focus-within .step-arrows,
+.step-box:hover .step-arrows,.step-box:focus-within .step-arrows{
+  opacity:1;transform:translateX(0) scale(1);pointer-events:auto;
+}
+@media (hover:none){
+  .step-arrows{opacity:.75;transform:none;pointer-events:auto}
+}
+.step-btn{
+  width:18px;height:11px;border:none;background:transparent;border-radius:4px;
+  color:var(--muted);cursor:pointer;padding:0;
+  display:inline-flex;align-items:center;justify-content:center;
+  transition:background .12s,color .12s,transform .1s;
+}
+.step-btn:hover{background:var(--hover);color:var(--fg)}
+.step-btn:active{transform:scale(0.84)}
+
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.28);backdrop-filter:blur(1px);z-index:30;display:none}
+.backdrop.show{display:block}
+
+/* Sidebar */
+aside{
+  width:272px;flex-shrink:0;
+  background:var(--sidebar);
+  border-right:1px solid var(--border);
+  display:flex;flex-direction:column;
+  transition:transform .2s ease;
+  z-index:40;
+}
+aside.collapsed{display:none}
+.sb-top{height:56px;padding:0 12px;display:flex;align-items:center;gap:6px;flex-shrink:0}
+.new-chat-btn{
+  flex:1;display:flex;align-items:center;gap:10px;
+  background:transparent;border:none;border-radius:12px;
+  padding:8px 10px;font-size:14px;font-weight:500;cursor:pointer;text-align:left;
+  color:var(--fg);transition:background .15s;
+}
+.new-chat-btn:hover{background:var(--hover)}
+.plus-box{
+  width:22px;height:22px;border-radius:7px;
+  background:var(--btn-bg);color:var(--btn-fg);
+  display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;
+}
+.icon-btn{
+  width:34px;height:34px;border-radius:10px;border:none;background:transparent;
+  color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
+  transition:background .15s,color .15s;flex-shrink:0;
+}
+.icon-btn:hover{background:var(--hover);color:var(--fg)}
+.sb-search{padding:0 12px 10px;flex-shrink:0;position:relative}
+.sb-search svg{position:absolute;left:23px;top:50%;transform:translateY(-65%);color:var(--muted2);pointer-events:none}
+.sb-search input{
+  width:100%;background:var(--surface-soft);border:1px solid var(--border);
+  border-radius:11px;padding:7px 10px 7px 31px;font-size:12.5px;outline:none;
+  color:var(--fg);transition:border-color .15s;
+}
+.sb-search input::placeholder{color:var(--muted2)}
+.sb-search input:focus{border-color:var(--border-strong);background:var(--surface)}
+
+.chat-list{flex:1;overflow-y:auto;padding:4px 8px 12px}
+.chat-group-lbl{padding:10px 10px 4px;font-size:11px;font-weight:500;color:var(--muted2);user-select:none}
+.chat-item{
+  display:flex;align-items:center;border-radius:11px;margin-bottom:2px;
+  color:var(--muted);transition:background .12s,color .12s;
+}
+.chat-item:hover{background:var(--hover);color:var(--fg)}
+.chat-item.active{background:var(--active);color:var(--fg)}
+.chat-item-btn{
+  flex:1;min-width:0;border:none;background:transparent;text-align:left;
+  padding:8px 10px;font-size:13px;cursor:pointer;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.chat-item.active .chat-item-btn{font-weight:500}
+.chat-del-btn{
+  opacity:0;border:none;background:transparent;color:var(--muted2);
+  padding:6px;margin-right:4px;border-radius:8px;cursor:pointer;display:inline-flex;
+  transition:opacity .12s,color .12s;
+}
+.chat-item:hover .chat-del-btn,.chat-del-btn:focus{opacity:1}
+.chat-del-btn:hover{color:var(--err)}
+.chat-del-confirm{display:flex;align-items:center;gap:4px;padding-right:6px;flex-shrink:0}
+.del-yes{border:none;background:var(--err);color:#fff;font-size:11px;font-weight:500;padding:3px 7px;border-radius:6px;cursor:pointer}
+.del-no{border:none;background:transparent;color:var(--muted);font-size:11px;padding:3px 5px;border-radius:6px;cursor:pointer}
+.sb-empty{text-align:center;padding:28px 12px;font-size:12.5px;color:var(--muted2)}
+
+.sb-cache{
+  padding:7px 12px 7px 16px;border-top:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0;
+}
+.sb-cache-info{
+  font:11px var(--font-mono);color:var(--muted);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;
+}
+.sb-cache-btn{
+  border:1px solid var(--border);background:transparent;color:var(--muted);
+  font-size:11px;font-weight:500;padding:3px 8px;border-radius:7px;cursor:pointer;
+  flex-shrink:0;transition:background .12s,color .12s,border-color .12s;
+}
+.sb-cache-btn:hover:not(:disabled){background:var(--hover);color:var(--err);border-color:var(--border-strong)}
+.sb-cache-btn.confirm{background:var(--err);color:#fff;border-color:var(--err)}
+.sb-cache-btn:disabled{opacity:.35;cursor:not-allowed}
+.sb-foot{
+  padding:10px 12px 10px 16px;border-top:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0;
+}
+.sb-meta{min-width:0;flex:1}
+.sb-title{font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-sub{font:11px var(--font-mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.sb-foot-btns{display:flex;align-items:center;gap:2px;flex-shrink:0}
+
+/* Main area */
+main{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;position:relative;background:var(--bg)}
+header{
+  height:56px;padding:0 16px;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  flex-shrink:0;z-index:25;
+}
+.hdr-left,.hdr-right{display:flex;align-items:center;gap:8px;min-width:0}
+.hdr-left{flex:0 1 auto;min-width:0}
+.hdr-right{flex:1 1 auto;justify-content:flex-end;min-width:0;overflow:hidden}
+
+/* Model picker in header */
+.model-wrap{position:relative;min-width:0;flex:0 1 auto}
+.model-btn{
+  display:inline-flex;align-items:center;gap:7px;min-width:0;max-width:100%;
+  background:transparent;border:1px solid transparent;border-radius:10px;
+  padding:6px 10px;cursor:pointer;transition:background .15s,border-color .15s;
+}
+.model-btn:hover{background:var(--hover)}
+.model-name{font-size:14px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
+.model-ver{font:11.5px var(--font-mono);color:var(--muted2);flex-shrink:0}
+.model-menu{
+  position:absolute;left:0;top:calc(100% + 6px);width:290px;
+  background:var(--surface);border:1px solid var(--border-strong);
+  border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,0.12);
+  padding:6px;display:none;z-index:50;
+}
+.model-menu.open{display:block}
+.model-menu-hdr{padding:5px 10px 6px;font:11px var(--font-mono);text-transform:uppercase;letter-spacing:0.05em;color:var(--muted2)}
+.model-opt{
+  width:100%;border:none;background:transparent;border-radius:9px;
+  padding:8px 10px;text-align:left;cursor:pointer;font-size:13px;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  color:var(--fg);transition:background .12s;
+}
+.model-opt:hover{background:var(--hover)}
+.model-opt.active{background:var(--active);font-weight:500}
+.model-opt span.mn{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.seg{
+  display:inline-flex;background:var(--sidebar);border:1px solid var(--border);
+  border-radius:10px;padding:2px;gap:2px;flex-shrink:0;
+}
+.seg-btn{
+  border:none;background:transparent;color:var(--muted);
+  font-size:12.5px;font-weight:500;padding:5px 11px;border-radius:8px;cursor:pointer;
+  transition:background .15s,color .15s,box-shadow .15s;white-space:nowrap;
+}
+.seg-btn.active{background:var(--surface);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,0.06)}
+.hdr-stats{font:11.5px var(--font-mono);color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+
+.pane{display:none;flex:1;min-height:0;flex-direction:column;position:relative}
+.pane.active{display:flex}
+
+/* Chat feed */
+.feed{flex:1;overflow-y:auto;padding:8px 20px 220px;scroll-behavior:smooth}
+.col{max-width:720px;margin:0 auto;width:100%}
+
+.empty-state{min-height:56vh;display:flex;flex-direction:column;justify-content:center;animation:fadeUp .2s ease-out}
+.empty-kicker{font:11px var(--font-mono);text-transform:uppercase;letter-spacing:0.08em;color:var(--muted2);margin:0 0 8px}
+.empty-title{font-size:28px;font-weight:500;letter-spacing:-0.025em;margin:0 0 26px;color:var(--fg)}
+.sugg-list{display:flex;flex-direction:column;gap:8px}
+.sugg-btn{
+  width:100%;text-align:left;padding:12px 16px;border-radius:13px;
+  border:1px solid var(--border);background:var(--surface-soft);
+  color:var(--prose);font-size:14px;cursor:pointer;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  transition:background .15s,border-color .15s;
+}
+.sugg-btn:hover{background:var(--surface);border-color:var(--border-strong)}
+.sugg-btn svg{color:var(--muted2);flex-shrink:0;transition:transform .15s,color .15s}
+.sugg-btn:hover svg{color:var(--fg);transform:translateX(2px)}
+
+.msgs{display:flex;flex-direction:column;gap:26px;padding-top:10px}
+.msg-user-row{display:flex;justify-content:flex-end;animation:fadeUp .18s ease-out}
+.msg-user{
+  max-width:82%;background:var(--bubble);color:var(--fg);
+  padding:11px 16px;border-radius:18px;font-size:15px;line-height:1.6;
+  white-space:pre-wrap;word-break:break-word;
+}
+.msg-asst{display:flex;flex-direction:column;gap:8px;animation:fadeUp .18s ease-out}
+
+/* Think block */
+details.think{
+  background:var(--think-bg);border:1px solid var(--think-border);
+  border-radius:12px;padding:8px 12px;color:var(--muted);
+}
+details.think summary{
+  cursor:pointer;user-select:none;font-size:12.5px;font-weight:500;
+  color:var(--muted);list-style:none;display:flex;align-items:center;gap:6px;outline:none;
+}
+details.think summary::-webkit-details-marker{display:none}
+details.think summary::before{content:"▸";font-size:11px;display:inline-block;transition:transform .15s}
+details.think[open] summary::before{transform:rotate(90deg)}
+details.think.live summary{color:var(--fg)}
+.think-body{
+  margin-top:8px;padding-top:8px;border-top:1px solid var(--border);
+  font-size:13px;line-height:1.58;color:var(--muted);
+  white-space:pre-wrap;word-break:break-word;max-height:280px;overflow-y:auto;
+}
+
+/* Crisp prose typography */
+.prose{font-size:15.5px;line-height:1.72;color:var(--prose);word-break:break-word;font-weight:400}
+.prose p{margin:0 0 0.85rem}
+.prose p:last-child{margin-bottom:0}
+.prose strong,.prose b{font-weight:600;color:var(--fg)}
+.prose h1,.prose h2,.prose h3,.prose h4{
+  color:var(--fg);font-weight:600;letter-spacing:-0.015em;line-height:1.35;margin:1.35rem 0 0.5rem;
+}
+.prose h1 strong,.prose h2 strong,.prose h3 strong,.prose h4 strong,
+.prose h1 b,.prose h2 b,.prose h3 b,.prose h4 b{font-weight:inherit}
+.prose h1:first-child,.prose h2:first-child,.prose h3:first-child{margin-top:0}
+.prose h1{font-size:1.22rem}.prose h2{font-size:1.1rem}.prose h3{font-size:1rem}.prose h4{font-size:0.95rem;color:var(--muted)}
+.prose ul,.prose ol{margin:0 0 0.9rem;padding-left:1.5rem}
+.prose li{margin-bottom:0.35rem}
+.prose hr{border:none;border-top:1px solid var(--border);margin:1.1rem 0}
+.prose blockquote{margin:0.9rem 0;padding-left:14px;border-left:2px solid var(--border-strong);color:var(--muted)}
+.md-table-wrap{margin:0.9rem 0;overflow-x:auto;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+.prose table{width:100%;border-collapse:collapse;font-size:14px;line-height:1.5;font-variant-numeric:tabular-nums}
+.prose th,.prose td{padding:8px 12px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+.prose th{background:var(--code-bg);color:var(--fg);font-weight:600;border-bottom:1px solid var(--border-strong);white-space:nowrap}
+.prose tbody tr:last-child td{border-bottom:none}
+.prose tbody tr:hover{background:var(--hover)}
+.prose code:not(pre code){
+  font-family:var(--font-mono);font-size:0.84em;
+  background:var(--code-bg);border:1px solid var(--border);
+  padding:0.12em 0.38em;border-radius:6px;color:var(--fg);
+}
+.code-card{
+  margin:0.9rem 0;border-radius:12px;border:1px solid var(--border);
+  background:var(--code-bg);overflow:hidden;
+}
+.code-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:6px 12px;border-bottom:1px solid var(--border);
+  font:11.5px var(--font-mono);color:var(--muted);
+}
+.code-copy{
+  border:none;background:transparent;color:var(--muted);
+  font:11.5px var(--font-sans);cursor:pointer;padding:2px 6px;border-radius:6px;
+}
+.code-copy:hover{background:var(--hover);color:var(--fg)}
+.code-card pre{margin:0;padding:12px 14px;overflow-x:auto;font:13px/1.6 var(--font-mono);color:var(--fg)}
+
+.msg-actions{display:flex;align-items:center;gap:4px;opacity:0;transition:opacity .15s;margin-top:2px}
+.msg-asst:hover .msg-actions,.msg-actions:focus-within{opacity:1}
+.act-btn{
+  border:none;background:transparent;color:var(--muted);
+  font-size:12px;padding:4px 8px;border-radius:8px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:5px;transition:background .12s,color .12s;
+}
+.act-btn:hover{background:var(--hover);color:var(--fg)}
+
+.cursor{
+  display:inline-block;width:2px;height:1.05em;vertical-align:-0.15em;margin-left:2px;
+  border-radius:1px;background:var(--fg);animation:blink .85s ease-in-out infinite;
+}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.15}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+
+/* Scroll to bottom button (sits cleanly above composer, never over bottom lines) */
+.scroll-btn{
+  position:absolute;bottom:114px;left:50%;transform:translateX(-50%);
+  width:32px;height:32px;border-radius:999px;
+  border:1px solid var(--border-strong);background:var(--surface);color:var(--muted);
+  box-shadow:var(--shadow);cursor:pointer;display:none;align-items:center;justify-content:center;z-index:20;
+  transition:opacity .15s,color .15s;
+}
+.scroll-btn.show{display:inline-flex}
+.scroll-btn:hover{color:var(--fg)}
+
+/* Bottom composer */
+.composer-wrap{
+  position:absolute;left:0;right:0;bottom:0;
+  padding:22px 20px 18px;
+  background:linear-gradient(to top,var(--bg) 68%,transparent);
+  pointer-events:none;
+}
+.composer{
+  max-width:720px;margin:0 auto;pointer-events:auto;
+  background:var(--surface);border:1px solid var(--border-strong);
+  border-radius:18px;box-shadow:var(--shadow);
+  display:flex;flex-direction:column;transition:border-color .15s;
+}
+.composer:focus-within{border-color:var(--muted)}
+.composer textarea{
+  width:100%;border:none;background:transparent;resize:none;outline:none;
+  padding:14px 16px 6px;font-size:15px;line-height:1.55;max-height:190px;min-height:46px;
+}
+.composer textarea::placeholder{color:var(--muted2)}
+.comp-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:6px 10px 10px 14px;flex-wrap:wrap;
+}
+.comp-opts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.pill-check{
+  display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;
+  background:var(--bg);border:1px solid var(--border);border-radius:10px;
+  padding:0 10px;height:30px;font-size:12px;color:var(--muted);transition:border-color .15s,color .15s;
+}
+.pill-check:hover{border-color:var(--border-strong);color:var(--fg)}
+.pill-check input{margin:0;accent-color:var(--fg);cursor:pointer}
+
+.comp-right{display:flex;align-items:center;gap:10px;margin-left:auto}
+.tps-lbl{font:11.5px var(--font-mono);color:var(--muted)}
+.send-btn{
+  width:34px;height:34px;border-radius:10px;border:none;
+  background:var(--btn-bg);color:var(--btn-fg);
+  display:inline-flex;align-items:center;justify-content:center;
+  cursor:pointer;transition:background .15s,opacity .15s;
+}
+.send-btn:hover:not(:disabled){background:var(--btn-hover)}
+.send-btn:disabled{opacity:.25;cursor:not-allowed}
+
+/* Settings & Diagnostics panes */
+.panel-scroll{flex:1;overflow-y:auto;padding:18px 20px 44px}
+.card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:16px;padding:18px 20px;box-shadow:var(--shadow);margin-bottom:14px;
+}
+.card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.card-title{font-size:15.5px;font-weight:600;letter-spacing:-0.015em;margin:0}
+.card-sub{font-size:13px;color:var(--muted);margin:4px 0 0}
+.btn-primary{
+  border:none;background:var(--btn-bg);color:var(--btn-fg);
+  padding:8px 16px;border-radius:10px;font-size:13px;font-weight:500;cursor:pointer;
+}
+.btn-primary:hover:not(:disabled){background:var(--btn-hover)}
+.btn-primary:disabled{opacity:.4;cursor:not-allowed}
+.btn-sec{
+  border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);
+  padding:8px 14px;border-radius:10px;font-size:13px;font-weight:500;cursor:pointer;
+}
+.btn-sec:hover:not(:disabled){background:var(--hover)}
+.btn-sec:disabled{opacity:.4;cursor:not-allowed}
+
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-top:16px}
+.field{display:flex;flex-direction:column;gap:5px}
+.field label{font-size:12px;font-weight:500;color:var(--muted)}
+.field select,.field textarea{
+  background:var(--bg);border:1px solid var(--border);border-radius:10px;
+  padding:8px 11px;font-size:13.5px;color:var(--fg);outline:none;transition:border-color .15s;
+}
+.field select{font-family:var(--font-mono);font-size:13px}
+.field select:focus,.field textarea:focus{border-color:var(--border-strong);background:var(--surface)}
+.field-note{font-size:12px;color:var(--muted);margin-top:12px}
+
+.diag-status{margin-top:12px;font-size:13.5px;color:var(--muted)}
+.diag-status .ok{color:var(--ok);font-weight:600}
+.diag-status .err{color:var(--err);font-weight:600}
+.diag-status .warn{color:#b45309;font-weight:600}
+.diag-prog-wrap{margin-top:12px}
+.diag-prog-bar{height:8px;border-radius:999px;background:var(--sidebar);border:1px solid var(--border);overflow:hidden}
+.diag-prog-fill{height:100%;width:0%;background:var(--accent, #2563eb);border-radius:999px;transition:width .16s ease-out}
+.diag-prog-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px;font:12px var(--font-mono);color:var(--muted)}
+.diag-warn{margin-top:12px;padding:10px 13px;border-radius:10px;border:1px solid rgba(217,119,6,0.45);background:rgba(245,158,11,0.10);color:var(--fg);font-size:13px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:14px}
+.metric{background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:11px 13px}
+.metric .k{font:11px var(--font-mono);text-transform:uppercase;letter-spacing:0.04em;color:var(--muted)}
+.metric .v{font:600 17px/1.35 var(--font-mono);color:var(--fg);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.metric .sub{font:11.5px/1.4 var(--font-mono);color:var(--muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.diag-rounds{margin-top:14px;border:1px solid var(--border);border-radius:12px;overflow-x:auto;background:var(--bg)}
+.diag-rounds table{width:100%;border-collapse:collapse;font:12px/1.45 var(--font-mono)}
+.diag-rounds th,.diag-rounds td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--border);white-space:nowrap}
+.diag-rounds th{font-size:11px;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted);background:var(--sidebar)}
+.diag-rounds tr:last-child td{border-bottom:none}
+.diag-rounds tr.warmup-row td{color:var(--muted);font-style:italic}
+.diag-rounds .tag-ok{color:var(--ok);font-weight:600}
+.diag-rounds .tag-warn{color:#b45309;font-weight:600}
+.diag-rounds .tag-err{color:var(--err);font-weight:600}
+.report-pre{
+  margin:10px 0 0;padding:13px 15px;border-radius:12px;
+  border:1px solid var(--border);background:var(--code-bg);
+  font:12.5px/1.55 var(--font-mono);color:var(--fg);overflow-x:auto;white-space:pre-wrap;
+}
+
+/* First-run onboarding modal */
+.modal-wrap{
+  position:fixed;inset:0;z-index:55;display:none;
+  align-items:center;justify-content:center;padding:16px;
+  background:rgba(28,25,23,0.34);backdrop-filter:blur(2px);
+}
+.modal-wrap.show{display:flex}
+.modal{
+  width:100%;max-width:460px;background:var(--surface);
+  border:1px solid var(--border-strong);border-radius:18px;
+  padding:22px 24px;box-shadow:0 18px 48px rgba(0,0,0,0.16);
+  animation:fadeUp .18s ease-out;
+}
+.modal-kicker{font:11px var(--font-mono);text-transform:uppercase;letter-spacing:0.08em;color:var(--muted2);margin:0 0 6px}
+.modal h2{font-size:19px;font-weight:600;letter-spacing:-0.02em;margin:0 0 14px}
+.guide-steps{display:flex;flex-direction:column;gap:12px;margin:0 0 20px}
+.guide-step{display:flex;gap:11px;align-items:flex-start}
+.guide-num{
+  width:22px;height:22px;border-radius:7px;background:var(--sidebar);
+  border:1px solid var(--border);font:600 11.5px var(--font-mono);
+  display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:1px;
+}
+.guide-step b{display:block;font-size:13.5px;font-weight:600;margin-bottom:2px}
+.guide-step p{margin:0;font-size:13px;line-height:1.5;color:var(--muted)}
+.modal-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+
+.toast{
+  position:fixed;top:16px;right:16px;z-index:60;pointer-events:none;
+  background:var(--btn-bg);color:var(--btn-fg);
+  font-size:12.5px;font-weight:500;padding:8px 14px;border-radius:10px;
+  opacity:0;transform:translateY(4px);transition:opacity .18s,transform .18s;
+}
+.toast.show{opacity:1;transform:none}
+
+.mobile-only{display:none}
+@media (max-width:1366px){
+  .model-name{max-width:200px}
+  .seg-btn{padding:5px 9px}
+}
+@media (max-width:1180px){
+  .hdr-stats{display:none}
+}
+@media (max-width:960px){
+  aside{position:fixed;top:0;bottom:0;left:0;transform:translateX(-100%)}
+  aside.open-mob{transform:translateX(0);display:flex}
+  .mobile-only{display:inline-flex}
+  .hdr-stats{display:none}
+  .msg-actions{opacity:1}
+}
+</style>
+</head>
+<body>
+<div class="backdrop" id="backdrop"></div>
+
+<aside id="sidebar">
+  <div class="sb-top">
+    <button class="new-chat-btn" id="newChatBtn" type="button">
+      <span class="plus-box">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </span>
+      <span>Новый диалог</span>
+    </button>
+    <button class="icon-btn" id="closeSbBtn" title="Скрыть панель" type="button">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+    </button>
+  </div>
+
+  <div class="sb-search">
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+    <input id="searchInput" type="text" placeholder="Поиск по беседам..." autocomplete="off">
+  </div>
+
+  <nav class="chat-list" id="chatList"></nav>
+
+  <div class="sb-cache">
+    <span class="sb-cache-info" id="cacheInfo">Кэш: 0 Б</span>
+    <button class="sb-cache-btn" id="clearCacheBtn" type="button" title="Очистить историю всех чатов в браузере">Очистить</button>
+  </div>
+
+  <div class="sb-foot">
+    <div class="sb-meta">
+      <div class="sb-title">Local User</div>
+      <div class="sb-sub" id="sbHw">Подключение...</div>
+    </div>
+    <div class="sb-foot-btns">
+      <button class="icon-btn" id="helpBtn" title="Краткая памятка" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </button>
+      <button class="icon-btn" id="themeBtn" title="Переключить тему" type="button">
+        <svg id="iconMoon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <svg id="iconSun" style="display:none" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+    </div>
+  </div>
+</aside>
+
+<main>
+  <header>
+    <div class="hdr-left">
+      <button class="icon-btn" id="openSbBtn" title="Показать панель" style="display:none" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+      </button>
+      <button class="icon-btn mobile-only" id="openSbMobBtn" title="Меню" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+      </button>
+
+      <div class="model-wrap" id="modelWrap">
+        <button class="model-btn" id="modelPickerBtn" type="button" title="Выбрать модель .qmx">
+          <span class="model-name" id="hdrModel">QMX Runtime</span>
+          <span class="model-ver" id="hdrVer"></span>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted2);flex-shrink:0"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div class="model-menu" id="modelMenu">
+          <div class="model-menu-hdr">Модели в папке (.qmx)</div>
+          <div id="modelMenuList"></div>
+        </div>
+      </div>
+
+      <div class="seg" role="tablist">
+        <button class="seg-btn active" data-tab="chat" type="button">Чат</button>
+        <button class="seg-btn" data-tab="cfg" type="button">Настройки</button>
+        <button class="seg-btn" data-tab="diag" type="button">Тест железа</button>
+      </div>
+    </div>
+
+    <div class="hdr-right">
+      <span class="hdr-stats" id="hdrStats"></span>
+      <button class="icon-btn" id="exportBtn" title="Скопировать диалог в Markdown" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Chat tab -->
+  <section class="pane active" id="pane-chat">
+    <div class="feed" id="feed">
+      <div class="col" id="feedInner"></div>
+    </div>
+
+    <button class="scroll-btn" id="scrollBtn" title="Вниз" type="button">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="promptInput" rows="1" placeholder="Напишите сообщение..."></textarea>
+        <div class="comp-bar">
+          <div class="comp-opts">
+            <div class="step-pill w-temp" title="Temperature">
+              <span class="lbl">Temp</span>
+              <input id="optTemp" type="number" step="any" data-step="0.1" min="0" max="2" value="0.6">
+              <div class="step-arrows">
+                <button type="button" class="step-btn" data-for="optTemp" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                <button type="button" class="step-btn" data-for="optTemp" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+              </div>
+            </div>
+            <div class="step-pill w-max" title="Максимум токенов в ответе">
+              <span class="lbl">Max</span>
+              <input id="optMax" type="number" step="any" data-step="256" min="16" max="131072" value="4096">
+              <div class="step-arrows">
+                <button type="button" class="step-btn" data-for="optMax" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                <button type="button" class="step-btn" data-for="optMax" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+              </div>
+            </div>
+            <label class="pill-check" title="Строгий вывод валидного JSON">
+              <input id="optJson" type="checkbox">
+              <span>JSON</span>
+            </label>
+          </div>
+          <div class="comp-right">
+            <span class="tps-lbl" id="tpsLbl"></span>
+            <button class="send-btn" id="sendBtn" disabled title="Отправить" type="button">
+              <svg id="sendIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              <svg id="stopIcon" style="display:none" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Settings tab -->
+  <section class="pane" id="pane-cfg">
+    <div class="panel-scroll">
+      <div class="col">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Движок и принудительные параметры</h2>
+              <p class="card-sub">Переключает модель, бэкенд ISA, потоки, контекст и режим памяти на лету.</p>
+            </div>
+            <button class="btn-primary" id="cfgApplyBtn" type="button">Применить к движку</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="cfgModel">Модель (.qmx)</label>
+              <select id="cfgModel"></select>
+            </div>
+            <div class="field">
+              <label for="cfgBackend">Бэкенд ISA</label>
+              <select id="cfgBackend"></select>
+            </div>
+            <div class="field">
+              <label for="cfgThreads">Потоки</label>
+              <div class="step-box">
+                <input id="cfgThreads" type="number" min="0" max="64" step="any" data-step="1" value="0">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgThreads" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgThreads" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgCtx">Контекст (ctx)</label>
+              <div class="step-box">
+                <input id="cfgCtx" type="number" min="64" max="131072" step="any" data-step="512" value="4096">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgCtx" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgCtx" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgKv">Точность KV-кэша</label>
+              <select id="cfgKv">
+                <option value="fp16">FP16 (рекомендуется)</option>
+                <option value="fp32">FP32 (макс. точность)</option>
+                <option value="q8">INT8 / Q8 (мин. ОЗУ)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgStream">Режим памяти</label>
+              <select id="cfgStream">
+                <option value="0">RAM / mmap (быстрый)</option>
+                <option value="1">Disk Stream (низкое ОЗУ)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgMaxRam">Лимит RAM для Stream (МБ)</label>
+              <div class="step-box">
+                <input id="cfgMaxRam" type="number" min="0" max="65536" step="any" data-step="64" value="0">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgMaxRam" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgMaxRam" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgAccel">Ускоритель (GPU / QVX)</label>
+              <select id="cfgAccel">
+                <option value="">CPU (без GPU)</option>
+                <option value="auto">Auto (GPU → CPU)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgBurst">Burst-режим (QVX)</label>
+              <select id="cfgBurst">
+                <option value="off">Off (обычный)</option>
+                <option value="pipe">Pipe (конвейер prefill)</option>
+                <option value="split">Split (split-row LM-head / matmul)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgBurstChunk">Burst Chunk (токены, 0=авто)</label>
+              <div class="step-box">
+                <input id="cfgBurstChunk" type="number" min="0" max="64" step="any" data-step="2" value="0">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgBurstChunk" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgBurstChunk" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgSplitPct">Split % (доля 1-го GPU, 0=авто)</label>
+              <div class="step-box">
+                <input id="cfgSplitPct" type="number" min="0" max="99" step="any" data-step="5" value="0">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgSplitPct" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgSplitPct" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgDevices">Устройства QVX (devices)</label>
+              <input id="cfgDevices" type="text" placeholder="auto">
+            </div>
+          </div>
+          <div class="field-note" id="cfgStatus"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Сэмплинг и системный промпт</h2>
+              <p class="card-sub">Применяются ко всем новым сообщениям и сохраняются локально в браузере.</p>
+            </div>
+            <button class="btn-sec" id="cfgResetSampBtn" type="button">Сбросить</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="cfgTemp">Temperature</label>
+              <div class="step-box">
+                <input id="cfgTemp" type="number" step="any" data-step="0.05" min="0" max="2" value="0.6">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgTemp" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgTemp" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgMaxTok">Max tokens</label>
+              <div class="step-box">
+                <input id="cfgMaxTok" type="number" step="any" data-step="256" min="16" max="131072" value="4096">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgMaxTok" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgMaxTok" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgTopP">Top-P</label>
+              <div class="step-box">
+                <input id="cfgTopP" type="number" step="any" data-step="0.05" min="0.05" max="1" value="0.9">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgTopP" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgTopP" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgTopK">Top-K</label>
+              <div class="step-box">
+                <input id="cfgTopK" type="number" step="any" data-step="5" min="0" max="256" value="40">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgTopK" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgTopK" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgRep">Repeat Penalty</label>
+              <div class="step-box">
+                <input id="cfgRep" type="number" step="any" data-step="0.05" min="1" max="2" value="1.05">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgRep" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgRep" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgSeed">Seed</label>
+              <div class="step-box">
+                <input id="cfgSeed" type="number" min="0" step="any" data-step="1" placeholder="авто">
+                <div class="step-arrows">
+                  <button type="button" class="step-btn" data-for="cfgSeed" data-dir="1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></button>
+                  <button type="button" class="step-btn" data-for="cfgSeed" data-dir="-1" tabindex="-1"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="field" style="margin-top:14px">
+            <label for="cfgSysPrompt">Системный промпт (опционально)</label>
+            <textarea id="cfgSysPrompt" rows="3" placeholder="Например: Отвечай кратко, точно и на русском языке."></textarea>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Diagnostics tab -->
+  <section class="pane" id="pane-diag">
+    <div class="panel-scroll">
+      <div class="col">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Самодиагностика и бенчмарк железа</h2>
+              <p class="card-sub">Детерминированный прогон (temp=0, seed=42), сверка контрольной суммы и замер Prefill / Decode.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn-primary" id="diagRunBtn" type="button">Запустить тест</button>
+              <button class="btn-sec" id="diagCancelBtn" type="button" style="display:none">Отмена</button>
+              <button class="btn-sec" id="diagCopyBtn" disabled type="button">Копировать отчёт</button>
+            </div>
+          </div>
+          <div class="diag-status" id="diagStatus">Нажмите «Запустить тест» для проверки вашего CPU, памяти и ускорителя.</div>
+          <div class="diag-prog-wrap" id="diagProgWrap" style="display:none">
+            <div class="diag-prog-bar"><div class="diag-prog-fill" id="diagProgFill" style="width:0%"></div></div>
+            <div class="diag-prog-meta"><span id="diagProgText">Подготовка…</span><span id="diagProgPct">0%</span></div>
+          </div>
+          <div class="diag-warn" id="diagWarn" style="display:none"></div>
+          <div class="metrics" id="diagGrid" style="display:none"></div>
+          <div class="diag-rounds" id="diagRoundsWrap" style="display:none">
+            <table>
+              <thead><tr><th>Раунд</th><th>Prefill</th><th>Decode</th><th>Step0 Checksum</th><th>Статус</th></tr></thead>
+              <tbody id="diagRoundsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="diagReportCard" style="display:none">
+          <div style="font-size:13px;font-weight:600">Отчёт для отправки разработчику (Telegram / GitHub)</div>
+          <pre class="report-pre" id="diagReport"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="modal-wrap" id="onboardModal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="obTitle">
+    <p class="modal-kicker">Добро пожаловать в QMX</p>
+    <h2 id="obTitle">Быстрая памятка</h2>
+    <div class="guide-steps">
+      <div class="guide-step">
+        <span class="guide-num">1</span>
+        <div>
+          <b>Полностью локально и без облака</b>
+          <p>Модель работает прямо на вашем компьютере. История диалогов хранится только в браузере (localStorage), а блоки размышлений сворачиваются автоматически.</p>
+        </div>
+      </div>
+      <div class="guide-step">
+        <span class="guide-num">2</span>
+        <div>
+          <b>Модели и ручные настройки</b>
+          <p>Переключайте модели .qmx прямо в шапке или откройте вкладку «Настройки», чтобы принудительно задать ISA-бэкенд, потоки, контекст, KV-кэш или системный промпт.</p>
+        </div>
+      </div>
+      <div class="guide-step">
+        <span class="guide-num">3</span>
+        <div>
+          <b>Помочь с тестом железа</b>
+          <p>Откройте вкладку «Тест железа» наверху, нажмите «Запустить тест» и скопируйте готовый отчёт — это займёт пару секунд.</p>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-sec" id="obDiagBtn" type="button">Перейти к тесту</button>
+      <button class="btn-primary" id="obCloseBtn" type="button">Понятно, начать</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">Скопировано</div>
+
+<script>
+(function(){
+'use strict';
+
+const STORE_CHATS='qmx_studio_chats_v1';
+const STORE_THEME='qmx_studio_theme_v1';
+const STORE_OB='qmx_studio_onboard_v1';
+const STORE_SAMP='qmx_studio_samp_v3';
+const CUR_MARK='\uE000';
+const $=id=>document.getElementById(id);
+
+const DEFAULT_SAMP={temp:0.6,max_tokens:4096,top_p:0.9,top_k:40,rep_penalty:1.05,seed:'',sys_prompt:''};
+
+function loadSamp(){
+  try{
+    const raw=localStorage.getItem(STORE_SAMP);
+    if(raw) return Object.assign({},DEFAULT_SAMP,JSON.parse(raw));
+  }catch(_){}
+  return Object.assign({},DEFAULT_SAMP);
+}
+function saveSamp(){
+  try{localStorage.setItem(STORE_SAMP,JSON.stringify(state.samp));}catch(_){}
+}
+
+const state={
+  chats:loadChats(),
+  samp:loadSamp(),
+  activeId:null,
+  search:'',
+  pendingDel:null,
+  health:null,
+  rtCfg:null,
+  ctrl:null,
+  streaming:false,
+  reloading:false,
+  scrolledUp:false,
+  lastReport:'',
+  sbCollapsed:false
+};
+
+function loadChats(){
+  try{
+    const raw=localStorage.getItem(STORE_CHATS);
+    if(raw){const arr=JSON.parse(raw);if(Array.isArray(arr)) return arr;}
+  }catch(_){}
+  return [];
+}
+function formatBytes(b){
+  if(b<1024) return b+' Б';
+  if(b<1024*1024) return (b/1024).toFixed(1)+' КБ';
+  return (b/(1024*1024)).toFixed(2)+' МБ';
+}
+function updateCacheInfo(){
+  const info=$('cacheInfo'),btn=$('clearCacheBtn');
+  if(!info||!btn) return;
+  let bytes=0;
+  try{
+    const raw=localStorage.getItem(STORE_CHATS);
+    if(raw) bytes=new Blob([raw]).size;
+  }catch(_){
+    try{bytes=JSON.stringify(state.chats).length*2;}catch(__){}
+  }
+  const cnt=state.chats.length;
+  info.textContent=cnt?`Кэш: ${formatBytes(bytes)} (${cnt})`:'Кэш: 0 Б';
+  btn.disabled=(cnt===0&&bytes===0);
+}
+let clearCacheTimer=0;
+function bindClearCacheBtn(){
+  const btn=$('clearCacheBtn');
+  if(!btn) return;
+  btn.onclick=()=>{
+    if(!btn.classList.contains('confirm')){
+      btn.classList.add('confirm');
+      btn.textContent='Точно?';
+      clearTimeout(clearCacheTimer);
+      clearCacheTimer=setTimeout(()=>{
+        btn.classList.remove('confirm');
+        btn.textContent='Очистить';
+      },3500);
+      return;
+    }
+    clearTimeout(clearCacheTimer);
+    btn.classList.remove('confirm');
+    btn.textContent='Очистить';
+    if(state.streaming) stopStream();
+    state.chats=[];
+    state.activeId=null;
+    state.pendingDel=null;
+    try{localStorage.removeItem(STORE_CHATS);}catch(_){}
+    renderSidebar();
+    renderMessages(false);
+    updateCacheInfo();
+    showToast('Кэш всех чатов очищен');
+  };
+}
+bindClearCacheBtn();
+function saveChats(){
+  try{localStorage.setItem(STORE_CHATS,JSON.stringify(state.chats.slice(0,40)));}catch(_){}
+  updateCacheInfo();
+}
+function activeChat(){return state.chats.find(c=>c.id===state.activeId)||null;}
+
+let toastTimer=null;
+function showToast(txt){
+  const el=$('toast');
+  el.textContent=txt;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>el.classList.remove('show'),1800);
+}
+function copyText(txt,msg='Скопировано'){
+  if(navigator.clipboard&&window.isSecureContext){
+    navigator.clipboard.writeText(txt).then(()=>showToast(msg)).catch(()=>fallbackCopy(txt,msg));
+  }else{
+    fallbackCopy(txt,msg);
+  }
+}
+function fallbackCopy(txt,msg){
+  const ta=document.createElement('textarea');
+  ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();
+  try{document.execCommand('copy');showToast(msg);}catch(_){showToast('Не удалось скопировать');}
+  document.body.removeChild(ta);
+}
+
+/* Animated stepper buttons with click & hold-to-repeat */
+function stepInput(id,dir){
+  const inp=$(id);
+  if(!inp) return;
+  const step=parseFloat(inp.dataset.step||inp.step)||1;
+  const min=inp.min!==''?parseFloat(inp.min):-Infinity;
+  const max=inp.max!==''?parseFloat(inp.max):Infinity;
+  const cur=inp.value===''?(min>-Infinity?min:0):parseFloat(inp.value);
+  let next=(isNaN(cur)?0:cur)+dir*step;
+  if(next<min) next=min;
+  if(next>max) next=max;
+  const dec=(String(step).split('.')[1]||'').length;
+  inp.value=dec>0?String(Number(next.toFixed(dec))):String(Math.round(next));
+  inp.dispatchEvent(new Event('input',{bubbles:true}));
+}
+let holdDelay=0,holdInt=0;
+function stopHold(){clearTimeout(holdDelay);clearInterval(holdInt);holdDelay=0;holdInt=0;}
+document.addEventListener('pointerdown',e=>{
+  const btn=e.target.closest('.step-btn');
+  if(!btn) return;
+  e.preventDefault();
+  const id=btn.dataset.for,dir=Number(btn.dataset.dir)||1;
+  stepInput(id,dir);
+  stopHold();
+  holdDelay=setTimeout(()=>{holdInt=setInterval(()=>stepInput(id,dir),75);},360);
+});
+['pointerup','pointercancel','pointerleave','blur'].forEach(ev=>window.addEventListener(ev,stopHold));
+
+/* Sync sampling inputs between Composer and Settings tab */
+function syncSampToUI(){
+  $('optTemp').value=state.samp.temp;
+  $('cfgTemp').value=state.samp.temp;
+  $('optMax').value=state.samp.max_tokens;
+  $('cfgMaxTok').value=state.samp.max_tokens;
+  $('cfgTopP').value=state.samp.top_p;
+  $('cfgTopK').value=state.samp.top_k;
+  $('cfgRep').value=state.samp.rep_penalty;
+  $('cfgSeed').value=state.samp.seed;
+  $('cfgSysPrompt').value=state.samp.sys_prompt;
+}
+function bindSampInputs(){
+  $('optTemp').oninput=()=>{state.samp.temp=parseFloat($('optTemp').value)||0;$('cfgTemp').value=$('optTemp').value;saveSamp();};
+  $('cfgTemp').oninput=()=>{state.samp.temp=parseFloat($('cfgTemp').value)||0;$('optTemp').value=$('cfgTemp').value;saveSamp();};
+  $('optMax').oninput=()=>{state.samp.max_tokens=parseInt($('optMax').value,10)||4096;$('cfgMaxTok').value=$('optMax').value;saveSamp();};
+  $('cfgMaxTok').oninput=()=>{state.samp.max_tokens=parseInt($('cfgMaxTok').value,10)||4096;$('optMax').value=$('cfgMaxTok').value;saveSamp();};
+  $('cfgTopP').oninput=()=>{state.samp.top_p=parseFloat($('cfgTopP').value)||0.9;saveSamp();};
+  $('cfgTopK').oninput=()=>{state.samp.top_k=parseInt($('cfgTopK').value,10)||0;saveSamp();};
+  $('cfgRep').oninput=()=>{state.samp.rep_penalty=parseFloat($('cfgRep').value)||1.0;saveSamp();};
+  $('cfgSeed').oninput=()=>{state.samp.seed=$('cfgSeed').value.trim();saveSamp();};
+  $('cfgSysPrompt').oninput=()=>{state.samp.sys_prompt=$('cfgSysPrompt').value;saveSamp();};
+  $('cfgResetSampBtn').onclick=()=>{state.samp=Object.assign({},DEFAULT_SAMP);syncSampToUI();saveSamp();showToast('Настройки сэмплинга сброшены');};
+}
+
+/* Theme (light warm paper by default) */
+function applyTheme(dark){
+  document.documentElement.classList.toggle('dark',dark);
+  $('iconMoon').style.display=dark?'none':'block';
+  $('iconSun').style.display=dark?'block':'none';
+}
+applyTheme(localStorage.getItem(STORE_THEME)==='dark');
+$('themeBtn').onclick=()=>{
+  const next=!document.documentElement.classList.contains('dark');
+  localStorage.setItem(STORE_THEME,next?'dark':'light');
+  applyTheme(next);
+};
+
+/* Tabs */
+function switchTab(name){
+  document.querySelectorAll('.seg-btn').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('active',p.id==='pane-'+name));
+  if(name==='cfg') refreshRuntimeConfig();
+}
+document.querySelectorAll('.seg-btn').forEach(btn=>btn.onclick=()=>switchTab(btn.dataset.tab));
+
+/* Onboarding modal */
+function openOnboard(){$('onboardModal').classList.add('show');}
+function closeOnboard(){
+  $('onboardModal').classList.remove('show');
+  try{localStorage.setItem(STORE_OB,'1');}catch(_){}
+}
+$('helpBtn').onclick=openOnboard;
+$('obCloseBtn').onclick=closeOnboard;
+$('obDiagBtn').onclick=()=>{closeOnboard();switchTab('diag');};
+$('onboardModal').onclick=e=>{if(e.target===$('onboardModal')) closeOnboard();};
+try{if(!localStorage.getItem(STORE_OB)) openOnboard();}catch(_){}
+
+/* Sidebar */
+function closeMob(){
+  $('sidebar').classList.remove('open-mob');
+  $('backdrop').classList.remove('show');
+}
+$('openSbMobBtn').onclick=()=>{$('sidebar').classList.add('open-mob');$('backdrop').classList.add('show');};
+$('backdrop').onclick=closeMob;
+$('closeSbBtn').onclick=()=>{
+  if(window.innerWidth<=960){closeMob();return;}
+  state.sbCollapsed=true;
+  $('sidebar').classList.add('collapsed');
+  $('openSbBtn').style.display='inline-flex';
+};
+$('openSbBtn').onclick=()=>{
+  state.sbCollapsed=false;
+  $('sidebar').classList.remove('collapsed');
+  $('openSbBtn').style.display='none';
+};
+
+/* Header model dropdown */
+$('modelPickerBtn').onclick=e=>{
+  e.stopPropagation();
+  const m=$('modelMenu');
+  const open=m.classList.toggle('open');
+  if(open) refreshRuntimeConfig();
+};
+document.addEventListener('click',e=>{
+  if(!$('modelWrap').contains(e.target)) $('modelMenu').classList.remove('open');
+});
+
+/* Markdown & <think> */
+function esc(s){
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+function splitThink(raw,prefillThink=false){
+  const m=raw.match(/^\s*<think>/i);
+  if(!m){
+    const ci0=raw.toLowerCase().indexOf('</think>');
+    if(ci0!==-1){
+      return {thinking:false,hasThink:ci0>0,thinkText:raw.slice(0,ci0).trim(),answerText:raw.slice(ci0+8).replace(/^\s+/,'')};
+    }
+    if(prefillThink){
+      let tt=raw;
+      const lt=tt.lastIndexOf('<');
+      if(lt!==-1 && '</think>'.startsWith(tt.slice(lt).toLowerCase())) tt=tt.slice(0,lt);
+      return {thinking:true,hasThink:tt.trim().length>0,thinkText:tt.replace(/^\n+/,''),answerText:''};
+    }
+    const tr=raw.trimStart();
+    if(tr.length>0 && '<think>'.startsWith(tr.toLowerCase())) return {thinking:false,hasThink:false,thinkText:'',answerText:''};
+    return {thinking:false,hasThink:false,thinkText:'',answerText:raw};
+  }
+  const after=raw.slice(m[0].length);
+  const ci=after.toLowerCase().indexOf('</think>');
+  if(ci===-1){
+    let tt=after;
+    const lt=tt.lastIndexOf('<');
+    if(lt!==-1 && '</think>'.startsWith(tt.slice(lt).toLowerCase())) tt=tt.slice(0,lt);
+    return {thinking:true,hasThink:true,thinkText:tt.replace(/^\n+/,''),answerText:''};
+  }
+  const thinkText=after.slice(0,ci).trim();
+  const answerText=after.slice(ci+8).replace(/^\s+/,'');
+  return {thinking:false,hasThink:thinkText.length>0,thinkText,answerText};
+}
+function makeUniqueToken(src,prefix){
+  let tok=prefix,n=0;
+  while(src.includes(tok)) tok=prefix+(++n)+'X';
+  return tok;
+}
+function hasClosingTicks(str,from,count){
+  let q=from;
+  while(q<str.length){
+    if(str[q]==='`'){
+      let m=1;
+      while(q+m<str.length && str[q+m]==='`') m++;
+      if(m===count) return true;
+      q+=m;
+    }else{
+      q++;
+    }
+  }
+  return false;
+}
+function splitStableMdBlocks(md){
+  if(!md) return {stableBlocks:[],tail:''};
+  const src=md.replace(/\r\n/g,'\n');
+  const lines=src.split('\n');
+  const stableBlocks=[];
+  let chunkStart=0,inFence=false,fenceLen=0;
+  let chunkHasPipe=false,chunkHasContent=false,lastBlankLine=-1;
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i];
+    const tr=line.trim();
+    if(inFence){
+      const cm=line.match(/^[ \t]{0,3}(`{3,})[ \t]*$/);
+      if(cm && cm[1].length>=fenceLen && i<lines.length-1){
+        stableBlocks.push(lines.slice(chunkStart,i+1).join('\n'));
+        chunkStart=i+1;
+        inFence=false;
+        fenceLen=0;
+        chunkHasPipe=false;
+        chunkHasContent=false;
+        lastBlankLine=-1;
+      }
+      continue;
+    }
+    const om=line.match(/^[ \t]{0,3}(`{3,})([^\n]*)$/);
+    if(om && !om[2].includes('`')){
+      if(chunkHasContent){
+        stableBlocks.push(lines.slice(chunkStart,i).join('\n'));
+        chunkStart=i;
+        chunkHasPipe=false;
+        chunkHasContent=false;
+        lastBlankLine=-1;
+      }
+      inFence=true;
+      fenceLen=om[1].length;
+      chunkHasContent=true;
+      continue;
+    }
+    if(!tr){
+      if(chunkHasContent){
+        if(!chunkHasPipe && i<lines.length-1){
+          stableBlocks.push(lines.slice(chunkStart,i+1).join('\n'));
+          chunkStart=i+1;
+          chunkHasContent=false;
+          lastBlankLine=-1;
+        }else{
+          lastBlankLine=i;
+        }
+      }
+      continue;
+    }
+    if(chunkHasPipe && lastBlankLine>=chunkStart){
+      const mayContinueTable=tr.startsWith('|') ||
+        (tr.includes('|') && /^[\s|:-]+$/.test(tr)) ||
+        (i===lines.length-1 && /^[\s|:-]+$/.test(tr));
+      if(!mayContinueTable){
+        stableBlocks.push(lines.slice(chunkStart,lastBlankLine+1).join('\n'));
+        chunkStart=lastBlankLine+1;
+        chunkHasPipe=false;
+        chunkHasContent=false;
+        lastBlankLine=-1;
+      }else{
+        lastBlankLine=-1;
+      }
+    }
+    chunkHasContent=true;
+    if(tr.includes('|')) chunkHasPipe=true;
+  }
+  return {stableBlocks,tail:lines.slice(chunkStart).join('\n')};
+}
+function renderMd(md,withCursor=false){
+  if(!md) return withCursor?'<p><span class="cursor"></span></p>':'';
+  let src=md.replace(/\r\n/g,'\n');
+  const curTok=withCursor?makeUniqueToken(src,'QMXCURTOK'):'';
+  const cbPrefix=makeUniqueToken(src+curTok,'QMXCBTOK');
+  const icPrefix=makeUniqueToken(src+curTok+cbPrefix,'QMXICTOK');
+  const stripCur=s=>curTok?s.split(curTok).join(''):s;
+  const hasCur=s=>curTok?s.includes(curTok):false;
+  if(withCursor) src+=curTok;
+
+  const blocks=[];
+  const rawLines=src.split('\n');
+  const outLines=[];
+  let inFence=false,fenceLen=0,fenceLang='',fenceBuf=[],fenceHasOpenCur=false;
+  function flushFence(trailingCur){
+    const idx=blocks.length;
+    let clean=fenceBuf.join('\n');
+    if(!clean && fenceHasOpenCur && curTok) clean=curTok;
+    const cleanForCopy=stripCur(clean);
+    blocks.push(
+      '<div class="code-card"><div class="code-head"><span>'+esc(fenceLang||'code')+'</span>'+
+      '<button type="button" class="code-copy" data-code="'+encodeURIComponent(cleanForCopy)+'">Копировать</button></div>'+
+      '<pre><code>'+esc(clean)+'</code></pre></div>'
+    );
+    outLines.push(cbPrefix+idx+'Z');
+    if(trailingCur && curTok) outLines.push(curTok);
+    inFence=false;
+    fenceLen=0;
+    fenceLang='';
+    fenceBuf=[];
+    fenceHasOpenCur=false;
+  }
+  for(let li=0;li<rawLines.length;li++){
+    const line=rawLines[li];
+    const lineNoCur=stripCur(line);
+    if(!inFence){
+      const om=lineNoCur.match(/^[ \t]{0,3}(`{3,})([^\n]*)$/);
+      if(om && !om[2].includes('`')){
+        inFence=true;
+        fenceLen=om[1].length;
+        fenceLang=om[2].trim().split(/\s+/)[0]||'';
+        fenceBuf=[];
+        fenceHasOpenCur=hasCur(line);
+        continue;
+      }
+      outLines.push(line);
+    }else{
+      const cm=lineNoCur.match(/^[ \t]{0,3}(`{3,})[ \t]*$/);
+      if(cm && cm[1].length>=fenceLen){
+        flushFence(hasCur(line));
+        continue;
+      }
+      fenceBuf.push(line);
+    }
+  }
+  if(inFence) flushFence(false);
+
+  const text=esc(outLines.join('\n'));
+  const icRe=new RegExp(icPrefix+'(\\d+)Z','g');
+  function inline(s){
+    const codes=[];
+    let res='',p=0;
+    while(p<s.length){
+      if(s[p]==='`'){
+        let n=1;
+        while(p+n<s.length && s[p+n]==='`') n++;
+        let closePos=-1,q=p+n;
+        while(q<s.length){
+          if(s[q]==='`'){
+            let m=1;
+            while(q+m<s.length && s[q+m]==='`') m++;
+            if(m===n){closePos=q;break;}
+            q+=m;
+          }else{
+            q++;
+          }
+        }
+        if(closePos!==-1){
+          let inner=s.slice(p+n,closePos);
+          if(inner.length>=2 && inner[0]===' ' && inner[inner.length-1]===' ' && /[^ ]/.test(inner)){
+            inner=inner.slice(1,-1);
+          }
+          const i=codes.length;
+          codes.push('<code>'+inner+'</code>');
+          res+=icPrefix+i+'Z';
+          p=closePos+n;
+        }else{
+          res+=s.slice(p,p+n);
+          p+=n;
+        }
+      }else{
+        res+=s[p];
+        p++;
+      }
+    }
+    res=res.replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>');
+    res=res.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g,'$1<em>$2</em>');
+    return res.replace(icRe,(full,i)=>{
+      const idx=+i;
+      return (idx>=0 && idx<codes.length)?codes[idx]:full;
+    });
+  }
+
+  function matchCbPlaceholder(tr){
+    if(!tr.startsWith(cbPrefix) || !tr.endsWith('Z')) return -1;
+    const mid=tr.slice(cbPrefix.length,-1);
+    if(!/^\d+$/.test(mid)) return -1;
+    const idx=+mid;
+    return (idx>=0 && idx<blocks.length)?idx:-1;
+  }
+
+  function splitTableRow(raw,expectedCols=0){
+    const s=raw.trim();
+    const cells=[];
+    let cur='',ticks=0;
+    for(let p=0;p<s.length;p++){
+      const ch=s[p];
+      if(ch==='`'){
+        let n=1;
+        while(p+n<s.length && s[p+n]==='`') n++;
+        cur+=s.slice(p,p+n);
+        if(ticks===0){
+          if(hasClosingTicks(s,p+n,n)) ticks=n;
+        }else if(ticks===n){
+          ticks=0;
+        }
+        p+=n-1;
+        continue;
+      }
+      if(ticks===0 && ch==='\\'){
+        let k=1;
+        while(p+k<s.length && s[p+k]==='\\') k++;
+        if(p+k<s.length && s[p+k]==='|'){
+          cur+='\\'.repeat(Math.floor(k/2));
+          if(k%2===1){
+            cur+='|';
+            p+=k;
+          }else{
+            p+=k-1;
+          }
+        }else{
+          cur+=s.slice(p,p+k);
+          p+=k-1;
+        }
+        continue;
+      }
+      if(ticks===0 && ch==='|'){
+        cells.push(cur.trim());
+        cur='';
+        continue;
+      }
+      cur+=ch;
+    }
+    cells.push(cur.trim());
+    if(cells.length>1 && cells[0]==='') cells.shift();
+    let trailingCur=false;
+    if(cells.length>1 && cells[cells.length-1]===''){
+      cells.pop();
+    }else if(curTok && cells.length>1 && cells[cells.length-1]===curTok){
+      if(expectedCols===0 || cells.length-1>=expectedCols){
+        cells.pop();
+        trailingCur=true;
+      }
+    }
+    return {cells,trailingCur};
+  }
+  function parseTableAlign(raw){
+    const clean=stripCur(raw).trim();
+    if(!clean || !clean.includes('|')) return null;
+    const {cells}=splitTableRow(clean,0);
+    if(!cells.length) return null;
+    const aligns=[];
+    for(const c of cells){
+      if(!/^:?-{1,}:?$/.test(c)) return null;
+      const l=c.startsWith(':'),r=c.endsWith(':');
+      aligns.push(l&&r?'center':(l?'left':(r?'right':'')));
+    }
+    return aligns;
+  }
+  function isTableCandidate(raw){
+    const clean=stripCur(raw).trim();
+    if(!clean || !clean.includes('|')) return false;
+    if(matchCbPlaceholder(clean)!==-1) return false;
+    if(/^(#{1,4})[ \t]+/.test(clean)) return false;
+    if(/^---+[ \t]*$/.test(clean)) return false;
+    if(clean.startsWith('&gt;')) return false;
+    if(/^[-*•]\s+/.test(clean) || /^\d+\.\s+/.test(clean)) return false;
+    return true;
+  }
+  function nextNonBlank(idx){
+    let j=idx;
+    while(j<lines.length && !stripCur(lines[j]).trim()) j++;
+    return j;
+  }
+
+  const lines=text.split('\n');
+  let out='',inUl=false,inOl=false,olNext=1;
+  const closeLists=()=>{if(inUl){out+='</ul>';inUl=false;}if(inOl){out+='</ol>';inOl=false;}};
+
+  for(let i=0;i<lines.length;i++){
+    const tr=lines[i].trim();
+    if(!tr){closeLists();continue;}
+    const cbIdx=matchCbPlaceholder(tr);
+    if(cbIdx!==-1){closeLists();out+=blocks[cbIdx];continue;}
+    if(isTableCandidate(tr)){
+      const delimIdx=nextNonBlank(i+1);
+      if(delimIdx<lines.length){
+        const aligns=parseTableAlign(lines[delimIdx]);
+        if(aligns){
+          const hdr=splitTableRow(tr,0);
+          if(hdr.cells.length===aligns.length){
+            closeLists();
+            const cols=aligns.length;
+            let afterCur=hdr.trailingCur || hasCur(lines[delimIdx]);
+            for(let b=i+1;b<delimIdx;b++){
+              if(hasCur(lines[b])) afterCur=true;
+            }
+            const attr=c=>aligns[c]?' style="text-align:'+aligns[c]+'"':'';
+            let tbl='<div class="md-table-wrap"><table><thead><tr>';
+            for(let c=0;c<cols;c++) tbl+='<th'+attr(c)+'>'+inline(hdr.cells[c])+'</th>';
+            tbl+='</tr></thead><tbody>';
+            let lastIdx=delimIdx;
+            while(true){
+              const nxt=nextNonBlank(lastIdx+1);
+              if(nxt>=lines.length) break;
+              const rowTr=lines[nxt].trim();
+              if(!isTableCandidate(rowTr)) break;
+              if(nxt>lastIdx+1 && !stripCur(rowTr).trim().startsWith('|')) break;
+              const nxtAfter=nextNonBlank(nxt+1);
+              if(nxtAfter<lines.length && parseTableAlign(lines[nxtAfter])){
+                const nextHdr=splitTableRow(rowTr,0);
+                if(nextHdr.cells.length===parseTableAlign(lines[nxtAfter]).length) break;
+              }
+              for(let b=lastIdx+1;b<nxt;b++){
+                if(hasCur(lines[b])) afterCur=true;
+              }
+              const row=splitTableRow(rowTr,cols);
+              if(row.trailingCur) afterCur=true;
+              if(row.cells.length>cols){
+                for(let ex=cols;ex<row.cells.length;ex++){
+                  if(hasCur(row.cells[ex])) afterCur=true;
+                }
+              }
+              tbl+='<tr>';
+              for(let c=0;c<cols;c++){
+                const val=c<row.cells.length?row.cells[c]:'';
+                tbl+='<td'+attr(c)+'>'+inline(val)+'</td>';
+              }
+              tbl+='</tr>';
+              lastIdx=nxt;
+            }
+            tbl+='</tbody></table></div>';
+            if(afterCur && curTok) tbl+=curTok;
+            out+=tbl;
+            i=lastIdx;
+            continue;
+          }
+        }
+      }
+    }
+    const hm=tr.match(/^(#{1,4})[ \t]+(.+)$/);
+    if(hm){closeLists();out+='<h'+hm[1].length+'>'+inline(hm[2])+'</h'+hm[1].length+'>';continue;}
+    if(/^---+[ \t]*$/.test(tr)){closeLists();out+='<hr>';continue;}
+    if(tr.startsWith('&gt;')){closeLists();out+='<blockquote><p>'+inline(tr.replace(/^&gt;[ \t]?/,''))+'</p></blockquote>';continue;}
+    if(/^[-*•]\s+/.test(tr)){
+      if(inOl){out+='</ol>';inOl=false;}
+      if(!inUl){out+='<ul>';inUl=true;}
+      out+='<li>'+inline(tr.replace(/^[-*•]\s+/,''))+'</li>';
+      continue;
+    }
+    const om=tr.match(/^(\d+)\.\s+(.+)$/);
+    if(om){
+      const num=parseInt(om[1],10);
+      if(inUl){out+='</ul>';inUl=false;}
+      if(!inOl){
+        out+='<ol start="'+num+'">';
+        inOl=true;
+        olNext=num+1;
+        out+='<li>'+inline(om[2])+'</li>';
+      }else if(num!==olNext){
+        out+='<li value="'+num+'">'+inline(om[2])+'</li>';
+        olNext=num+1;
+      }else{
+        out+='<li>'+inline(om[2])+'</li>';
+        olNext=num+1;
+      }
+      continue;
+    }
+    closeLists();
+    out+='<p>'+inline(tr)+'</p>';
+  }
+  closeLists();
+  if(withCursor && curTok){
+    out=out.split(curTok).join('<span class="cursor"></span>');
+  }
+  return out;
+}
+
+/* Health & Runtime Config */
+function formatCompactAccel(accel){
+  const s=String(accel||'').trim();
+  if(!s) return '';
+  const m=s.match(/^QVX\s+[^\s(]+\s*\(([^)]+)\)/i);
+  if(m){
+    const parts=m[1].split(',').map(x=>x.trim()).filter(Boolean);
+    if(parts.length>=2) return 'QVX '+parts[0]+' · '+parts[1];
+    if(parts.length===1) return 'QVX '+parts[0];
+  }
+  return s.length>36?(s.slice(0,35)+'…'):s;
+}
+
+async function refreshHealth(){
+  try{
+    const r=await fetch('/health');
+    const h=await r.json();
+    state.health=h;
+    const degraded=(r.status===503 || h.model_loaded===false || h.status==='degraded');
+    $('hdrVer').textContent='v'+(h.version||'');
+    if(degraded){
+      $('hdrModel').textContent='Модель не загружена';
+      $('hdrModel').title='Модель не загружена';
+      $('sbHw').textContent='Модель не загружена (503)';
+      $('hdrStats').textContent='Выберите модель и нажмите «Применить»';
+      $('hdrStats').title='';
+      return;
+    }
+    const mName=h.model||'QMX Runtime';
+    $('hdrModel').textContent=mName;
+    $('hdrModel').title=mName;
+    $('sbHw').textContent=`${h.backend||'?'} · ${h.threads||1}T · ${(h.kv_type||'fp32').toUpperCase()}`;
+    const mem=h.arena_kb>=1024?(h.arena_kb/1024).toFixed(1)+' MB':(h.arena_kb||0).toFixed(0)+' KB';
+    const compactParts=[`${h.backend||'?'} / ${h.threads||1}T`,`${(h.kv_type||'fp32').toUpperCase()} ${h.max_seq_len||0}`,`${h.mode||'RAM'} ${mem}`];
+    const fullParts=compactParts.slice();
+    if(h.accel){
+      compactParts.push(formatCompactAccel(h.accel));
+      fullParts.push(h.accel);
+    }
+    if(h.kv_cache_hits>0){
+      const kh=`KV Hits: ${h.kv_cache_hits}`;
+      compactParts.push(kh);
+      fullParts.push(kh);
+    }
+    $('hdrStats').textContent=compactParts.join(' · ');
+    $('hdrStats').title=fullParts.join(' · ');
+  }catch(_){
+    $('sbHw').textContent='Нет связи с сервером';
+  }
+}
+
+function buildDevicesPlaceholder(devs){
+  if(!Array.isArray(devs)||!devs.length) return 'auto';
+  const prio={vulkan:0,d3d11:1,opencl:2,gl2:3,d3d9:4};
+  const isSw=d=>{
+    if(!d||d.is_software) return true;
+    const bk=String(d.backend||'').toLowerCase();
+    if(!bk||bk==='cpu_ref'||bk==='cpu') return true;
+    const nm=String(d.name||'').toLowerCase();
+    return /microsoft basic render|\bwarp\b|llvmpipe|lavapipe|swiftshader|softpipe|cpu reference/.test(nm);
+  };
+  const norm=s=>String(s||'').toLowerCase().replace(/\([^)]*\)/g,' ').replace(/[^a-z0-9]+/g,' ').trim();
+  const hw=devs.filter(d=>!isSw(d)).slice().sort((a,b)=>{
+    const pa=(prio[String(a.backend||'').toLowerCase()]??9);
+    const pb=(prio[String(b.backend||'').toLowerCase()]??9);
+    return pa!==pb?pa-pb:((a.index||0)-(b.index||0));
+  });
+  const picked=[];
+  const seenCrossApi=new Set();
+  const seenSpec=new Set();
+  const byBackend=new Map();
+  let hasAmdGfxApi=false;
+  for(const d of hw){
+    const bk=String(d.backend||'').toLowerCase();
+    const spec=bk+':'+(d.index||0);
+    if(seenSpec.has(spec)) continue;
+    const rawName=String(d.name||'').trim();
+    if(bk==='opencl' && /^gfx\d+/i.test(rawName) && hasAmdGfxApi) continue;
+    const nk=norm(rawName);
+    if(nk && seenCrossApi.has(nk) && !(byBackend.get(nk)===bk)) continue;
+    seenSpec.add(spec);
+    if((bk==='vulkan'||bk==='d3d11') && /radeon|amd/i.test(rawName)) hasAmdGfxApi=true;
+    if(nk){ seenCrossApi.add(nk); if(!byBackend.has(nk)) byBackend.set(nk,bk); }
+    picked.push(spec);
+  }
+  return picked.length?picked.join('+'):'auto';
+}
+
+function populateRuntimeUI(c){
+  state.rtCfg=c;
+  const degraded=(c.model_loaded===false || c.status==='degraded');
+  const models=c.models||[];
+  $('modelMenuList').innerHTML=models.length
+    ? models.map(m=>`<button type="button" class="model-opt${!degraded&&m===c.active_model?' active':''}" data-pick-model="${esc(m)}"><span class="mn">${esc(m)}</span><span>${!degraded&&m===c.active_model?'✓':''}</span></button>`).join('')
+    : '<div style="padding:8px 10px;font-size:12px;color:var(--muted)">Нет .qmx файлов</div>';
+
+  $('cfgModel').innerHTML=models.map(m=>`<option value="${esc(m)}"${m===c.active_model?' selected':''}>${esc(m)}</option>`).join('');
+  const bks=c.available_backends||['auto','scalar'];
+  $('cfgBackend').innerHTML=bks.map(b=>`<option value="${esc(b)}"${b===c.requested_backend?' selected':''}>${b==='auto'?'auto ('+esc(c.backend_name||'?')+')':esc(b)}</option>`).join('');
+
+  $('cfgThreads').max=c.max_threads||64;
+  $('cfgThreads').value=c.requested_threads||0;
+  $('cfgCtx').value=c.ctx||4096;
+  $('cfgKv').value=c.kv_type||'fp16';
+  $('cfgStream').value=c.stream?'1':'0';
+  $('cfgMaxRam').value=c.max_ram_mb||0;
+  if($('cfgAccel')){
+    const devs=c.available_accels||[];
+    const curA=c.accel||'';
+    const opts=['<option value="">CPU (без GPU)</option>','<option value="auto">Auto (GPU → CPU)</option>'];
+    if(curA && curA!=='auto' && curA!=='none' && curA!=='off' && curA!=='cpu'){
+      opts.push(`<option value="${esc(curA)}">${esc(curA)}</option>`);
+    }
+    $('cfgAccel').innerHTML=opts.join('');
+    const dis=(c.plugins_enabled===false);
+    $('cfgAccel').value=(curA==='none'||curA==='off'||curA==='cpu')?'':curA;
+    $('cfgAccel').disabled=dis;
+    $('cfgBurst').value=(c.burst_mode==='pipe'||c.burst_mode==='split')?c.burst_mode:'off';
+    $('cfgBurst').disabled=dis;
+    $('cfgBurstChunk').value=c.burst_chunk||0;
+    $('cfgBurstChunk').disabled=dis;
+    $('cfgSplitPct').value=c.split_pct||0;
+    $('cfgSplitPct').disabled=dis;
+    $('cfgDevices').value=c.devices||'';
+    $('cfgDevices').disabled=dis;
+    $('cfgDevices').placeholder=buildDevicesPlaceholder(devs);
+  }
+  if(degraded){
+    $('cfgStatus').textContent='Модель не загружена (503) — выберите модель и нажмите «Применить и перезагрузить»';
+    return;
+  }
+  const mem=c.arena_kb>=1024?(c.arena_kb/1024).toFixed(1)+' МБ':(c.arena_kb||0).toFixed(0)+' КБ';
+  const accInfo=c.accel_status?(' · '+c.accel_status):(c.accel?' · GPU недоступен (CPU fallback)':'');
+  $('cfgStatus').textContent=`Активно: ${c.active_model} · ${c.backend_name} · ${c.threads}T · ctx=${c.ctx} (родной лимит картриджа: ${c.orig_max_seq_len}) · арена ${mem}${accInfo}`;
+}
+
+async function refreshRuntimeConfig(){
+  try{
+    const r=await fetch('/v1/runtime/config');
+    if(!r.ok && r.status!==503) return;
+    const c=await r.json();
+    if(c && typeof c==='object') populateRuntimeUI(c);
+  }catch(_){}
+}
+
+async function applyRuntimeSettings(payload){
+  if(state.reloading||state.streaming){showToast('Дождитесь завершения генерации');return;}
+  state.reloading=true;
+  $('cfgApplyBtn').disabled=true;
+  $('cfgStatus').textContent='Применение настроек и перезагрузка модели…';
+  showToast('Загрузка модели…');
+  try{
+    const r=await fetch('/v1/runtime/reload',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(payload)
+    });
+    let d=null;
+    try{ d=await r.json(); }catch(_){}
+    if(!r.ok){
+      const msg=(d&&d.error&&d.error.message)||('HTTP '+r.status);
+      throw new Error(msg);
+    }
+    populateRuntimeUI(d);
+    await refreshHealth();
+    showToast('Применено: '+d.active_model+' ('+d.backend_name+', '+d.threads+'T, ctx='+d.ctx+')');
+  }catch(e){
+    await refreshHealth();
+    await refreshRuntimeConfig();
+    const deg=(state.rtCfg&&(state.rtCfg.model_loaded===false||state.rtCfg.status==='degraded'));
+    $('cfgStatus').textContent='Ошибка: '+e.message+(deg?' · модель не загружена (503) — выберите модель и перезагрузите':'');
+    showToast('Ошибка: '+e.message);
+  }finally{
+    state.reloading=false;
+    $('cfgApplyBtn').disabled=false;
+  }
+}
+
+$('modelMenuList').onclick=e=>{
+  const opt=e.target.closest('[data-pick-model]');
+  if(!opt) return;
+  const m=opt.dataset.pickModel;
+  $('modelMenu').classList.remove('open');
+  if(state.rtCfg && state.rtCfg.model_loaded!==false && state.rtCfg.status!=='degraded' && m===state.rtCfg.active_model) return;
+  applyRuntimeSettings({model:m});
+};
+
+$('cfgApplyBtn').onclick=()=>{
+  const rawCtx=parseInt($('cfgCtx').value,10);const ctxVal=(isNaN(rawCtx)||rawCtx<=0)?0:Math.max(64,Math.min(131072,rawCtx));
+  $('cfgCtx').value=ctxVal;
+  const burstVal=$('cfgBurst')?$('cfgBurst').value:'off';
+  const accelVal=$('cfgAccel')?$('cfgAccel').value:'';
+  applyRuntimeSettings({
+    model:$('cfgModel').value,
+    backend:$('cfgBackend').value,
+    threads:parseInt($('cfgThreads').value,10)||0,
+    ctx:ctxVal,
+    kv_type:$('cfgKv').value,
+    stream:$('cfgStream').value==='1',
+    max_ram_mb:parseInt($('cfgMaxRam').value,10)||0,
+    accel:accelVal||((burstVal==='pipe'||burstVal==='split')?'auto':''),
+    burst_mode:burstVal,
+    burst_chunk:parseInt($('cfgBurstChunk')?$('cfgBurstChunk').value:'0',10)||0,
+    split_pct:parseInt($('cfgSplitPct')?$('cfgSplitPct').value:'0',10)||0,
+    devices:$('cfgDevices')?$('cfgDevices').value.trim():''
+  });
+};
+
+/* Render sidebar */
+function renderSidebar(){
+  updateCacheInfo();
+  const q=state.search.trim().toLowerCase();
+  const list=state.chats.filter(c=>{
+    if(!q) return true;
+    return c.title.toLowerCase().includes(q) || c.messages.some(m=>(m.content||'').toLowerCase().includes(q));
+  });
+  if(!list.length){
+    $('chatList').innerHTML='<div class="sb-empty">'+(q?'Ничего не найдено':'История диалогов пуста')+'</div>';
+    return;
+  }
+  let html='<div class="chat-group-lbl">Диалоги</div>';
+  list.forEach(c=>{
+    const act=c.id===state.activeId?' active':'';
+    const del=state.pendingDel===c.id;
+    html+='<div class="chat-item'+act+'">'+
+      '<button type="button" class="chat-item-btn" data-chat="'+esc(c.id)+'">'+esc(c.title)+'</button>'+
+      (del
+        ?'<div class="chat-del-confirm"><button type="button" class="del-yes" data-del-yes="'+esc(c.id)+'">Удалить</button><button type="button" class="del-no" data-del-no="1">Нет</button></div>'
+        :'<button type="button" class="chat-del-btn" data-del="'+esc(c.id)+'" title="Удалить"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg></button>'
+      )+'</div>';
+  });
+  $('chatList').innerHTML=html;
+}
+
+/* Render messages */
+function renderEmpty(){
+  const prompts=[
+    'Объясни простыми словами, как работает квантование Q4 и почему это ускоряет инференс',
+    'Напиши компактную функцию на C99 для подсчёта CRC32 без внешних библиотек',
+    'Объясни в 3 предложениях, почему небо голубое'
+  ];
+  $('feedInner').innerHTML=
+    '<div class="empty-state">'+
+      '<p class="empty-kicker">QMX Local Studio</p>'+
+      '<h1 class="empty-title">С чем поработаем?</h1>'+
+      '<div class="sugg-list">'+
+        prompts.map(p=>'<button type="button" class="sugg-btn" data-sugg="'+esc(p)+'"><span>'+esc(p)+'</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>').join('')+
+      '</div>'+
+    '</div>';
+}
+
+function buildAssistantHtml(msg,isLast){
+  const st=splitThink(msg.raw!==undefined?msg.raw:(msg.content||''));
+  let thinkHtml='';
+  if(st.hasThink){
+    const lbl=msg.interrupted
+      ?`Размышления (остановлено на лимите контекста/токенов${msg.thinkDur?', '+msg.thinkDur.toFixed(1)+' с':''})`
+      :`Размышления${msg.thinkDur?' ('+msg.thinkDur.toFixed(1)+' с)':''}`;
+    thinkHtml='<details class="think"><summary>'+esc(lbl)+'</summary><div class="think-body">'+esc(st.thinkText)+'</div></details>';
+  }
+  const ansText=st.answerText||(st.hasThink?'':(msg.content||''));
+  const actions=
+    '<div class="msg-actions">'+
+      '<button type="button" class="act-btn" data-copy-msg="'+esc(msg.id)+'">'+
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Копировать'+
+      '</button>'+
+      (isLast?'<button type="button" class="act-btn" id="regenBtn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>Повторить</button>':'')+
+    '</div>';
+  return '<div class="msg-asst" data-mid="'+esc(msg.id)+'">'+thinkHtml+
+    (ansText?'<div class="prose">'+renderMd(ansText,false)+'</div>':'')+
+    actions+'</div>';
+}
+
+function renderMessages(scroll=true){
+  const chat=activeChat();
+  if(!chat||!chat.messages.length){renderEmpty();return;}
+  let html='<div class="msgs" id="msgsWrap">';
+  chat.messages.forEach((m,i)=>{
+    if(m.role==='user'){
+      html+='<div class="msg-user-row"><div class="msg-user">'+esc(m.content)+'</div></div>';
+    }else{
+      html+=buildAssistantHtml(m,i===chat.messages.length-1);
+    }
+  });
+  html+='</div>';
+  $('feedInner').innerHTML=html;
+  if(scroll&&!state.scrolledUp) scrollBottom(false);
+}
+
+function scrollBottom(smooth=true){
+  $('feed').scrollTo({top:$('feed').scrollHeight,behavior:smooth?'smooth':'auto'});
+}
+
+function updateSendBtn(){
+  const has=$('promptInput').value.trim().length>0;
+  if(state.streaming){
+    $('sendBtn').disabled=false;
+    $('sendIcon').style.display='none';
+    $('stopIcon').style.display='block';
+    $('sendBtn').title='Остановить генерацию';
+  }else{
+    $('sendBtn').disabled=!has;
+    $('sendIcon').style.display='block';
+    $('stopIcon').style.display='none';
+    $('sendBtn').title='Отправить';
+  }
+}
+
+function autoResize(){
+  const ta=$('promptInput');
+  ta.style.height='auto';
+  ta.style.height=Math.min(ta.scrollHeight,190)+'px';
+}
+
+function stopStream(){
+  if(state.ctrl){
+    const c=state.ctrl;
+    state.ctrl=null;
+    c.abort();
+  }
+  state.streaming=false;
+  updateSendBtn();
+}
+
+async function runGeneration(chat,msgObj){
+  state.streaming=true;
+  state.scrolledUp=false;
+  updateSendBtn();
+
+  let wrap=$('msgsWrap');
+  if(!wrap){renderMessages(true);wrap=$('msgsWrap');}
+  let el=Array.from(wrap.children).find(ch=>ch.dataset&&ch.dataset.mid===msgObj.id)||null;
+  if(!el){
+    el=document.createElement('div');
+    el.className='msg-asst';
+    el.dataset.mid=msgObj.id;
+    wrap.appendChild(el);
+  }
+  el.innerHTML=
+    '<details class="think" style="display:none"><summary>Размышления</summary><div class="think-body"></div></details>'+
+    '<div class="prose"><div class="prose-tail"><p><span class="cursor"></span></p></div></div>';
+  const det=el.querySelector('details');
+  const sum=el.querySelector('summary');
+  const tbody=el.querySelector('.think-body');
+  const prose=el.querySelector('.prose');
+  let tailEl=prose.querySelector('.prose-tail');
+  let renderedStableCount=0;
+
+  const apiMsgs=[];
+  if(state.samp.sys_prompt && state.samp.sys_prompt.trim()){
+    apiMsgs.push({role:'system',content:state.samp.sys_prompt.trim()});
+  }
+  chat.messages.filter(m=>m.id!==msgObj.id).forEach(m=>apiMsgs.push({role:m.role,content:m.content}));
+
+  const body={
+    model:(state.health&&state.health.model)||'qmx',
+    messages:apiMsgs,
+    temperature:Number(state.samp.temp)||0,
+    max_tokens:parseInt(state.samp.max_tokens,10)||4096,
+    top_p:Number(state.samp.top_p)||0.9,
+    top_k:parseInt(state.samp.top_k,10)||40,
+    repeat_penalty:Number(state.samp.rep_penalty)||1.05,
+    stream:true
+  };
+  if(state.samp.seed!==''){
+    const sv=parseInt(state.samp.seed,10);
+    if(!isNaN(sv)) body.seed=sv;
+  }
+  if($('optJson').checked) body.response_format={type:'json_object'};
+
+  let raw='',chunks=0,thinkStart=0,thinkDur=0,wasThinking=false,autoCollapsed=false,rafId=0;
+  const t0=performance.now();
+  const myCtrl=new AbortController();
+  state.ctrl=myCtrl;
+
+  function paintNow(){
+    rafId=0;
+    if(state.ctrl!==myCtrl) return;
+    const pt=Boolean(state.health&&state.health.prefill_think);const st=splitThink(raw,pt);
+    if(st.hasThink){
+      det.style.display='block';
+      if(st.thinking){
+        if(!thinkStart) thinkStart=performance.now();
+        if(!wasThinking){det.open=true;wasThinking=true;}
+        det.classList.add('live');
+        thinkDur=(performance.now()-thinkStart)/1000;
+        sum.textContent=`Размышления… (${thinkDur.toFixed(1)} с)`;
+        tbody.textContent=st.thinkText;
+        tbody.scrollTop=tbody.scrollHeight;
+      }else{
+        det.classList.remove('live');
+        if(wasThinking&&!autoCollapsed){
+          thinkDur=(performance.now()-thinkStart)/1000;
+          det.open=false;
+          autoCollapsed=true;
+        }
+        sum.textContent=thinkDur>0?`Размышления (${thinkDur.toFixed(1)} с)`:'Размышления';
+        tbody.textContent=st.thinkText;
+      }
+    }
+    if(st.answerText){
+      prose.style.display='block';
+      const split=splitStableMdBlocks(st.answerText);
+      if(split.stableBlocks.length<renderedStableCount){
+        prose.innerHTML='<div class="prose-tail"></div>';
+        tailEl=prose.querySelector('.prose-tail');
+        renderedStableCount=0;
+      }
+      while(renderedStableCount<split.stableBlocks.length){
+        const blkHtml=renderMd(split.stableBlocks[renderedStableCount],false);
+        if(blkHtml) tailEl.insertAdjacentHTML('beforebegin',blkHtml);
+        renderedStableCount++;
+      }
+      tailEl.innerHTML=renderMd(split.tail,true);
+    }else if(st.thinking){
+      prose.style.display='none';
+    }
+    if(!state.scrolledUp) scrollBottom(false);
+  }
+  function schedulePaint(){
+    if(state.ctrl!==myCtrl) return;
+    if(!rafId) rafId=requestAnimationFrame(paintNow);
+  }
+
+  try{
+    const resp=await fetch('/v1/chat/completions',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:myCtrl.signal
+    });
+    if(!resp.ok) throw new Error('HTTP '+resp.status);
+    const rd=resp.body.getReader(),dec=new TextDecoder();
+    let buf='',tFirst=0;
+    while(true){
+      if(state.ctrl!==myCtrl) break;
+      const {value,done}=await rd.read();
+      if(done) break;
+      buf+=dec.decode(value,{stream:true});
+      const lines=buf.split('\n');
+      buf=lines.pop();
+      for(const ln of lines){
+        if(state.ctrl!==myCtrl) break;
+        if(!ln.startsWith('data: ')) continue;
+        const p=ln.slice(6).trim();
+        if(p==='[DONE]') continue;
+        try{
+          const j=JSON.parse(p);
+          const d=j.choices&&j.choices[0]&&j.choices[0].delta&&j.choices[0].delta.content;
+          if(d){
+            const now=performance.now();
+            if(!tFirst) tFirst=now;
+            raw+=d;chunks++;
+            schedulePaint();
+            if(state.ctrl===myCtrl){
+              const dt=(now-t0)/1000;
+              const decTps=chunks>1?((chunks-1)/Math.max((now-tFirst)/1000,0.001)):(chunks/Math.max(dt,0.001));
+              const tEl=$('tpsLbl');
+              tEl.textContent=`${chunks} tok · ${decTps.toFixed(1)} tok/s`;
+              tEl.title=`Decode: ${decTps.toFixed(1)} tok/s | TTFT: ${Math.round(tFirst-t0)} ms | Total: ${(chunks/Math.max(dt,0.001)).toFixed(1)} tok/s`;
+            }
+          }
+        }catch(_){}
+      }
+    }
+    if(rafId){cancelAnimationFrame(rafId);rafId=0;}
+    const fin=splitThink(raw,Boolean(state.health&&state.health.prefill_think));
+    msgObj.raw=(Boolean(state.health&&state.health.prefill_think)&&!/^\s*<think>/i.test(raw))?('<think>\n'+raw):raw;
+    msgObj.thinkDur=thinkDur;
+    msgObj.interrupted=fin.thinking;
+    msgObj.content=fin.answerText||fin.thinkText||raw;
+  }catch(e){
+    if(rafId){cancelAnimationFrame(rafId);rafId=0;}
+    if(e.name!=='AbortError'){
+      msgObj.raw=raw?raw+'\n\n[Error: '+e.message+']':'[Error: '+e.message+']';
+      msgObj.content=msgObj.raw;
+    }else{
+      const fin=splitThink(raw,Boolean(state.health&&state.health.prefill_think));
+      msgObj.raw=(Boolean(state.health&&state.health.prefill_think)&&!/^\s*<think>/i.test(raw))?('<think>\n'+raw):raw;
+      msgObj.thinkDur=thinkDur;
+      msgObj.interrupted=fin.thinking;
+      msgObj.content=fin.answerText||fin.thinkText||raw;
+    }
+  }finally{
+    const isCurrent=(state.ctrl===myCtrl);
+    if(isCurrent){
+      state.ctrl=null;
+      state.streaming=false;
+      updateSendBtn();
+    }
+    saveChats();
+    if(state.activeId===chat.id && !state.streaming){
+      renderMessages(false);
+    }
+    if(isCurrent){
+      refreshHealth();
+    }
+  }
+}
+
+function sendPrompt(override){
+  if(state.streaming){stopStream();return;}
+  if(state.reloading){showToast('Идёт загрузка модели…');return;}
+  const text=(override!==undefined?override:$('promptInput').value).trim();
+  if(!text) return;
+
+  let chat=activeChat();
+  if(!chat){
+    const title=text.replace(/\s+/g,' ').slice(0,42)+(text.length>42?'…':'');
+    chat={id:'c-'+Date.now(),title,messages:[]};
+    state.chats.unshift(chat);
+    state.activeId=chat.id;
+  }
+  chat.messages.push({id:'m-'+Date.now(),role:'user',content:text});
+  const asst={id:'m-'+(Date.now()+1),role:'assistant',content:'',raw:''};
+  chat.messages.push(asst);
+
+  $('promptInput').value='';
+  autoResize();
+  saveChats();
+  renderSidebar();
+  renderMessages(true);
+  runGeneration(chat,asst);
+}
+
+/* Events */
+$('newChatBtn').onclick=()=>{
+  stopStream();
+  state.activeId=null;
+  state.pendingDel=null;
+  $('tpsLbl').textContent='';
+  renderSidebar();
+  renderMessages(false);
+  closeMob();
+  switchTab('chat');
+  $('promptInput').focus();
+};
+$('searchInput').oninput=e=>{state.search=e.target.value;renderSidebar();};
+$('chatList').onclick=e=>{
+  const sel=e.target.closest('[data-chat]');
+  if(sel){
+    stopStream();
+    state.activeId=sel.dataset.chat;
+    state.pendingDel=null;
+    state.scrolledUp=false;
+    renderSidebar();
+    renderMessages(true);
+    switchTab('chat');
+    closeMob();
+    return;
+  }
+  const del=e.target.closest('[data-del]');
+  if(del){state.pendingDel=del.dataset.del;renderSidebar();return;}
+  const yes=e.target.closest('[data-del-yes]');
+  if(yes){
+    const id=yes.dataset.delYes;
+    if(state.activeId===id) stopStream();
+    state.chats=state.chats.filter(c=>c.id!==id);
+    if(state.activeId===id) state.activeId=state.chats.length?state.chats[0].id:null;
+    state.pendingDel=null;
+    saveChats();
+    renderSidebar();
+    renderMessages(true);
+    showToast('Диалог удалён');
+    return;
+  }
+  if(e.target.closest('[data-del-no]')){state.pendingDel=null;renderSidebar();}
+};
+
+$('exportBtn').onclick=()=>{
+  const chat=activeChat();
+  if(!chat||!chat.messages.length){showToast('Диалог пуст');return;}
+  const mname=(state.health&&state.health.model)||'QMX';
+  const md=chat.messages.map(m=>`### ${m.role==='user'?'Вы':mname}\n\n${m.content}`).join('\n\n---\n\n');
+  copyText(md,'Диалог скопирован в Markdown');
+};
+
+$('feedInner').onclick=e=>{
+  const sg=e.target.closest('[data-sugg]');
+  if(sg){sendPrompt(sg.dataset.sugg);return;}
+  const cc=e.target.closest('.code-copy');
+  if(cc){copyText(decodeURIComponent(cc.dataset.code),'Код скопирован');return;}
+  const cm=e.target.closest('[data-copy-msg]');
+  if(cm){
+    const chat=activeChat();
+    const m=chat&&chat.messages.find(x=>x.id===cm.dataset.copyMsg);
+    if(m) copyText(m.content,'Ответ скопирован');
+    return;
+  }
+  if(e.target.closest('#regenBtn')){
+    const chat=activeChat();
+    if(!chat||state.streaming||chat.messages.length<2) return;
+    const last=chat.messages[chat.messages.length-1];
+    if(last.role!=='assistant') return;
+    last.content='';last.raw='';last.thinkDur=0;last.interrupted=false;
+    renderMessages(true);
+    runGeneration(chat,last);
+  }
+};
+
+$('feed').addEventListener('scroll',()=>{
+  const f=$('feed');
+  const dist=f.scrollHeight-f.scrollTop-f.clientHeight;
+  state.scrolledUp=dist>100;
+  $('scrollBtn').classList.toggle('show',dist>260);
+});
+$('scrollBtn').onclick=()=>{state.scrolledUp=false;scrollBottom(true);};
+
+$('promptInput').oninput=()=>{autoResize();updateSendBtn();};
+$('promptInput').onkeydown=e=>{
+  if(e.key==='Enter'&&!e.shiftKey){
+    e.preventDefault();
+    if(!state.streaming && !$('sendBtn').disabled) sendPrompt();
+  }
+};
+$('sendBtn').onclick=()=>sendPrompt();
+
+/* Diagnostics */
+function formatDiagReport(d){
+  const nRounds=Array.isArray(d.rounds)?d.rounds.length:0;
+  const statusStr=d.status!=='ok'?'FAIL':(d.checksum_consistent===false?'WARN (checksum mismatch)':'PASS');
+  const lines=[
+    `### QMX Hardware Test Report (v${d.version})`,
+    `- **Platform:** ${d.os} (${d.arch})`,
+    `- **Model:** \`${d.model}\` (ctx=${d.ctx}, mode=${d.mode}, kv=${d.kv_type})`,
+    `- **Backend:** \`${d.backend}\` | **Threads:** ${d.threads} | **Arena:** ${(d.arena_kb/1024).toFixed(2)} MB`,
+    `- **Accelerator:** \`${d.accel||'CPU only'}\``
+  ];
+  if(d.budget_profile){
+    lines.push(`- **Profile:** \`${d.budget_profile}\` (${nRounds||d.rounds_completed||1} rounds, warmup ${Number(d.warmup_ms||0).toFixed(1)} ms / prefill ${Number(d.warmup_prefill_tps||0).toFixed(2)} tok/s — excluded)`);
+  }
+  if(typeof d.prefill_min_tps==='number' && typeof d.prefill_max_tps==='number'){
+    lines.push(`- **Prefill (median):** **${Number(d.prefill_tps||0).toFixed(2)} tok/s** (min–max: ${d.prefill_min_tps.toFixed(2)}–${d.prefill_max_tps.toFixed(2)}, ±${Number(d.prefill_cv_pct||0).toFixed(1)}% CV, ${d.prefill_tokens} tok)`);
+    lines.push(`- **Decode (median):** **${Number(d.decode_tps||0).toFixed(2)} tok/s** (min–max: ${d.decode_min_tps.toFixed(2)}–${d.decode_max_tps.toFixed(2)}, ±${Number(d.decode_cv_pct||0).toFixed(1)}% CV, ${d.decode_tokens} tok)`);
+  }else{
+    lines.push(`- **Prefill:** **${Number(d.prefill_tps||0).toFixed(2)} tok/s** (${d.prefill_tokens} tok in ${Number(d.prefill_ms||0).toFixed(2)} ms)`);
+    lines.push(`- **Decode:** **${Number(d.decode_tps||0).toFixed(2)} tok/s** (${d.decode_tokens} tok in ${Number(d.decode_ms||0).toFixed(2)} ms)`);
+  }
+  const chkNote=(d.checksum_consistent===false)?'MISMATCH!':'consistent';
+  lines.push(`- **Step0 Checksum:** \`${Number(d.step0_checksum||0).toFixed(6)}\` (${chkNote}) | **Status:** ${statusStr}`);
+  if(nRounds>0){
+    const rSummary=d.rounds.map(r=>`R${r.round}: ${Number(r.prefill_tps||0).toFixed(1)}/${Number(r.decode_tps||0).toFixed(1)}`).join(', ');
+    lines.push(`- **Rounds (PF/DEC tok/s):** ${rSummary}`);
+  }
+  return lines.join('\n');
+}
+
+function renderDiagRoundsTable(d, liveRounds){
+  const rows=[];
+  if(d && typeof d.warmup_ms==='number'){
+    rows.push(
+      '<tr class="warmup-row"><td>Warmup (не учтён)</td>'+
+      '<td>'+esc(Number(d.warmup_prefill_tps||0).toFixed(2)+' tok/s ('+(d.warmup_prefill_tokens||0)+' tok)')+'</td>'+
+      '<td>'+esc(Number(d.warmup_decode_tps||0).toFixed(2)+' tok/s ('+(d.warmup_decode_tokens||0)+' tok)')+'</td>'+
+      '<td>—</td><td>прогрев</td></tr>'
+    );
+  }
+  const list=(d && Array.isArray(d.rounds))?d.rounds:(liveRounds||[]);
+  const baseChk=list.length?Number(list[0].step0_checksum):null;
+  for(const r of list){
+    const chk=Number(r.step0_checksum||0);
+    const mismatch=(baseChk!==null && Math.abs(chk-baseChk)>1e-4);
+    const tagCls=r.ok===false?'tag-err':(mismatch?'tag-warn':'tag-ok');
+    const tagTxt=r.ok===false?'ERR':(mismatch?'DIFF':'OK');
+    rows.push(
+      '<tr><td>Раунд '+esc(String(r.round))+'</td>'+
+      '<td>'+esc(Number(r.prefill_tps||0).toFixed(2)+' tok/s ('+(r.prefill_tokens||0)+' tok)')+'</td>'+
+      '<td>'+esc(Number(r.decode_tps||0).toFixed(2)+' tok/s ('+(r.decode_tokens||0)+' tok)')+'</td>'+
+      '<td>'+esc(chk.toFixed(6))+'</td>'+
+      '<td class="'+tagCls+'">'+tagTxt+'</td></tr>'
+    );
+  }
+  if(rows.length){
+    $('diagRoundsBody').innerHTML=rows.join('');
+    $('diagRoundsWrap').style.display='block';
+  }
+}
+
+$('diagCancelBtn').onclick=()=>{
+  if(state.diagCtrl){
+    try{ state.diagCtrl.abort(); }catch(_){}
+  }
+};
+
+$('diagRunBtn').onclick=async()=>{
+  if(state.diagCtrl) return;
+  const myCtrl=new AbortController();
+  state.diagCtrl=myCtrl;
+  $('diagRunBtn').disabled=true;
+  $('diagCancelBtn').style.display='inline-flex';
+  $('diagCancelBtn').disabled=false;
+  $('diagCopyBtn').disabled=true;
+  $('diagWarn').style.display='none';
+  $('diagGrid').style.display='none';
+  $('diagRoundsWrap').style.display='none';
+  $('diagRoundsBody').innerHTML='';
+  $('diagProgWrap').style.display='block';
+  $('diagProgFill').style.width='0%';
+  $('diagProgPct').textContent='0%';
+  $('diagProgText').textContent='Подготовка прогона…';
+  $('diagStatus').textContent='Выполняется адаптивный многораундовый тест железа…';
+
+  const liveRounds=[];
+  let finalResult=null;
+
+  try{
+    const r=await fetch('/v1/diagnostics?stream=1',{
+      method:'POST',
+      headers:{'Accept':'text/event-stream'},
+      signal:myCtrl.signal
+    });
+    const ct=(r.headers.get('content-type')||'').toLowerCase();
+    if(!r.ok){
+      let errMsg='HTTP '+r.status;
+      try{ const ed=await r.json(); if(ed&&ed.error&&ed.error.message) errMsg=ed.error.message; }catch(_){}
+      throw new Error(errMsg);
+    }
+
+    if(ct.includes('text/event-stream') && r.body){
+      const reader=r.body.getReader();
+      const dec=new TextDecoder();
+      let buf='';
+      const processBlock=blk=>{
+        let evName='message';
+        const dataLines=[];
+        for(const ln of blk.split(/\r?\n/)){
+          if(ln.startsWith('event:')) evName=ln.slice(6).trim();
+          else if(ln.startsWith('data:')) dataLines.push(ln.slice(5).trim());
+        }
+        if(!dataLines.length) return;
+        let payload=null;
+        try{ payload=JSON.parse(dataLines.join('\n')); }catch(_){ return; }
+        if(evName==='phase'){
+          if(payload.phase==='warmup'){
+            $('diagProgText').textContent=`Прогрев (не учтён) · ${payload.prefill_tokens}+${payload.decode_tokens} tok…`;
+          }else if(payload.phase==='round'){
+            $('diagProgText').textContent=`Раунд ${payload.round}/${payload.rounds_total} (${payload.budget_profile||'auto'}) · старт…`;
+          }
+        }else if(evName==='progress'){
+          const pct=Math.max(0,Math.min(100,Number(payload.pct||0)));
+          $('diagProgFill').style.width=pct+'%';
+          $('diagProgPct').textContent=pct+'%';
+          const tpsStr=payload.live_tps>0?` · ~${Number(payload.live_tps).toFixed(1)} tok/s`:'';
+          if(payload.stage==='warmup_prefill'||payload.stage==='warmup_decode'){
+            const stLbl=payload.stage==='warmup_prefill'?'Warmup Prefill':'Warmup Decode';
+            $('diagProgText').textContent=`${stLbl} ${payload.done}/${payload.total} tok${tpsStr}`;
+          }else if(payload.stage==='prefill'||payload.stage==='decode'){
+            const stLbl=payload.stage==='prefill'?'Prefill':'Decode';
+            $('diagProgText').textContent=`Раунд ${payload.round}/${payload.rounds_total} · ${stLbl} ${payload.done}/${payload.total} tok${tpsStr}`;
+          }else if(payload.stage==='done'){
+            $('diagProgText').textContent=`Завершено (${payload.round}/${payload.rounds_total} раундов)`;
+          }
+        }else if(evName==='round_done'){
+          liveRounds.push(payload);
+          renderDiagRoundsTable(null,liveRounds);
+        }else if(evName==='result'){
+          finalResult=payload;
+        }
+      };
+
+      for(;;){
+        const {done,value}=await reader.read();
+        if(done) break;
+        buf+=dec.decode(value,{stream:true});
+        let sep;
+        while((sep=buf.indexOf('\n\n'))!==-1){
+          const blk=buf.slice(0,sep);
+          buf=buf.slice(sep+2);
+          processBlock(blk);
+        }
+      }
+      if(buf.trim()) processBlock(buf);
+    }else{
+      finalResult=await r.json();
+    }
+
+    if(!finalResult) throw new Error('Пустой ответ диагностики');
+    const d=finalResult;
+    if(d.status!=='ok') throw new Error((d.error&&d.error.message)||'Diag failed');
+
+    $('diagProgFill').style.width='100%';
+    $('diagProgPct').textContent='100%';
+    const nR=Array.isArray(d.rounds)?d.rounds.length:(d.rounds_completed||1);
+    if(d.checksum_consistent===false){
+      $('diagStatus').innerHTML='<span class="warn">WARN</span> — тест завершён, но обнаружено расхождение step0_checksum между раундами.';
+      $('diagWarn').textContent='Внимание: step0_checksum различается между раундами. Проверьте стабильность GPU/RAM или драйвера.';
+      $('diagWarn').style.display='block';
+    }else{
+      $('diagStatus').innerHTML='<span class="ok">PASS</span> — численный и скоростной тест пройден ('+esc(String(nR))+' раундов, профиль '+esc(d.budget_profile||'single')+').';
+    }
+
+    const hasSpread=(typeof d.prefill_min_tps==='number' && typeof d.prefill_max_tps==='number');
+    const pfSub=hasSpread?(`${d.prefill_min_tps.toFixed(1)}–${d.prefill_max_tps.toFixed(1)} · ±${Number(d.prefill_cv_pct||0).toFixed(1)}% CV`):`${d.prefill_tokens} tok`;
+    const decSub=hasSpread?(`${d.decode_min_tps.toFixed(1)}–${d.decode_max_tps.toFixed(1)} · ±${Number(d.decode_cv_pct||0).toFixed(1)}% CV`):`${d.decode_tokens} tok`;
+    const accCompact=d.accel?formatCompactAccel(d.accel):'CPU only';
+    const items=[
+      ['Prefill (медиана)',Number(d.prefill_tps||0).toFixed(2)+' tok/s',pfSub,''],
+      ['Decode (медиана)',Number(d.decode_tps||0).toFixed(2)+' tok/s',decSub,''],
+      ['Step0 Checksum',Number(d.step0_checksum||0).toFixed(6),d.checksum_consistent===false?'расхождение!':`стабильно (${nR}/${nR})`,''],
+      ['Ускоритель',accCompact,d.backend+' / '+d.threads+'T',d.accel||'CPU only'],
+      ['Платформа',d.os+' ('+d.arch+')',d.mode+' / '+String(d.kv_type||'').toUpperCase(),''],
+      ['Профиль / Warmup',d.budget_profile||'single',typeof d.warmup_ms==='number'?(`warmup ${d.warmup_ms.toFixed(0)} ms (не учтён)`):`ctx=${d.ctx}`,'']
+    ];
+    $('diagGrid').innerHTML=items.map(([k,v,sub,tip])=>
+      '<div class="metric"'+(tip?(' title="'+esc(tip)+'"'):'')+'>'+
+      '<div class="k">'+esc(k)+'</div>'+
+      '<div class="v">'+esc(v)+'</div>'+
+      (sub?('<div class="sub">'+esc(sub)+'</div>'):'')+
+      '</div>'
+    ).join('');
+    $('diagGrid').style.display='grid';
+    renderDiagRoundsTable(d,liveRounds);
+
+    state.lastReport=formatDiagReport(d);
+    $('diagReport').textContent=state.lastReport;
+    $('diagReportCard').style.display='block';
+    $('diagCopyBtn').disabled=false;
+  }catch(e){
+    if(e && e.name==='AbortError'){
+      $('diagStatus').textContent='Тест отменён пользователем.';
+      $('diagProgText').textContent='Отменено';
+    }else{
+      $('diagStatus').innerHTML='<span class="err">FAIL</span> — '+esc(e.message);
+    }
+  }finally{
+    if(state.diagCtrl===myCtrl) state.diagCtrl=null;
+    $('diagRunBtn').disabled=false;
+    $('diagCancelBtn').style.display='none';
+    refreshHealth();
+  }
+};
+$('diagCopyBtn').onclick=()=>{if(state.lastReport) copyText(state.lastReport,'Отчёт скопирован');};
+
+syncSampToUI();
+bindSampInputs();
+renderSidebar();
+renderMessages(false);
+updateSendBtn();
+refreshHealth();
+refreshRuntimeConfig();
+})();
+</script>
+</body>
+</html>

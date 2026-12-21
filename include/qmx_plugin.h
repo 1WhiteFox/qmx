@@ -11,6 +11,7 @@ extern "C" {
 
 #define QMX_PLUGIN_ABI_VERSION      0x00010000u
 #define QMX_PLUGIN_ABI_VERSION_1_1  0x00010100u
+#define QMX_PLUGIN_ABI_VERSION_1_2  0x00010200u
 #define QMX_MAX_PLUGINS             32
 #define QMX_PLUGIN_ENTRY_SYMBOL     "qmx_plugin_entry"
 
@@ -90,6 +91,9 @@ int                  qmx_plugin_count(void);
 const QmxPluginDesc *qmx_plugin_get(int index);
 const QmxPluginDesc *qmx_plugin_find(const char *name);
 const QmxPluginDesc *qmx_plugin_find_accel(const char *name_or_kind);
+int                  qmx_plugin_probe_accel_devices(const char *name_or_kind,
+                                                    QmxAccelDeviceInfo *out_devs,
+                                                    int max_devs);
 
 int  qmx_plugin_open_reader(const char *uri, QmxReader *out_reader);
 int  qmx_plugin_exec_layer(void *model_ptr, QmxBackend backend, uint32_t layer_idx, int batch_size, int base_pos);

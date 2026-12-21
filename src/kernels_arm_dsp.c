@@ -105,7 +105,10 @@ static void arm_dsp_matmul_tiled(float         * QMX_RESTRICT out,
             float tile_comb_scale = is_row_scaled ? 0.0f : (w->scales[tile_idx] * x_sc);
             const uint16_t *row_sc = is_row_scaled ? (scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS) : NULL;
             const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
-            memcpy(xp_pairs, xq16 + (size_t)tc * QMX_TILE_COLS, sizeof(xp_pairs));
+            const uint8_t *xq_bytes = (const uint8_t *)(xq16 + (size_t)tc * QMX_TILE_COLS);
+            for (uint32_t k = 0; k < 16u; k++) {
+                xp_pairs[k] = qmx_load_u32_le(xq_bytes + k * 4u);
+            }
 
             for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
                 if (r_base + lr >= orig_rows) break;
@@ -159,9 +162,8 @@ static int32_t arm_dsp_dot_q8(const int8_t  * QMX_RESTRICT q8,
     int32_t acc = 0;
     uint32_t i = 0;
     for (; i + 3u < n; i += 4u) {
-        uint32_t q_p0, q_p1;
-        memcpy(&q_p0, q16 + i, sizeof(uint32_t));
-        memcpy(&q_p1, q16 + i + 2u, sizeof(uint32_t));
+        uint32_t q_p0 = qmx_load_u32_le((const uint8_t *)(q16 + i));
+        uint32_t q_p1 = qmx_load_u32_le((const uint8_t *)(q16 + i + 2u));
         uint32_t k_p0 = pack_i16_pair((int16_t)k8[i], (int16_t)k8[i + 1u]);
         uint32_t k_p1 = pack_i16_pair((int16_t)k8[i + 2u], (int16_t)k8[i + 3u]);
         acc = arm_smlad(acc, k_p0, q_p0);

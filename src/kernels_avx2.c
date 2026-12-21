@@ -163,8 +163,7 @@ QMX_AVX2_TARGET
 static inline __m256i avx2_dot_tern_row(const uint8_t *tile_ptr, uint32_t lr, __m256i vx, __m256i ones16,
                                         __m256i tern_shuf, __m256i tern_m0, __m256i tern_m1,
                                         __m256i tern_m2, __m256i tern_m3, __m256i tern_lut) {
-    uint64_t raw64 = 0;
-    memcpy(&raw64, tile_ptr + lr * 8u, sizeof(raw64));
+    uint64_t raw64 = qmx_load_u64_le(tile_ptr + lr * 8u);
     __m256i vb = _mm256_shuffle_epi8(_mm256_set1_epi64x((long long)raw64), tern_shuf);
     __m256i c0 = _mm256_and_si256(vb, tern_m0);
     __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(vb, 2), tern_m1);
@@ -181,8 +180,7 @@ static inline __m256i avx2_dot_tern_row(const uint8_t *tile_ptr, uint32_t lr, __
 QMX_AVX2_TARGET
 static inline __m256i avx2_dot_bin_row(const uint8_t *tile_ptr, uint32_t lr, __m256i vx, __m256i ones16,
                                        __m256i bin_shuf, __m256i bin_bits, __m256i two_u8, __m256i one_u8) {
-    uint32_t raw32 = 0;
-    memcpy(&raw32, tile_ptr + lr * 4u, sizeof(raw32));
+    uint32_t raw32 = qmx_load_u32_le(tile_ptr + lr * 4u);
     __m256i vb = _mm256_shuffle_epi8(_mm256_set1_epi32((int)raw32), bin_shuf);
     __m256i eq = _mm256_cmpeq_epi8(_mm256_and_si256(vb, bin_bits), bin_bits);
     __m256i vw = _mm256_sub_epi8(_mm256_and_si256(eq, two_u8), one_u8);
@@ -598,7 +596,7 @@ static void avx2_matmul_lowbit(float * QMX_RESTRICT out, const int8_t * QMX_REST
     }
 }
 
-QMX_AVX2_TARGET
+QMX_AVX2_TARGET QMX_ALIGN_STACK_ENTRY
 static void avx2_matmul_tiled(float         * QMX_RESTRICT out,
                               const int8_t  * QMX_RESTRICT xq,
                               const int16_t * QMX_RESTRICT xq16,
@@ -621,7 +619,7 @@ static void avx2_matmul_tiled(float         * QMX_RESTRICT out,
     QMX_MSVC_ZEROUPPER();
 }
 
-QMX_AVX2_TARGET
+QMX_AVX2_TARGET QMX_ALIGN_STACK_ENTRY
 static void avx2_matmul_tiled_eo(float         * QMX_RESTRICT out,
                                  const int8_t  * QMX_RESTRICT xq,
                                  const int8_t  * QMX_RESTRICT xq_eo,
@@ -743,36 +741,41 @@ static void avx2_matmul_q4_batch4(float * const *dst_batch,
                     xscales_batch[2][tc], xscales_batch[3][tc]);
                 __m256 xs8 = _mm256_insertf128_ps(_mm256_castps128_ps256(xs4), xs4, 1);
 
-                __m256 vws0, vws1, vws2, vws3;
-                if (is_row_scaled) {
-                    const uint16_t *rs = scales_f16 + (size_t)tid * QMX_TILE_ROWS + h_lr;
-                    __m128 s03 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)(rs + 0u)));
-                    __m128 s47 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)(rs + 4u)));
-                    vws0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(s03, s03, 0x00)), _mm_shuffle_ps(s03, s03, 0x55), 1);
-                    vws1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(s03, s03, 0xAA)), _mm_shuffle_ps(s03, s03, 0xFF), 1);
-                    vws2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(s47, s47, 0x00)), _mm_shuffle_ps(s47, s47, 0x55), 1);
-                    vws3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(s47, s47, 0xAA)), _mm_shuffle_ps(s47, s47, 0xFF), 1);
-                } else {
-                    vws0 = _mm256_set1_ps(w->scales[tid]);
-                    vws1 = vws0; vws2 = vws0; vws3 = vws0;
-                }
+                const uint16_t *rs = is_row_scaled ? (scales_f16 + (size_t)tid * QMX_TILE_ROWS + h_lr) : NULL;
+                __m256 wxs_tile = is_row_scaled ? _mm256_setzero_ps() : _mm256_mul_ps(_mm256_set1_ps(w->scales[tid]), xs8);
 
-                #define Q4_YMM_B4_PAIR(LR, VWS, ACC) do { \
+                #define Q4_YMM_B4_PAIR(PAIR_IDX, LR, ACC) do { \
                     __m256i raw = _mm256_loadu_si256((const __m256i *)(tp + (LR) * 16u)); \
                     __m256i lo  = _mm256_and_si256(raw, mask0f); \
                     __m256i hi  = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f); \
-                    __m256i p0 = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e0 + 0u)))), _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e0 + 16u))))), ones16); \
-                    __m256i p1 = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e1 + 0u)))), _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e1 + 16u))))), ones16); \
-                    __m256i p2 = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e2 + 0u)))), _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e2 + 16u))))), ones16); \
-                    __m256i p3 = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e3 + 0u)))), _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e3 + 16u))))), ones16); \
+                    __m256  vws; \
+                    if (is_row_scaled) { \
+                        uint32_t h2 = (uint32_t)rs[(PAIR_IDX) * 2u] | ((uint32_t)rs[(PAIR_IDX) * 2u + 1u] << 16u); \
+                        __m128 rs2 = _mm_cvtph_ps(_mm_cvtsi32_si128((int)h2)); \
+                        vws = _mm256_mul_ps(_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(rs2, rs2, 0x00)), _mm_shuffle_ps(rs2, rs2, 0x55), 1), xs8); \
+                    } else { \
+                        vws = wxs_tile; \
+                    } \
+                    __m256i p0 = _mm256_madd_epi16(_mm256_add_epi16( \
+                        _mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e0 + 0u)))), \
+                        _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e0 + 16u))))), ones16); \
+                    __m256i p1 = _mm256_madd_epi16(_mm256_add_epi16( \
+                        _mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e1 + 0u)))), \
+                        _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e1 + 16u))))), ones16); \
+                    __m256i p2 = _mm256_madd_epi16(_mm256_add_epi16( \
+                        _mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e2 + 0u)))), \
+                        _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e2 + 16u))))), ones16); \
+                    __m256i p3 = _mm256_madd_epi16(_mm256_add_epi16( \
+                        _mm256_maddubs_epi16(lo, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e3 + 0u)))), \
+                        _mm256_maddubs_epi16(hi, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(e3 + 16u))))), ones16); \
                     __m256i s8 = _mm256_sub_epi32(avx2_reduce2x4_epi32(p0, p1, p2, p3), bias8); \
-                    ACC = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps((VWS), xs8), ACC); \
+                    ACC = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), vws, ACC); \
                 } while (0)
 
-                Q4_YMM_B4_PAIR(h_lr + 0u, vws0, a0);
-                Q4_YMM_B4_PAIR(h_lr + 2u, vws1, a1);
-                Q4_YMM_B4_PAIR(h_lr + 4u, vws2, a2);
-                Q4_YMM_B4_PAIR(h_lr + 6u, vws3, a3);
+                Q4_YMM_B4_PAIR(0u, h_lr + 0u, a0);
+                Q4_YMM_B4_PAIR(1u, h_lr + 2u, a1);
+                Q4_YMM_B4_PAIR(2u, h_lr + 4u, a2);
+                Q4_YMM_B4_PAIR(3u, h_lr + 6u, a3);
                 #undef Q4_YMM_B4_PAIR
             }
 
@@ -835,10 +838,14 @@ static void avx2_matmul_q8_batch4(float * const *dst_batch,
                     size_t x_off = (size_t)tc * QMX_TILE_COLS;
                     #define AVX2_Q8_B4_STEP(B_IDX, VA_REG) do { \
                         __m256i vx = _mm256_loadu_si256((const __m256i *)(xq_batch[B_IDX] + x_off)); \
-                        __m256i r0 = avx2_dot_q8_row(tp, lr + 0u, vx, ones16); \
-                        __m256i r1 = avx2_dot_q8_row(tp, lr + 1u, vx, ones16); \
-                        __m256i r2 = avx2_dot_q8_row(tp, lr + 2u, vx, ones16); \
-                        __m256i r3 = avx2_dot_q8_row(tp, lr + 3u, vx, ones16); \
+                        __m256i vw0 = _mm256_loadu_si256((const __m256i *)(tp + (lr + 0u) * 32u)); \
+                        __m256i r0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vw0), _mm256_sign_epi8(vx, vw0)), ones16); \
+                        __m256i vw1 = _mm256_loadu_si256((const __m256i *)(tp + (lr + 1u) * 32u)); \
+                        __m256i r1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vw1), _mm256_sign_epi8(vx, vw1)), ones16); \
+                        __m256i vw2 = _mm256_loadu_si256((const __m256i *)(tp + (lr + 2u) * 32u)); \
+                        __m256i r2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vw2), _mm256_sign_epi8(vx, vw2)), ones16); \
+                        __m256i vw3 = _mm256_loadu_si256((const __m256i *)(tp + (lr + 3u) * 32u)); \
+                        __m256i r3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vw3), _mm256_sign_epi8(vx, vw3)), ones16); \
                         VA_REG = _mm_fmadd_ps(_mm_cvtepi32_ps(avx2_hsum4_epi32(r0, r1, r2, r3)), _mm_mul_ps(ws, _mm_set1_ps(xscales_batch[B_IDX][tc])), VA_REG); \
                     } while (0)
 
@@ -869,7 +876,7 @@ static void avx2_matmul_q8_batch4(float * const *dst_batch,
     }
 }
 
-QMX_AVX2_TARGET
+QMX_AVX2_TARGET QMX_ALIGN_STACK_ENTRY
 static void avx2_matmul_tiled_batch(float   * const *dst_batch,
                                     int8_t  * const *xq_batch,
                                     int8_t  * const *xq_eo_batch,
@@ -920,6 +927,7 @@ static void avx2_rmsnorm(float       * QMX_RESTRICT out,
                          const float * QMX_RESTRICT weight,
                          uint32_t size,
                          float eps) {
+    if (size == 0u) return;
     __m256 sum8 = _mm256_setzero_ps();
     uint32_t i = 0;
     for (; i + 7u < size; i += 8u) {
@@ -928,7 +936,7 @@ static void avx2_rmsnorm(float       * QMX_RESTRICT out,
     }
     float ss = avx2_hsum_ps(sum8);
     for (; i < size; i++) ss += x[i] * x[i];
-    float inv_rms = 1.0f / qmx_sqrtf(ss / (float)size + eps);
+    float inv_rms = 1.0f / _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(ss / (float)size + eps)));
     __m256 v_inv = _mm256_set1_ps(inv_rms);
     i = 0;
     for (; i + 7u < size; i += 8u) {
@@ -979,15 +987,17 @@ static int32_t avx2_dot_q8(const int8_t  * QMX_RESTRICT q8,
                            const int8_t  * QMX_RESTRICT k8,
                            uint32_t n) {
     (void)q16;
-    __m256i ones16 = _mm256_set1_epi16(1);
     __m256i acc = _mm256_setzero_si256();
     uint32_t i = 0;
     for (; i + 31u < n; i += 32u) {
         __m256i vq = _mm256_loadu_si256((const __m256i *)(q8 + i));
         __m256i vk = _mm256_loadu_si256((const __m256i *)(k8 + i));
-        __m256i aq = _mm256_abs_epi8(vq);
-        __m256i sk = _mm256_sign_epi8(vk, vq);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aq, sk), ones16));
+        __m256i q_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vq));
+        __m256i k_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vk));
+        __m256i q_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vq, 1));
+        __m256i k_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vk, 1));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(q_lo, k_lo));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(q_hi, k_hi));
     }
     int32_t sum = avx2_hsum_epi32(acc);
     QMX_MSVC_ZEROUPPER();
@@ -1055,6 +1065,7 @@ static void avx2_rmsnorm_quant(const float * QMX_RESTRICT x,
                                uint32_t size,
                                float eps) {
     (void)xq16;
+    if (size == 0u) return;
     __m256 sum8 = _mm256_setzero_ps();
     uint32_t i = 0;
     for (; i + 7u < size; i += 8u) {
@@ -1063,7 +1074,7 @@ static void avx2_rmsnorm_quant(const float * QMX_RESTRICT x,
     }
     float ss = avx2_hsum_ps(sum8);
     for (; i < size; i++) ss += x[i] * x[i];
-    float inv_rms = 1.0f / qmx_sqrtf(ss / (float)size + eps);
+    float inv_rms = 1.0f / _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(ss / (float)size + eps)));
     __m256 v_inv = _mm256_set1_ps(inv_rms);
 
     uint32_t full_groups = size / QMX_TILE_COLS;

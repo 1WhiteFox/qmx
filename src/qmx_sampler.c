@@ -57,17 +57,25 @@ void qmx_apply_repetition_penalty(float *logits, uint32_t vocab_size,
 
 int qmx_sample_argmax(const float *logits, uint32_t n) {
     if (!logits || n == 0u) return 0;
-    int max_i = 0;
-    float max_p = -3.402823466e+38f;
-    int found = 0;
-    for (uint32_t i = 0u; i < n; i++) {
+    uint32_t i = 0u;
+    while (i < n && !qmx_is_finite_f32(logits[i])) i++;
+    if (i >= n) return 0;
+    int max_i = (int)i;
+    float max_p = logits[i];
+    i++;
+    for (; i + 3u < n; i += 4u) {
+        float v0 = logits[i + 0u];
+        float v1 = logits[i + 1u];
+        float v2 = logits[i + 2u];
+        float v3 = logits[i + 3u];
+        if (!(v0 <= max_p) && qmx_is_finite_f32(v0)) { max_p = v0; max_i = (int)(i + 0u); }
+        if (!(v1 <= max_p) && qmx_is_finite_f32(v1)) { max_p = v1; max_i = (int)(i + 1u); }
+        if (!(v2 <= max_p) && qmx_is_finite_f32(v2)) { max_p = v2; max_i = (int)(i + 2u); }
+        if (!(v3 <= max_p) && qmx_is_finite_f32(v3)) { max_p = v3; max_i = (int)(i + 3u); }
+    }
+    for (; i < n; i++) {
         float v = logits[i];
-        if (!qmx_is_finite_f32(v)) continue;
-        if (!found || v > max_p) {
-            max_i = (int)i;
-            max_p = v;
-            found = 1;
-        }
+        if (!(v <= max_p) && qmx_is_finite_f32(v)) { max_p = v; max_i = (int)i; }
     }
     return max_i;
 }
@@ -90,8 +98,8 @@ int qmx_sample_ex(const float *logits, uint32_t n,
 
     for (uint32_t i = 0u; i < n; i++) {
         float v = logits[i];
-        if (!qmx_is_finite_f32(v)) continue;
         if (count == k && v <= cand_val[k - 1]) continue;
+        if (!qmx_is_finite_f32(v)) continue;
         int pos = count;
         if (count < k) count++;
         else pos = k - 1;
@@ -184,9 +192,11 @@ int qmx_check_stop_sequence(char *tail_window, size_t window_cap,
         tail_window[0] = '\0';
         tlen = 0;
     } else if (tlen + plen >= window_cap) {
-        size_t keep = window_cap / 2u;
+        size_t keep = window_cap - 1u - plen;
         if (keep > tlen) keep = tlen;
-        memmove(tail_window, tail_window + tlen - keep, keep);
+        if (keep > 0u) {
+            memmove(tail_window, tail_window + tlen - keep, keep);
+        }
         tail_window[keep] = '\0';
     }
     strncat(tail_window, piece, window_cap - strlen(tail_window) - 1u);

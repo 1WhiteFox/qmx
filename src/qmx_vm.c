@@ -125,6 +125,14 @@ static uint32_t qmx_pick_ws_chunk(uint32_t n_tr, int n_threads) {
     return chunk;
 }
 
+static int qmx_vm_batch_eo_ready(int8_t * const *xq_eo_batch, int32_t * const *xsums_batch, int batch_size) {
+    if (!xq_eo_batch || !xsums_batch || batch_size <= 0) return 0;
+    for (int b = 0; b < batch_size; b++) {
+        if (!xq_eo_batch[b] || !xsums_batch[b]) return 0;
+    }
+    return 1;
+}
+
 static void run_matmul_tr_range(const QmxBackendOps *ops,
                                 float * const *dst_batch,
                                 int8_t * const *xq_batch,
@@ -143,7 +151,7 @@ static void run_matmul_tr_range(const QmxBackendOps *ops,
     if (tr_start >= tr_end) return;
 
     if (batch_size >= 2 && ops->matmul_tiled_batch != NULL &&
-        (ops->prepare_act_eo == NULL || (xq_eo_batch != NULL && xsums_batch != NULL))) {
+        (ops->prepare_act_eo == NULL || qmx_vm_batch_eo_ready(xq_eo_batch, xsums_batch, batch_size))) {
         uint32_t r_base = tr_start * QMX_TILE_ROWS;
         uint32_t max_rows = (tr_end - tr_start) * QMX_TILE_ROWS;
         uint32_t sub_rows = w->rows - r_base;
@@ -341,6 +349,12 @@ typedef struct {
     volatile uint32_t    next_tr;
 } QmxFfnFusedJob;
 
+#ifndef QMX_NO_MALLOC
+#define QMX_FFN_B1_STRIP_TR 8u
+#else
+#define QMX_FFN_B1_STRIP_TR 2u
+#endif
+
 static void ffn_fused_strip_b1(const QmxFfnFusedJob *fj, uint32_t tr_s, uint32_t tr_e) {
     const QmxBackendOps *ops = fj->ops;
     uint32_t r_base = tr_s * QMX_TILE_ROWS;
@@ -348,10 +362,8 @@ static void ffn_fused_strip_b1(const QmxFfnFusedJob *fj, uint32_t tr_s, uint32_t
     uint32_t max_rows = (tr_e - tr_s) * QMX_TILE_ROWS;
     if (sub_rows > max_rows) sub_rows = max_rows;
 
-    QMX_ALIGNED(64) float g32[32];
-    QMX_ALIGNED(64) float u32[32];
-    float *gp[1] = { g32 };
-    float *up[1] = { u32 };
+    QMX_ALIGNED(64) float g_buf[QMX_FFN_B1_STRIP_TR * QMX_TILE_ROWS];
+    QMX_ALIGNED(64) float u_buf[QMX_FFN_B1_STRIP_TR * QMX_TILE_ROWS];
 
     uint32_t tile_off = tr_s * fj->n_tc;
     QmxTensor sg, su;
@@ -371,19 +383,22 @@ static void ffn_fused_strip_b1(const QmxFfnFusedJob *fj, uint32_t tr_s, uint32_t
     su.quant_type = fj->w_up->quant_type;
     su.tile_rows  = QMX_TILE_ROWS;
 
-    run_matmul_tr_range(ops, gp, fj->in_xq, fj->in_xq16, fj->in_xq_eo, fj->in_xsums, fj->in_xs,
-                        1, &sg, fj->n_tc, fj->g_tile_bytes, fj->g_sc_bytes, 0, 0u, tr_e - tr_s);
-    run_matmul_tr_range(ops, up, fj->in_xq, fj->in_xq16, fj->in_xq_eo, fj->in_xsums, fj->in_xs,
-                        1, &su, fj->n_tc, fj->u_tile_bytes, fj->u_sc_bytes, 0, 0u, tr_e - tr_s);
+    if (ops->matmul_tiled_eo != NULL && fj->in_xq_eo[0] != NULL && fj->in_xsums[0] != NULL) {
+        ops->matmul_tiled_eo(g_buf, fj->in_xq[0], fj->in_xq_eo[0], fj->in_xsums[0], fj->in_xs[0], &sg, 0);
+        ops->matmul_tiled_eo(u_buf, fj->in_xq[0], fj->in_xq_eo[0], fj->in_xsums[0], fj->in_xs[0], &su, 0);
+    } else {
+        ops->matmul_tiled(g_buf, fj->in_xq[0], fj->in_xq16[0], fj->in_xs[0], &sg, 0);
+        ops->matmul_tiled(u_buf, fj->in_xq[0], fj->in_xq16[0], fj->in_xs[0], &su, 0);
+    }
 
     uint32_t g_idx = r_base / QMX_TILE_COLS;
     int8_t  *oxq   = fj->out_xq[0] + r_base;
     int16_t *oxq16 = (fj->need_xq16 && fj->out_xq16[0]) ? (fj->out_xq16[0] + r_base) : NULL;
     float   *oxs   = fj->out_xs[0] + g_idx;
     if (ops->swiglu_quant) {
-        ops->swiglu_quant(g32, u32, oxq, oxq16, oxs, sub_rows);
+        ops->swiglu_quant(g_buf, u_buf, oxq, oxq16, oxs, sub_rows);
     } else {
-        qmx_swiglu_quant_scalar(g32, u32, oxq, oxq16, oxs, sub_rows);
+        qmx_swiglu_quant_scalar(g_buf, u_buf, oxq, oxq16, oxs, sub_rows);
     }
     if (ops->prepare_act_eo && fj->out_xq_eo[0] && fj->out_xsums[0]) {
         ops->prepare_act_eo(oxq, fj->out_xq_eo[0] + r_base, fj->out_xsums[0] + g_idx, sub_rows);
@@ -464,8 +479,9 @@ static void exec_ffn_fused_job(void *raw_ctx, int tid, int n_threads) {
         uint32_t tr_end = tr_start + chunk;
         if (tr_end > n_tr) tr_end = n_tr;
 
-        for (uint32_t s_tr = tr_start; s_tr < tr_end; s_tr += 2u) {
-            uint32_t e_tr = s_tr + 2u;
+        uint32_t step = (fj->batch_size > 1) ? 2u : QMX_FFN_B1_STRIP_TR;
+        for (uint32_t s_tr = tr_start; s_tr < tr_end; s_tr += step) {
+            uint32_t e_tr = s_tr + step;
             if (e_tr > tr_end) e_tr = tr_end;
 #ifndef QMX_NO_MALLOC
             if (fj->batch_size > 1) ffn_fused_strip_batch(fj, s_tr, e_tr);
@@ -537,8 +553,8 @@ static void dispatch_matmul_batch_parallel(QmxModel *model,
     job.next_tr       = 0u;
 
     int n_th = model->num_threads;
-    size_t work_elems = (size_t)w->rows * (size_t)w->cols * (size_t)batch_size;
-    if (model->pool && n_th > 1 && n_tr >= 8u && work_elems >= 65536u) {
+    uint64_t work_elems = (uint64_t)w->rows * (uint64_t)w->cols * (uint64_t)batch_size;
+    if (model->pool && n_th > 1 && n_tr >= 8u && work_elems >= 65536ULL) {
         int pool_n = qmx_pool_size(model->pool);
         if (n_th > pool_n) n_th = pool_n;
         if ((uint32_t)n_th > n_tr / 2u) n_th = (int)(n_tr / 2u);
@@ -550,7 +566,7 @@ static void dispatch_matmul_batch_parallel(QmxModel *model,
     }
 
     if (batch_size >= 2 && ops->matmul_tiled_batch != NULL &&
-        (ops->prepare_act_eo == NULL || (xq_eo_batch != NULL && xsums_batch != NULL))) {
+        (ops->prepare_act_eo == NULL || qmx_vm_batch_eo_ready(xq_eo_batch, xsums_batch, batch_size))) {
         ops->matmul_tiled_batch(dst_batch, xq_batch, xq_eo_batch, xsums_batch, xscales_batch,
                                 batch_size, w, accumulate);
         return;
@@ -627,9 +643,10 @@ static void exec_stream_parallel_job(void *raw_ctx, int tid, int n_threads) {
     const QmxTensor *w = pj->w;
     uint8_t *my_data   = pj->data_base + (size_t)tid * pj->data_stride;
     uint8_t *my_scales = pj->scales_base ? (pj->scales_base + (size_t)tid * pj->scales_stride) : NULL;
-    int use_eo = (ops->matmul_tiled_eo != NULL && pj->xq_eo_batch != NULL && pj->xsums_batch != NULL);
+    int eo_ready = qmx_vm_batch_eo_ready(pj->xq_eo_batch, pj->xsums_batch, pj->batch_size);
+    int use_eo = (ops->matmul_tiled_eo != NULL && eo_ready);
     int use_batch = (pj->batch_size >= 2 && ops->matmul_tiled_batch != NULL &&
-                     (ops->prepare_act_eo == NULL || (pj->xq_eo_batch != NULL && pj->xsums_batch != NULL)));
+                     (ops->prepare_act_eo == NULL || eo_ready));
     uint32_t local_reads = 0u;
     uint64_t local_bytes = 0u;
 
@@ -1151,8 +1168,10 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
     uint32_t cap = (emb->scales != NULL && tile_bytes > 0u)
                  ? (uint32_t)(((size_t)s->stream_tile_cap * 512u) / tile_bytes)
                  : s->stream_tile_cap;
+    if (cap == 0u) cap = 1u;
     uint64_t pay_base = model->payload_offset_64;
     float *cached_vec = s->emb_cache_vecs + (size_t)victim * dim;
+    int read_err = 0;
 
     for (uint32_t tc_start = 0; tc_start < n_tc; tc_start += cap) {
         uint32_t chunk_tc = n_tc - tc_start;
@@ -1166,6 +1185,7 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
         if (emb->scales != NULL) {
             if (qmx_stream_read_bytes(model, d_pos, s->stream_data_buf, d_bytes) != 0) {
                 memset(cached_vec, 0, (size_t)dim * sizeof(float));
+                read_err = 1;
                 break;
             }
             chunk_scales = (const float *)((const uint8_t *)emb->scales + (size_t)tile_idx * sc_tile_bytes);
@@ -1175,6 +1195,7 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
             if (qmx_stream_read_bytes(model, s_pos, s->stream_scales_buf, s_bytes) != 0 ||
                 qmx_stream_read_bytes(model, d_pos, s->stream_data_buf, d_bytes) != 0) {
                 memset(cached_vec, 0, (size_t)dim * sizeof(float));
+                read_err = 1;
                 break;
             }
             chunk_scales = s->stream_scales_buf;
@@ -1196,6 +1217,11 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
         qmx_dequantize_tiled_row(cached_vec + col_start, &sub_emb, lr);
     }
 
+    if (read_err) {
+        memset(dst, 0, (size_t)dim * sizeof(float));
+        return;
+    }
+
     if (model->emb_scale != 1.0f) {
         float es = model->emb_scale;
         for (uint32_t i = 0; i < dim; i++) cached_vec[i] *= es;
@@ -1204,6 +1230,51 @@ void qmx_load_token_embedding(QmxModel *model, float * QMX_RESTRICT dst, int tok
     s->emb_cache_tokens[victim] = token;
     s->emb_cache_lru[victim] = ++model->emb_lru_clock;
     memcpy(dst, cached_vec, (size_t)dim * sizeof(float));
+}
+
+static int qmx_vm_try_accel_matmul(QmxModel *model, const QmxTensor *w,
+                                   float * const *src_ptrs, float * const *dst_ptrs,
+                                   int B, int acc_flag) {
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (!model || !w || !model->accel_inst || !model->accel_vtable || !model->accel_owns_matmul) return 0;
+    const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
+    if (!avt->exec_matmul || w < model->tensors ||
+        (uint32_t)(w - model->tensors) >= model->header.tensor_count) {
+        return 0;
+    }
+    uint32_t tidx = (uint32_t)(w - model->tensors);
+    if (B == 1) {
+        return (avt->exec_matmul(model->accel_plugin_ctx, model->accel_inst,
+                                 tidx, src_ptrs[0], dst_ptrs[0], 1, acc_flag) == 0);
+    }
+    size_t in_n  = (size_t)B * (size_t)w->cols;
+    size_t out_n = (size_t)B * (size_t)w->rows;
+    size_t need  = in_n + out_n;
+    if (need > model->accel_x_cap) {
+        float *nb = (float *)realloc(model->accel_x_buf, need * sizeof(float));
+        if (nb) { model->accel_x_buf = nb; model->accel_x_cap = need; }
+    }
+    if (!model->accel_x_buf || model->accel_x_cap < need) return 0;
+    float *xin  = model->accel_x_buf;
+    float *xout = model->accel_x_buf + in_n;
+    for (int b = 0; b < B; b++) {
+        memcpy(xin + (size_t)b * w->cols, src_ptrs[b], (size_t)w->cols * sizeof(float));
+        if (acc_flag) {
+            memcpy(xout + (size_t)b * w->rows, dst_ptrs[b], (size_t)w->rows * sizeof(float));
+        }
+    }
+    if (avt->exec_matmul(model->accel_plugin_ctx, model->accel_inst,
+                         tidx, xin, xout, B, acc_flag) != 0) {
+        return 0;
+    }
+    for (int b = 0; b < B; b++) {
+        memcpy(dst_ptrs[b], xout + (size_t)b * w->rows, (size_t)w->rows * sizeof(float));
+    }
+    return 1;
+#else
+    (void)model; (void)w; (void)src_ptrs; (void)dst_ptrs; (void)B; (void)acc_flag;
+    return 0;
+#endif
 }
 
 static void qmx_load_ple_row(QmxModel *model, float * QMX_RESTRICT dst, int token) {
@@ -1315,8 +1386,10 @@ static void qmx_prepare_ple_batch(QmxModel *model, const int *tokens,
         }
     }
 
-    qmx_model_matmul_batch(model, ple_tmps, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
-                           B, model->ple_proj_tensor, -1, 0);
+    if (!qmx_vm_try_accel_matmul(model, model->ple_proj_tensor, x_ptrs, ple_tmps, B, 0)) {
+        qmx_model_matmul_batch(model, ple_tmps, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
+                               B, model->ple_proj_tensor, -1, 0);
+    }
 
     for (int b = 0; b < B; b++) {
         float *pt = ple_tmps[b];
@@ -1324,9 +1397,21 @@ static void qmx_prepare_ple_batch(QmxModel *model, const int *tokens,
         if (proj_scale != 1.0f) {
             for (uint32_t i = 0u; i < ple_total; i++) pt[i] *= proj_scale;
         }
-        qmx_qk_rmsnorm_scalar(pt, pn_w, ple_total, ple_dim, eps);
-        for (uint32_t i = 0u; i < ple_total; i++) {
-            pd[i] = (pd[i] + pt[i]) * mix_scale;
+        if (pn_w && ops->rmsnorm && ple_dim > 0u && ple_dim <= 512u) {
+            float norm_tmp[512];
+            for (uint32_t l = 0u; l < n_layers; l++) {
+                const float *pt_l = pt + (size_t)l * ple_dim;
+                float *pd_l       = pd + (size_t)l * ple_dim;
+                ops->rmsnorm(norm_tmp, pt_l, pn_w, ple_dim, eps);
+                for (uint32_t j = 0u; j < ple_dim; j++) {
+                    pd_l[j] = (pd_l[j] + norm_tmp[j]) * mix_scale;
+                }
+            }
+        } else {
+            qmx_qk_rmsnorm_scalar(pt, pn_w, ple_total, ple_dim, eps);
+            for (uint32_t i = 0u; i < ple_total; i++) {
+                pd[i] = (pd[i] + pt[i]) * mix_scale;
+            }
         }
         model->state.ple_cur[b] = pd;
     }
@@ -1362,8 +1447,9 @@ int qmx_shift_kv_cache_ex(QmxModel *model, int cur_pos, int shift, int n_sink) {
 #if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
     if (model->accel_inst && model->accel_vtable && model->accel_owns_kv) {
         const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
-        if (avt->kv_shift) {
-            (void)avt->kv_shift(model->accel_plugin_ctx, model->accel_inst, cur_pos, shift, n_sink);
+        if (!avt->kv_shift ||
+            avt->kv_shift(model->accel_plugin_ctx, model->accel_inst, cur_pos, shift, n_sink) != 0) {
+            return 0;
         }
     }
 #endif
@@ -1514,27 +1600,42 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
     int t_start = aj->t_start;
     int pos = aj->pos;
     float inv_sqrt_head = aj->inv_sqrt_head;
+#ifdef QMX_NO_MALLOC
+    #define QMX_ATTN_STACK_GROUPS 1u
+    #define QMX_ATTN_FLASH_BLK    32u
+    #define QMX_ATTN_Q8_BUF_CAP   128u
+#else
+    #define QMX_ATTN_STACK_GROUPS QMX_GQA_MAX_GROUP
+    #define QMX_ATTN_FLASH_BLK    QMX_FLASH_BLOCK
+    #define QMX_ATTN_Q8_BUF_CAP   512u
+#endif
     uint32_t group_cap = aj->att_group_cap ? aj->att_group_cap : 1u;
-    if (group_cap > QMX_GQA_MAX_GROUP) group_cap = QMX_GQA_MAX_GROUP;
+    if (group_cap > QMX_ATTN_STACK_GROUPS) group_cap = QMX_ATTN_STACK_GROUPS;
 
     uint32_t hd_start = ((uint32_t)tid * n_heads) / (uint32_t)n_threads;
     uint32_t hd_end   = (((uint32_t)tid + 1u) * n_heads) / (uint32_t)n_threads;
     if (hd_start >= hd_end) return;
 
-    float scores[QMX_GQA_MAX_GROUP][QMX_FLASH_BLOCK];
-    float m_run[QMX_GQA_MAX_GROUP];
-    float l_run[QMX_GQA_MAX_GROUP];
+    float scores[QMX_ATTN_STACK_GROUPS][QMX_ATTN_FLASH_BLK];
+    float m_run[QMX_ATTN_STACK_GROUPS];
+    float l_run[QMX_ATTN_STACK_GROUPS];
 
     if (model->kv_type == QMX_KV_Q8) {
         uint32_t q_stride = (uint32_t)qmx_align_up(head_size, QMX_TILE_COLS);
         uint32_t n_groups = q_stride / QMX_TILE_COLS;
-        uint32_t g_lim = (q_stride <= 128u) ? 4u : 1u;
+        uint32_t g_lim = (q_stride <= 128u) ? QMX_ATTN_STACK_GROUPS : 1u;
         if (g_lim > group_cap) g_lim = group_cap;
+        int can_quant_q = (q_stride <= QMX_ATTN_Q8_BUF_CAP && n_groups <= (QMX_ATTN_Q8_BUF_CAP / QMX_TILE_COLS));
+        if (can_quant_q && g_lim * q_stride > QMX_ATTN_Q8_BUF_CAP) g_lim = 1u;
 
-        QMX_ALIGNED(64) int8_t  q_xq[512];
-        QMX_ALIGNED(64) int16_t q_xq16[512];
-        float   q_xs[64];
+        QMX_ALIGNED(64) int8_t  q_xq[QMX_ATTN_Q8_BUF_CAP];
+        QMX_ALIGNED(64) int16_t q_xq16[QMX_ATTN_Q8_BUF_CAP];
+        float   q_xs[(QMX_ATTN_Q8_BUF_CAP / QMX_TILE_COLS) * QMX_ATTN_STACK_GROUPS];
+#ifdef QMX_NO_MALLOC
+        float   v_f32[64];
+#else
         float   v_f32[512];
+#endif
 
         for (uint32_t hd = hd_start; hd < hd_end; ) {
             uint32_t kv_h = hd / kv_mul;
@@ -1544,21 +1645,23 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 g_cnt++;
             }
 
-            float *xbs[QMX_GQA_MAX_GROUP];
+            float *xbs[QMX_ATTN_STACK_GROUPS];
             for (uint32_t g = 0; g < g_cnt; g++) {
                 m_run[g] = -3.402823466e+38f;
                 l_run[g] = 0.0f;
                 xbs[g]   = aj->out_vec + (hd + g) * head_size;
                 memset(xbs[g], 0, (size_t)head_size * sizeof(float));
-                ops->prepare_act(aj->q_vec + (hd + g) * head_size,
-                                 q_xq + g * q_stride,
-                                 q_xq16 + g * q_stride,
-                                 q_xs + g * n_groups,
-                                 head_size);
+                if (can_quant_q) {
+                    ops->prepare_act(aj->q_vec + (hd + g) * head_size,
+                                     q_xq + g * q_stride,
+                                     q_xq16 + g * q_stride,
+                                     q_xs + g * n_groups,
+                                     head_size);
+                }
             }
 
-            for (int tb = t_start; tb <= pos; tb += (int)QMX_FLASH_BLOCK) {
-                int tb_end = tb + (int)QMX_FLASH_BLOCK - 1;
+            for (int tb = t_start; tb <= pos; tb += (int)QMX_ATTN_FLASH_BLK) {
+                int tb_end = tb + (int)QMX_ATTN_FLASH_BLK - 1;
                 if (tb_end > pos) tb_end = pos;
                 uint32_t blen = (uint32_t)(tb_end - tb + 1);
 
@@ -1567,16 +1670,23 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                     const int8_t *k8 = s->key_cache_q8 + loff + (size_t)t * kv_dim + kv_head_off;
                     float k_sc = s->key_scales[soff_base + (size_t)t * n_kv_heads + kv_h] * inv_sqrt_head;
                     for (uint32_t g = 0; g < g_cnt; g++) {
-                        const int8_t  *g_xq   = q_xq + g * q_stride;
-                        const int16_t *g_xq16 = q_xq16 + g * q_stride;
-                        const float   *g_xs   = q_xs + g * n_groups;
                         float dot_f = 0.0f;
-                        for (uint32_t c = 0; c < n_groups; c++) {
-                            uint32_t off = c * QMX_TILE_COLS;
-                            uint32_t len = head_size - off;
-                            if (len > QMX_TILE_COLS) len = QMX_TILE_COLS;
-                            int32_t idot = ops->dot_q8(g_xq + off, g_xq16 + off, k8 + off, len);
-                            dot_f += (float)idot * g_xs[c];
+                        if (can_quant_q) {
+                            const int8_t  *g_xq   = q_xq + g * q_stride;
+                            const int16_t *g_xq16 = q_xq16 + g * q_stride;
+                            const float   *g_xs   = q_xs + g * n_groups;
+                            for (uint32_t c = 0; c < n_groups; c++) {
+                                uint32_t off = c * QMX_TILE_COLS;
+                                uint32_t len = head_size - off;
+                                if (len > QMX_TILE_COLS) len = QMX_TILE_COLS;
+                                int32_t idot = ops->dot_q8(g_xq + off, g_xq16 + off, k8 + off, len);
+                                dot_f += (float)idot * g_xs[c];
+                            }
+                        } else {
+                            const float *qh = aj->q_vec + (hd + g) * head_size;
+                            for (uint32_t i = 0; i < head_size; i++) {
+                                dot_f += qh[i] * (float)k8[i];
+                            }
                         }
                         float sc = dot_f * k_sc;
                         if (attn_cap > 0.0f) sc = qmx_softcap_scalar(sc, attn_cap, inv_cap);
@@ -1610,9 +1720,14 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                     int t = tb + (int)k;
                     const int8_t *v8 = s->value_cache_q8 + loff + (size_t)t * kv_dim + kv_head_off;
                     float v_sc = s->value_scales[soff_base + (size_t)t * n_kv_heads + kv_h];
-                    for (uint32_t i = 0; i < head_size; i++) v_f32[i] = (float)v8[i];
-                    for (uint32_t g = 0; g < g_cnt; g++) {
-                        ops->saxpy_f32(xbs[g], scores[g][k] * v_sc, v_f32, head_size);
+                    uint32_t v_cap = (uint32_t)(sizeof(v_f32) / sizeof(v_f32[0]));
+                    for (uint32_t off = 0u; off < head_size; off += v_cap) {
+                        uint32_t chunk = head_size - off;
+                        if (chunk > v_cap) chunk = v_cap;
+                        for (uint32_t i = 0u; i < chunk; i++) v_f32[i] = (float)v8[off + i];
+                        for (uint32_t g = 0; g < g_cnt; g++) {
+                            ops->saxpy_f32(xbs[g] + off, scores[g][k] * v_sc, v_f32, chunk);
+                        }
                     }
                 }
             }
@@ -1638,8 +1753,8 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 g_cnt++;
             }
 
-            const float *qhs[QMX_GQA_MAX_GROUP];
-            float *xbs[QMX_GQA_MAX_GROUP];
+            const float *qhs[QMX_ATTN_STACK_GROUPS];
+            float *xbs[QMX_ATTN_STACK_GROUPS];
             for (uint32_t g = 0; g < g_cnt; g++) {
                 m_run[g] = -3.402823466e+38f;
                 l_run[g] = 0.0f;
@@ -1648,8 +1763,8 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 memset(xbs[g], 0, (size_t)head_size * sizeof(float));
             }
 
-            for (int tb = t_start; tb <= pos; tb += (int)QMX_FLASH_BLOCK) {
-                int tb_end = tb + (int)QMX_FLASH_BLOCK - 1;
+            for (int tb = t_start; tb <= pos; tb += (int)QMX_ATTN_FLASH_BLK) {
+                int tb_end = tb + (int)QMX_ATTN_FLASH_BLK - 1;
                 if (tb_end > pos) tb_end = pos;
                 uint32_t blen = (uint32_t)(tb_end - tb + 1);
 
@@ -1710,8 +1825,8 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 g_cnt++;
             }
 
-            const float *qhs[QMX_GQA_MAX_GROUP];
-            float *xbs[QMX_GQA_MAX_GROUP];
+            const float *qhs[QMX_ATTN_STACK_GROUPS];
+            float *xbs[QMX_ATTN_STACK_GROUPS];
             for (uint32_t g = 0; g < g_cnt; g++) {
                 m_run[g] = -3.402823466e+38f;
                 l_run[g] = 0.0f;
@@ -1720,8 +1835,8 @@ static void exec_attn_heads_job(void *raw_ctx, int tid, int n_threads) {
                 memset(xbs[g], 0, (size_t)head_size * sizeof(float));
             }
 
-            for (int tb = t_start; tb <= pos; tb += (int)QMX_FLASH_BLOCK) {
-                int tb_end = tb + (int)QMX_FLASH_BLOCK - 1;
+            for (int tb = t_start; tb <= pos; tb += (int)QMX_ATTN_FLASH_BLK) {
+                int tb_end = tb + (int)QMX_ATTN_FLASH_BLK - 1;
                 if (tb_end > pos) tb_end = pos;
                 uint32_t blen = (uint32_t)(tb_end - tb + 1);
 
@@ -1863,44 +1978,59 @@ int qmx_vm_accel_host_rope_attn(void *host_ctx, uint32_t layer_idx,
                                 float *q_batch, float *k_batch, float *v_batch,
                                 float *attn_out_batch, int batch_size, int base_pos) {
     QmxModel *model = (QmxModel *)host_ctx;
-    if (!model || !q_batch || !k_batch || !v_batch || !attn_out_batch || batch_size <= 0) return -1;
+    if (!model || !q_batch || !attn_out_batch || batch_size <= 0) return -1;
     QmxHeader *h = &model->header;
     if (layer_idx >= h->num_layers) return -1;
     QmxRunState *s = &model->state;
-    uint32_t head_size  = model->head_dim;
-    uint32_t rotary_dim = model->rotary_dim;
-    uint32_t half_rot   = rotary_dim / 2u;
-    uint32_t q_dim      = model->q_dim;
-    uint32_t kv_dim     = model->kv_dim;
-    float inv_sqrt_head = 1.0f / qmx_sqrtf((float)head_size);
+    if (!s->key_cache && !s->key_cache_f16 && !s->key_cache_q8) return -1;
 
-    int split_half = (h->flags & QMX_FLAG_ROPE_SPLIT_HALF) != 0;
-    for (uint32_t pc = 0; pc < h->recipe_count; pc++) {
-        if (model->recipe[pc].op == QMX_OP_ROPE && (model->recipe[pc].flags & 1u) != 0u) {
-            split_half = 1;
-            break;
-        }
+    int is_shared = vm_layer_is_kv_shared(model, layer_idx);
+    if (!is_shared && (!k_batch || !v_batch)) return -1;
+
+    uint32_t head_size   = vm_layer_head_dim(model, layer_idx);
+    uint32_t rotary_dim  = vm_layer_rotary_dim(model, layer_idx);
+    uint32_t half_rot    = rotary_dim / 2u;
+    uint32_t q_dim       = vm_layer_q_dim(model, layer_idx);
+    uint32_t kv_dim      = vm_layer_kv_dim(model, layer_idx);
+    uint32_t rp          = vm_layer_rope_profile(model, layer_idx);
+    uint32_t rope_stride = (model->max_rotary_dim > 0u ? model->max_rotary_dim : model->rotary_dim) / 2u;
+
+    uint32_t r_id = model->layer_cfg ? (uint32_t)model->layer_cfg[layer_idx].recipe_id : 0u;
+    const QmxRecipeMeta  *rm  = &model->recipes[r_id];
+    const QmxInstruction *rec = model->recipe + rm->start;
+    uint8_t rope_inst_flags = 0u;
+    uint8_t attn_inst_flags = 0u;
+    for (uint32_t pc = 0u; pc < (uint32_t)rm->count; pc++) {
+        if (rec[pc].op == QMX_OP_ROPE) rope_inst_flags = rec[pc].flags;
+        else if (rec[pc].op == QMX_OP_ATTN) attn_inst_flags = rec[pc].flags;
     }
+    int   split_half = vm_layer_rope_split_half(model, layer_idx, rope_inst_flags);
+    int   q_only     = ((rope_inst_flags & QMX_ROPE_FLAG_Q_ONLY) != 0u) || is_shared;
+    float attn_scale = ((attn_inst_flags & QMX_ATTN_FLAG_SCALE_1) != 0u) ? 1.0f : (1.0f / qmx_sqrtf((float)head_size));
+
+    const float *inv_f = s->rope_inv_freq + (size_t)rp * rope_stride;
+    float *p_cos = s->rope_cos + (size_t)rp * rope_stride;
+    float *p_sin = s->rope_sin + (size_t)rp * rope_stride;
 
     for (int b = 0; b < batch_size; b++) {
         int p_b = base_pos + b;
         if (p_b < 0 || (uint32_t)p_b >= h->max_seq_len) return -1;
-        for (uint32_t idx = 0; idx < half_rot; idx++) {
-            float val = (float)p_b * s->rope_inv_freq[idx];
-            qmx_sincosf(val, &s->rope_sin[idx], &s->rope_cos[idx]);
+        for (uint32_t idx = 0u; idx < half_rot; idx++) {
+            float val = (float)p_b * inv_f[idx];
+            qmx_sincosf(val, &p_sin[idx], &p_cos[idx]);
         }
         float *q_b   = q_batch + (size_t)b * q_dim;
-        float *k_b   = k_batch + (size_t)b * kv_dim;
-        float *v_b   = v_batch + (size_t)b * kv_dim;
+        float *k_b   = is_shared ? NULL : (k_batch + (size_t)b * kv_dim);
+        float *v_b   = is_shared ? NULL : (v_batch + (size_t)b * kv_dim);
         float *out_b = attn_out_batch + (size_t)b * q_dim;
-        qmx_rope_apply_partial(q_b, k_b, s->rope_cos, s->rope_sin,
+        qmx_rope_apply_partial(q_b, q_only ? NULL : k_b, p_cos, p_sin,
                                q_dim, kv_dim, head_size, rotary_dim, split_half);
-        if (model->kv_type == QMX_KV_FP32) {
-            size_t kv_off = ((size_t)layer_idx * h->max_seq_len + (size_t)p_b) * kv_dim;
+        if (model->kv_type == QMX_KV_FP32 && !is_shared) {
+            size_t kv_off = vm_layer_kv_off(model, layer_idx) + (size_t)p_b * kv_dim;
             memcpy(s->key_cache + kv_off, k_b, (size_t)kv_dim * sizeof(float));
             memcpy(s->value_cache + kv_off, v_b, (size_t)kv_dim * sizeof(float));
         }
-        run_causal_attention(model, layer_idx, p_b, q_b, k_b, v_b, out_b, inv_sqrt_head);
+        run_causal_attention(model, layer_idx, p_b, q_b, k_b, v_b, out_b, attn_scale);
     }
     return 0;
 }
@@ -1966,13 +2096,22 @@ static void moe_apply_act_and_quant(const QmxBackendOps *ops, int need16, uint8_
     }
 }
 
+#ifdef QMX_NO_MALLOC
+    #define QMX_VM_STACK_BATCH 1
+#else
+    #define QMX_VM_STACK_BATCH QMX_PREFILL_MAX_BATCH
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static void exec_moe_ffn(QmxModel *model, uint32_t layer_idx,
                          uint16_t sb, uint16_t db,
                          float *b_slots[][8],
                          int8_t **b_xq, int16_t **b_xq16,
                          int8_t **b_xq_eo, int32_t **b_xsums, float **b_xs,
                          int B) {
-    if (!model->has_moe || !model->layer_moe || B <= 0 || B > QMX_PREFILL_MAX_BATCH) return;
+    if (!model->has_moe || !model->layer_moe || B <= 0 || B > QMX_VM_STACK_BATCH) return;
     const QmxBackendOps *ops = model->ops ? model->ops : &qmx_ops_scalar;
     const QmxExtMoEConfig *mc = &model->moe_cfg;
     const QmxLayerMoE *lm = &model->layer_moe[layer_idx];
@@ -1982,9 +2121,9 @@ static void exec_moe_ffn(QmxModel *model, uint32_t layer_idx,
     if (layer_idx < (uint32_t)mc->first_moe_layer) {
         if (!lm->sh_gate || !lm->sh_up || !lm->sh_down) return;
         uint32_t dw = lm->sh_gate->rows;
-        float *gate_dst[QMX_PREFILL_MAX_BATCH];
-        float *up_dst[QMX_PREFILL_MAX_BATCH];
-        float *out_dst[QMX_PREFILL_MAX_BATCH];
+        float *gate_dst[QMX_VM_STACK_BATCH];
+        float *up_dst[QMX_VM_STACK_BATCH];
+        float *out_dst[QMX_VM_STACK_BATCH];
         for (int b = 0; b < B; b++) {
             ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
             if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
@@ -2019,8 +2158,8 @@ static void exec_moe_ffn(QmxModel *model, uint32_t layer_idx,
     }
 
     /* 1. Route every token in the batch to its top_k distinct experts */
-    uint16_t sel_exp[QMX_PREFILL_MAX_BATCH][QMX_MAX_MOE_TOPK];
-    float    sel_w[QMX_PREFILL_MAX_BATCH][QMX_MAX_MOE_TOPK];
+    uint16_t sel_exp[QMX_VM_STACK_BATCH][QMX_MAX_MOE_TOPK];
+    float    sel_w[QMX_VM_STACK_BATCH][QMX_MAX_MOE_TOPK];
     uint64_t active_mask[4] = { 0u, 0u, 0u, 0u };
     float    rlog[QMX_MAX_MOE_EXPERTS];
 
@@ -2086,16 +2225,16 @@ static void exec_moe_ffn(QmxModel *model, uint32_t layer_idx,
     for (uint32_t e = 0u; e < n_exp; e++) {
         if (((active_mask[e >> 6u] >> (e & 63u)) & 1ULL) == 0ULL) continue;
 
-        int      g_b[QMX_PREFILL_MAX_BATCH];
-        float    g_w[QMX_PREFILL_MAX_BATCH];
-        float   *g_gate_dst[QMX_PREFILL_MAX_BATCH];
-        float   *g_up_dst[QMX_PREFILL_MAX_BATCH];
-        float   *g_tmp_dst[QMX_PREFILL_MAX_BATCH];
-        int8_t  *g_xq[QMX_PREFILL_MAX_BATCH];
-        int16_t *g_xq16[QMX_PREFILL_MAX_BATCH];
-        int8_t  *g_xq_eo[QMX_PREFILL_MAX_BATCH];
-        int32_t *g_xsums[QMX_PREFILL_MAX_BATCH];
-        float   *g_xs[QMX_PREFILL_MAX_BATCH];
+        int      g_b[QMX_VM_STACK_BATCH];
+        float    g_w[QMX_VM_STACK_BATCH];
+        float   *g_gate_dst[QMX_VM_STACK_BATCH];
+        float   *g_up_dst[QMX_VM_STACK_BATCH];
+        float   *g_tmp_dst[QMX_VM_STACK_BATCH];
+        int8_t  *g_xq[QMX_VM_STACK_BATCH];
+        int16_t *g_xq16[QMX_VM_STACK_BATCH];
+        int8_t  *g_xq_eo[QMX_VM_STACK_BATCH];
+        int32_t *g_xsums[QMX_VM_STACK_BATCH];
+        float   *g_xs[QMX_VM_STACK_BATCH];
         int cnt = 0;
 
         for (int b = 0; b < B; b++) {
@@ -2145,9 +2284,9 @@ static void exec_moe_ffn(QmxModel *model, uint32_t layer_idx,
     /* 3. Optional Shared Expert (accumulates directly into db) */
     if (lm->sh_gate && lm->sh_up && lm->sh_down && mc->shared_inter_dim > 0u) {
         uint32_t sh_w = mc->shared_inter_dim;
-        float *gate_dst[QMX_PREFILL_MAX_BATCH];
-        float *up_dst[QMX_PREFILL_MAX_BATCH];
-        float *out_dst[QMX_PREFILL_MAX_BATCH];
+        float *gate_dst[QMX_VM_STACK_BATCH];
+        float *up_dst[QMX_VM_STACK_BATCH];
+        float *out_dst[QMX_VM_STACK_BATCH];
         for (int b = 0; b < B; b++) {
             ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
             if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
@@ -2197,7 +2336,8 @@ static void qmx_vm_exec_chunk(QmxModel *model,
         if (model->accel_inst && model->accel_vtable && !model->accel_owns_matmul &&
             l == model->accel_layer_begin && model->accel_layer_end > model->accel_layer_begin) {
             const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
-            if (avt->exec_layers) {
+            int has_exec_v2 = (model->accel_api_version >= QMX_ACCEL_API_VERSION_1_2 && avt->exec_layers_v2 != NULL);
+            if (has_exec_v2 || avt->exec_layers != NULL) {
                 size_t need_floats = (size_t)B * (size_t)dim;
                 if (need_floats > model->accel_x_cap) {
                     float *nb = (float *)realloc(model->accel_x_buf, need_floats * sizeof(float));
@@ -2214,9 +2354,15 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     for (uint32_t al = model->accel_layer_begin; al < model->accel_layer_end; al++) {
                         qmx_plugin_emit_hook(QMX_HOOK_LAYER_BEGIN, al, B, base_pos, -1);
                     }
-                    if (avt->exec_layers(model->accel_plugin_ctx, model->accel_inst,
-                                         model->accel_layer_begin, model->accel_layer_end,
-                                         model->accel_x_buf, B, base_pos, keep_dev) == 0) {
+                    const float *ple_io = model->has_ple ? model->state.ple_cur[0] : NULL;
+                    int exec_ok = has_exec_v2
+                                ? (avt->exec_layers_v2(model->accel_plugin_ctx, model->accel_inst,
+                                                       model->accel_layer_begin, model->accel_layer_end,
+                                                       model->accel_x_buf, ple_io, B, base_pos, keep_dev) == 0)
+                                : (avt->exec_layers(model->accel_plugin_ctx, model->accel_inst,
+                                                    model->accel_layer_begin, model->accel_layer_end,
+                                                    model->accel_x_buf, B, base_pos, keep_dev) == 0);
+                    if (exec_ok) {
                         if (!keep_dev) {
                             for (int b = 0; b < B; b++) {
                                 memcpy(b_slots[b][QMX_BUF_X], model->accel_x_buf + (size_t)b * dim, (size_t)dim * sizeof(float));
@@ -2230,6 +2376,20 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                         l = model->accel_layer_end - 1u;
                         continue;
                     }
+                    for (uint32_t al = model->accel_layer_begin; al < model->accel_layer_end; al++) {
+                        qmx_plugin_emit_hook(QMX_HOOK_LAYER_END, al, B, base_pos, -1);
+                    }
+                    if (model->accel_owns_kv) {
+                        for (int b = 0; b < B; b++) {
+                            memset(b_slots[b][QMX_BUF_X], 0, (size_t)dim * sizeof(float));
+                        }
+                        break;
+                    }
+                } else if (model->accel_owns_kv) {
+                    for (int b = 0; b < B; b++) {
+                        memset(b_slots[b][QMX_BUF_X], 0, (size_t)dim * sizeof(float));
+                    }
+                    break;
                 }
             }
         }
@@ -2287,7 +2447,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
 
                 case QMX_OP_SUBNORM: {
-                    uint32_t sz = (w != NULL) ? w->cols : ((sb == QMX_BUF_HB_GATE || sb == QMX_BUF_HB_UP) ? inter_dim : dim);
+                    uint32_t sz = (w != NULL) ? w->cols : ((sb == QMX_BUF_HB_GATE || sb == QMX_BUF_HB_UP) ? l_inter_dim : dim);
                     for (int b = 0; b < B; b++) {
                         if (w != NULL && w->data != NULL) {
                             ops->rmsnorm(b_slots[b][db], b_slots[b][sb], (const float *)w->data, sz, eps);
@@ -2382,7 +2542,7 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                             qj.xscales_batch = b_xs;
                             qj.batch_size    = B;
                             qj.w[0] = w0; qj.w[1] = w1; qj.w[2] = w2;
-                            size_t total_work = 0u;
+                            uint64_t total_work = 0u;
                             for (int m = 0; m < 3; m++) {
                                 uint16_t mdst = rec[rm->qkv_fuse_pc[m]].dst_buf;
                                 for (int b = 0; b < B; b++) {
@@ -2393,13 +2553,13 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                 qj.tile_bytes[m]    = qmx_tile_data_bytes(qj.w[m]->quant_type);
                                 qj.sc_tile_bytes[m] = qmx_scale_tile_bytes(qj.w[m]->quant_type);
                                 qj.total_tr        += qj.n_tr[m];
-                                total_work         += (size_t)qj.w[m]->rows * (size_t)qj.w[m]->cols * (size_t)B;
+                                total_work         += (uint64_t)qj.w[m]->rows * (uint64_t)qj.w[m]->cols * (uint64_t)B;
                             }
                             int n_th = model->num_threads;
                             int pool_n = qmx_pool_size(model->pool);
                             if (n_th > pool_n) n_th = pool_n;
                             if ((uint32_t)n_th > qj.total_tr / 2u) n_th = (int)(qj.total_tr / 2u);
-                            if (n_th > 1 && total_work >= 65536u) {
+                            if (n_th > 1 && total_work >= 65536ULL) {
                                 qj.chunk_tr = qmx_pick_ws_chunk(qj.total_tr, n_th);
                                 qj.next_tr  = 0u;
                                 qmx_pool_run(model->pool, n_th, exec_qkv_slice_job, &qj);
@@ -2487,8 +2647,8 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                 }
 
                                 int n_th = model->num_threads;
-                                size_t work_elems = 2u * (size_t)wg->rows * (size_t)wg->cols * (size_t)B;
-                                if (model->pool && n_th > 1 && fj.n_tr >= 8u && work_elems >= 65536u) {
+                                uint64_t work_elems = 2ULL * (uint64_t)wg->rows * (uint64_t)wg->cols * (uint64_t)B;
+                                if (model->pool && n_th > 1 && fj.n_tr >= 8u && work_elems >= 65536ULL) {
                                     int pool_n = qmx_pool_size(model->pool);
                                     if (n_th > pool_n) n_th = pool_n;
                                     if ((uint32_t)n_th > fj.n_tr / 2u) n_th = (int)(fj.n_tr / 2u);
@@ -2509,51 +2669,16 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     }
 
                     if (w) {
+                        float *src_ptrs[QMX_PREFILL_MAX_BATCH];
                         float *dst_ptrs[QMX_PREFILL_MAX_BATCH];
                         for (int b = 0; b < B; b++) {
+                            src_ptrs[b] = b_slots[b][sb];
                             dst_ptrs[b] = vm_resolve_slot(model, b_slots, b, db, l, base_pos + b);
                         }
-#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
-                        if (model->accel_inst && model->accel_vtable && model->accel_owns_matmul) {
-                            const QmxAccelVTable *avt = (const QmxAccelVTable *)model->accel_vtable;
-                            if (avt->exec_matmul && w >= model->tensors &&
-                                (uint32_t)(w - model->tensors) < h->tensor_count) {
-                                uint32_t tidx = (uint32_t)(w - model->tensors);
-                                int acc_flag = (inst->op == QMX_OP_MATMUL_ADD) ? 1 : 0;
-                                int mm_ok = 0;
-                                if (B == 1) {
-                                    mm_ok = (avt->exec_matmul(model->accel_plugin_ctx, model->accel_inst,
-                                                              tidx, b_slots[0][sb], dst_ptrs[0], 1, acc_flag) == 0);
-                                } else {
-                                    size_t in_n  = (size_t)B * (size_t)w->cols;
-                                    size_t out_n = (size_t)B * (size_t)w->rows;
-                                    size_t need  = in_n + out_n;
-                                    if (need > model->accel_x_cap) {
-                                        float *nb = (float *)realloc(model->accel_x_buf, need * sizeof(float));
-                                        if (nb) { model->accel_x_buf = nb; model->accel_x_cap = need; }
-                                    }
-                                    if (model->accel_x_buf && model->accel_x_cap >= need) {
-                                        float *xin  = model->accel_x_buf;
-                                        float *xout = model->accel_x_buf + in_n;
-                                        for (int b = 0; b < B; b++) {
-                                            memcpy(xin + (size_t)b * w->cols, b_slots[b][sb], (size_t)w->cols * sizeof(float));
-                                            if (acc_flag) {
-                                                memcpy(xout + (size_t)b * w->rows, dst_ptrs[b], (size_t)w->rows * sizeof(float));
-                                            }
-                                        }
-                                        if (avt->exec_matmul(model->accel_plugin_ctx, model->accel_inst,
-                                                             tidx, xin, xout, B, acc_flag) == 0) {
-                                            for (int b = 0; b < B; b++) {
-                                                memcpy(dst_ptrs[b], xout + (size_t)b * w->rows, (size_t)w->rows * sizeof(float));
-                                            }
-                                            mm_ok = 1;
-                                        }
-                                    }
-                                }
-                                if (mm_ok) break;
-                            }
+                        if (qmx_vm_try_accel_matmul(model, w, src_ptrs, dst_ptrs, B,
+                                                    (inst->op == QMX_OP_MATMUL_ADD) ? 1 : 0)) {
+                            break;
                         }
-#endif
                         qmx_model_matmul_batch(model, dst_ptrs, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B, w, (int32_t)l,
                                                (inst->op == QMX_OP_MATMUL_ADD) ? 1 : 0);
                     }
@@ -2679,12 +2804,19 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                     break;
 
                 case QMX_OP_PLE_MIX:
-                    if (model->has_ple && model->layer_ple && B <= 32) {
+                    if (model->has_ple && model->layer_ple && B <= QMX_VM_STACK_BATCH) {
                         const QmxLayerPle *lp = &model->layer_ple[l];
                         uint32_t pdim = model->ple_cfg.ple_dim;
-                        float *g_dst[32];
-                        float *p_dst[32];
+                        int ple_ok = 1;
                         for (int b = 0; b < B; b++) {
+                            if (!model->state.ple_cur[b]) { ple_ok = 0; break; }
+                        }
+                        if (!ple_ok) break;
+                        float *in_src[QMX_VM_STACK_BATCH];
+                        float *g_dst[QMX_VM_STACK_BATCH];
+                        float *p_dst[QMX_VM_STACK_BATCH];
+                        for (int b = 0; b < B; b++) {
+                            in_src[b] = b_slots[b][sb];
                             ops->prepare_act(b_slots[b][sb], b_xq[b], b_xq16[b], b_xs[b], dim);
                             if (ops->prepare_act_eo && b_xq_eo[b] && b_xsums[b]) {
                                 ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], dim);
@@ -2692,8 +2824,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                             g_dst[b] = b_slots[b][QMX_BUF_HB_GATE];
                             p_dst[b] = b_slots[b][QMX_BUF_XB2];
                         }
-                        qmx_model_matmul_batch(model, g_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
-                                               B, lp->inp_gate, (int32_t)l, 0);
+                        if (!qmx_vm_try_accel_matmul(model, lp->inp_gate, in_src, g_dst, B, 0)) {
+                            qmx_model_matmul_batch(model, g_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
+                                                   B, lp->inp_gate, (int32_t)l, 0);
+                        }
                         for (int b = 0; b < B; b++) {
                             float *gb = g_dst[b];
                             const float *ple_l = model->state.ple_cur[b] + (size_t)l * (size_t)pdim;
@@ -2705,8 +2839,10 @@ static void qmx_vm_exec_chunk(QmxModel *model,
                                 ops->prepare_act_eo(b_xq[b], b_xq_eo[b], b_xsums[b], pdim);
                             }
                         }
-                        qmx_model_matmul_batch(model, p_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
-                                               B, lp->proj_out, (int32_t)l, 0);
+                        if (!qmx_vm_try_accel_matmul(model, lp->proj_out, g_dst, p_dst, B, 0)) {
+                            qmx_model_matmul_batch(model, p_dst, b_xq, b_xq16, b_xq_eo, b_xsums, b_xs,
+                                                   B, lp->proj_out, (int32_t)l, 0);
+                        }
                         for (int b = 0; b < B; b++) {
                             float *out_b = b_slots[b][db];
                             if (lp->post_norm && lp->post_norm->data) {
@@ -3118,11 +3254,13 @@ static float *qmx_forward_batch_impl(QmxModel *model, const int *tokens, int n_t
                     if (tok < 0 || (uint32_t)tok >= h->vocab_size) tok = 0;
                     b_toks[b] = tok;
                     b_xs_in[b] = b_slots[b][QMX_BUF_X];
-                    b_pd[b] = model->ple_batch_ws + (size_t)(2 * b) * ple_total;
-                    b_pt[b] = model->ple_batch_ws + (size_t)(2 * b + 1) * ple_total;
+                    b_pd[b] = model->ple_batch_ws + (size_t)b * ple_total;
+                    b_pt[b] = model->ple_batch_ws + (size_t)(B + b) * ple_total;
                 }
                 qmx_prepare_ple_batch(model, b_toks, b_xs_in, b_pd, b_pt,
                                       b_xq, b_xq16, b_xq_eo, b_xsums, b_xs, B);
+            } else {
+                for (int b = 0; b < B; b++) model->state.ple_cur[b] = NULL;
             }
         }
 #endif

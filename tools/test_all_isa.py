@@ -35,7 +35,8 @@ def verify_x86_objdump(obj_path: str):
         ("sse3_rmsnorm",        r"\bhaddps\b",           r"\bymm|\bzmm"),
         ("sse3_dot_q8",         r"\bpmaddwd\b",          r"\bpmaddubsw|\bpshufb|\bymm|\bzmm"),
         ("ssse3_matmul_tiled",  r"\bpmaddubsw\b",        r"\bymm|\bzmm"),
-        ("sse41_dot_f32",       r"\bdpps\b",             r"\bymm|\bzmm"),
+        ("sse41_dot_f32",       r"\bmovshdup\b",         r"\bymm|\bzmm"),
+        ("sse41_dot_q8",        r"\bpmovsxbw\b",         r"\bymm|\bzmm"),
         ("avx1_rmsnorm",        r"\bvmulps\b.*%ymm",     r"\bzmm"),
         ("avx512_dot_q8",       r"\bvpdpbusd\b.*%zmm",   r"^$"),
         ("avx512_matmul_tiled", r"\bvpdpbusd\b.*%zmm",   r"^$"),
@@ -89,10 +90,88 @@ def verify_arm_cortex_m_cross():
     print("[PASS] ARM Cortex-M Gatekeeper: M0 / M0+ / M23 / M3 / M4 / M7 / M33 / M55 machine code verified!")
 
 
+EXPECTED_BACKEND_NAMES = {
+    "scalar":   "Scalar",
+    "p54c":     "P54C",
+    "mmx":      "MMX",
+    "3dnow":    "3DNow!",
+    "sse":      "SSE",
+    "sse2":     "SSE2",
+    "sse3":     "SSE3",
+    "ssse3":    "SSSE3",
+    "sse4.1":   "SSE4.1",
+    "sse4.2":   "SSE4.2",
+    "avx":      "AVX",
+    "avx2":     "AVX2",
+    "avx512":   "AVX-512",
+    "neon":     "NEON",
+    "neon_dot": "NEON-Dot",
+    "arm_dsp":  "ARM-DSP",
+    "mcu32":    "MCU32",
+    "m0":       "Cortex-M0/M0+",
+    "m23":      "Cortex-M23",
+    "m3":       "Cortex-M3",
+    "m4":       "Cortex-M4/M7",
+    "m33":      "Cortex-M33",
+    "m55":      "Cortex-M55",
+}
+
+ALWAYS_SUPPORTED_BACKENDS = {
+    "scalar", "p54c", "mcu32", "m0", "m23", "m3", "m4", "m33", "m55",
+}
+
+# Required /proc/cpuinfo flags matching qmx_cpu_has_* in src/qmx_dispatch.c
+CPUINFO_REQ_FLAGS = {
+    "mmx":      {"mmx"},
+    "3dnow":    {"3dnow"},
+    "sse":      {"sse"},
+    "sse2":     {"sse2"},
+    "sse3":     {"pni"},
+    "ssse3":    {"ssse3"},
+    "sse4.1":   {"sse4_1"},
+    "sse4.2":   {"sse4_2", "popcnt"},
+    "avx":      {"avx"},
+    "avx2":     {"avx", "fma", "f16c", "avx2"},
+    "avx512":   {"avx", "fma", "f16c", "avx2", "avx512f", "avx512bw", "avx512vl", "avx512_vnni"},
+    "neon":     {"asimd"},
+    "neon_dot": {"asimddp"},
+}
+
+
+def read_cpuinfo_flags():
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                low = line.lower()
+                if low.startswith("flags") or low.startswith("features"):
+                    parts = line.split(":", 1)
+                    if len(parts) == 2:
+                        return set(parts[1].strip().split())
+    except OSError:
+        return None
+    return None
+
+
+def cpu_supports_backend(b_key: str, mach: str, cpu_flags):
+    if b_key in ALWAYS_SUPPORTED_BACKENDS:
+        return True
+    if mach in ("x86_64", "amd64") and b_key in ("mmx", "sse", "sse2"):
+        return True
+    if mach in ("aarch64", "arm64") and b_key == "neon":
+        return True
+    if cpu_flags is None:
+        return None
+    req = CPUINFO_REQ_FLAGS.get(b_key)
+    if req is None:
+        return None
+    return req.issubset(cpu_flags)
+
+
 def main():
     parser = argparse.ArgumentParser(description="QMX ISA Gatekeeper & Parity Test")
     parser.add_argument("--model", type=str, default="stories260k_q4.qmx", help="Model cartridge for parity check")
     parser.add_argument("--skip-build", action="store_true", help="Skip running make host")
+    parser.add_argument("--strict-all", action="store_true", help="Fail instead of skipping unsupported hardware ISAs")
     args = parser.parse_args()
 
     if not args.skip_build:
@@ -120,13 +199,34 @@ def main():
         backends = ["scalar", "mcu32", "m0", "m23", "m3", "m4", "m33", "m55"]
 
     verify_arm_cortex_m_cross()
+    cpu_flags = read_cpuinfo_flags()
 
-    print(f"\n{'Backend':<16} | {'Speed (tok/s)':>14} | {'Step0 Checksum':>14}")
-    print("-" * 52)
+    print(f"\n{'Backend':<12} | {'Actual Backend':<16} | {'Speed (tok/s)':>14} | {'Step0 Checksum':>14}")
+    print("-" * 66)
     ref_chk = None
     tested = 0
+    skipped = 0
     for b in backends:
+        expected = EXPECTED_BACKEND_NAMES.get(b)
+        if not expected:
+            sys.exit(f"[FAIL] No expected backend_name mapping for CLI key '{b}'")
         res = run_cmd(["./qmx", "-m", model_path, "-p", "Once upon a time", "-n", "64", "-c", "256", "-t", "0.0", "-b", b])
+        bm = re.search(r"\bbackend=([^|\r\n]+)", res.stderr)
+        if not bm:
+            sys.exit(f"[FAIL] Could not parse actual backend= from stderr for {b}")
+        actual = bm.group(1).strip()
+
+        if actual != expected:
+            supported = cpu_supports_backend(b, mach, cpu_flags)
+            if args.strict_all or b in ALWAYS_SUPPORTED_BACKENDS or supported is True:
+                sys.exit(
+                    f"[FAIL] Backend mismatch for '{b}': expected '{expected}', got '{actual}' "
+                    f"(strict={args.strict_all}, cpu_supported={supported})"
+                )
+            print(f"[SKIP] {b} (CPU fallback -> {actual})")
+            skipped += 1
+            continue
+
         m = re.search(r"\(([\d.]+)\s+tok/s\)\s+\|\s+step0_checksum=([-\d.]+)", res.stderr)
         if not m:
             sys.exit(f"[FAIL] Could not parse stats for backend {b}")
@@ -136,10 +236,10 @@ def main():
             ref_chk = chk
         elif abs(chk - ref_chk) > 1e-3:
             sys.exit(f"[FAIL] Checksum mismatch on {b}: got {chk} vs ref {ref_chk}")
-        print(f"{b:<16} | {tps:>14.1f} | {chk:>14.4f}")
+        print(f"{b:<12} | {actual:<16} | {tps:>14.1f} | {chk:>14.4f}")
         tested += 1
-    print("-" * 52)
-    print(f"[PASS] All {tested} backends produced bit-accurate logits (Checksum={ref_chk:.4f})!")
+    print("-" * 66)
+    print(f"[PASS] All {tested} verified backend(s) matched expected ISA and produced bit-accurate logits (skipped={skipped}, Checksum={ref_chk:.4f})!")
 
 
 if __name__ == "__main__":

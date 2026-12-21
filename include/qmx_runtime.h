@@ -63,7 +63,25 @@ extern "C" {
     #define QMX_INLINE     static inline
 #endif
 
+#if defined(__i386__) && (defined(__GNUC__) || defined(__clang__))
+    #define QMX_ALIGN_STACK_ENTRY __attribute__((force_align_arg_pointer))
+#else
+    #define QMX_ALIGN_STACK_ENTRY
+#endif
+
 typedef struct QmxBackendOps QmxBackendOps;
+
+QMX_INLINE uint32_t qmx_load_u32_le(const uint8_t *p) {
+    return ((uint32_t)p[0])
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+QMX_INLINE uint64_t qmx_load_u64_le(const uint8_t *p) {
+    return (uint64_t)qmx_load_u32_le(p)
+         | ((uint64_t)qmx_load_u32_le(p + 4u) << 32);
+}
 
 typedef union {
     float    f;
@@ -71,9 +89,30 @@ typedef union {
     int32_t  i;
 } QmxFloatBits;
 
-QMX_INLINE size_t qmx_align_up(size_t val, size_t align) {
+QMX_INLINE int qmx_align_up_checked(size_t val, size_t align, size_t *out) {
+    if (align == 0u || !out) return -1;
+    if (align == 1u) {
+        *out = val;
+        return 0;
+    }
     size_t rem = val % align;
-    return (rem == 0) ? val : (val + (align - rem));
+    if (rem == 0u) {
+        *out = val;
+        return 0;
+    }
+    size_t add = align - rem;
+    if (val > (~(size_t)0u) - add) return -1;
+    *out = val + add;
+    return 0;
+}
+
+QMX_INLINE size_t qmx_align_up(size_t val, size_t align) {
+    if (align <= 1u) return val;
+    size_t rem = val % align;
+    if (rem == 0u) return val;
+    size_t add = align - rem;
+    if (val > (~(size_t)0u) - add) return ~(size_t)0u;
+    return val + add;
 }
 
 QMX_INLINE int qmx_checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
@@ -391,6 +430,9 @@ typedef struct {
     const QmxTensor     *cls_tensor;
     QmxRunState          state;
     QmxArena             arena;
+#ifndef QMX_NO_MALLOC
+    QmxArena             kv_arena;
+#endif
     const QmxBackendOps *ops;
     void                *payload_mem;
     size_t               payload_mem_size;
@@ -422,6 +464,7 @@ typedef struct {
     const void          *accel_vtable;
     void                *accel_plugin_ctx;
     void                *accel_inst;
+    uint32_t             accel_api_version;
     uint32_t             accel_layer_begin;
     uint32_t             accel_layer_end;
     uint8_t              accel_owns_kv;

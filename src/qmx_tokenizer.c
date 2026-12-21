@@ -6,6 +6,7 @@
 
 #include "../include/qmx_tokenizer.h"
 #include "../include/qmx_runtime.h"
+#include <limits.h>
 #ifndef QMX_NO_MALLOC
 #include <stdlib.h>
 #endif
@@ -251,16 +252,15 @@ static int tokenizer_build_indices(QmxTokenizer *tok) {
         }
 
         if (!is_sp && s) {
-            size_t _dslen = strlen(s);
-            if (_dslen >= 9u &&
+            if (len >= 9u &&
                 (unsigned char)(s)[0] == '<' &&
                 (unsigned char)(s)[1] == 0xEFu &&
                 (unsigned char)(s)[2] == 0xBDu &&
                 (unsigned char)(s)[3] == 0x9Cu &&
-                (unsigned char)(s)[_dslen - 4u] == 0xEFu &&
-                (unsigned char)(s)[_dslen - 3u] == 0xBDu &&
-                (unsigned char)(s)[_dslen - 2u] == 0x9Cu &&
-                (unsigned char)(s)[_dslen - 1u] == '>') {
+                (unsigned char)(s)[len - 4u] == 0xEFu &&
+                (unsigned char)(s)[len - 3u] == 0xBDu &&
+                (unsigned char)(s)[len - 2u] == 0x9Cu &&
+                (unsigned char)(s)[len - 1u] == '>') {
                 is_sp = 1;
             }
         }
@@ -556,7 +556,7 @@ const char *qmx_tokenizer_decode(const QmxTokenizer *tok, int prev_token, int to
         piece++;
     }
     if (piece[0] == '<' && piece[1] == '0' && (piece[2] == 'x' || piece[2] == 'X') &&
-        piece[5] == '>' && piece[6] == '\0') {
+        piece[3] != '\0' && piece[4] != '\0' && piece[5] == '>' && piece[6] == '\0') {
         int hi = hex_nibble_val(piece[3]);
         int lo = hex_nibble_val(piece[4]);
         if (hi >= 0 && lo >= 0) {
@@ -651,7 +651,12 @@ static QmxBpeHeapItem bpe_heap_pop(QmxBpeHeapItem *heap, int *size) {
 static int bpe_merge_heap(const QmxTokenizer *tok, int is_byte_level,
                           int *work_tokens, int count, int merge_start) {
     int n = count;
+    if (n <= 0 || n > (INT_MAX - 16) / 3) return -1;
     int heap_cap = n * 3 + 16;
+    if ((size_t)n > (~(size_t)0u) / sizeof(int) ||
+        (size_t)heap_cap > (~(size_t)0u) / sizeof(QmxBpeHeapItem)) {
+        return -1;
+    }
 
     int *prev_idx = (int *)malloc((size_t)n * sizeof(int));
     int *next_idx = (int *)malloc((size_t)n * sizeof(int));
@@ -813,11 +818,17 @@ void qmx_tokenizer_encode(const QmxTokenizer *tok, const char *text,
     int work_cap = max_tokens;
 #ifndef QMX_NO_MALLOC
     size_t text_len = strlen(text);
-    size_t max_raw_cap = (size_t)max_tokens * 4u + 4u;
-    if (text_len + 4u < max_raw_cap) max_raw_cap = text_len + 4u;
+    size_t max_raw_cap = ((size_t)max_tokens <= ((size_t)INT_MAX - 4u) / 4u)
+                       ? ((size_t)max_tokens * 4u + 4u)
+                       : (size_t)INT_MAX;
+    if (text_len <= (size_t)INT_MAX - 4u && text_len + 4u < max_raw_cap) {
+        max_raw_cap = text_len + 4u;
+    }
     int *heap_work = NULL;
 
-    if ((int)max_raw_cap > max_tokens && tok->merges && tok->header.merges_count > 0u) {
+    if (max_raw_cap > (size_t)max_tokens &&
+        max_raw_cap <= (~(size_t)0u) / sizeof(int) &&
+        tok->merges && tok->header.merges_count > 0u) {
         heap_work = (int *)malloc(max_raw_cap * sizeof(int));
         if (heap_work) {
             work_tokens = heap_work;

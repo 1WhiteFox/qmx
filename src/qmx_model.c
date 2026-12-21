@@ -159,6 +159,16 @@ static int qmx_add_aligned_u64(uint64_t *acc, uint64_t bytes, uint64_t align) {
     return qmx_checked_add_u64(*acc, aligned, acc);
 }
 
+static int qmx_align_up_sz_checked(size_t n, size_t align, size_t *out) {
+    uint64_t a64 = 0u;
+    if (qmx_align_up64_checked((uint64_t)n, (uint64_t)align, &a64) != 0 ||
+        a64 > (uint64_t)(~(size_t)0u)) {
+        return -1;
+    }
+    *out = (size_t)a64;
+    return 0;
+}
+
 static int qmx_src_read(const QmxSource *src, uint64_t rel_off, void *dst, size_t len) {
     if (!qmx_range_valid64(rel_off, (uint64_t)len, src->total_slice)) return -1;
     if (len == 0u) return 0;
@@ -230,8 +240,9 @@ static int pin_tensor_scales_from_reader(const QmxReader *r, uint64_t pay_base,
     uint64_t s_bytes64 = qmx_matrix_scales_bytes_ex(t->rows, t->cols, t->quant_type);
     if (s_bytes64 > (uint64_t)pool_cap) return -1;
     size_t s_bytes = (size_t)s_bytes64;
-    size_t off = qmx_align_up(*pool_off, QMX_CACHE_ALIGN);
-    if (!qmx_range_valid64((uint64_t)off, (uint64_t)s_bytes, (uint64_t)pool_cap)) return -1;
+    size_t off = 0u;
+    if (qmx_align_up_sz_checked(*pool_off, QMX_CACHE_ALIGN, &off) != 0 ||
+        !qmx_range_valid64((uint64_t)off, (uint64_t)s_bytes, (uint64_t)pool_cap)) return -1;
 
     float *s_dst = (float *)(pool_base + off);
     if (r->read(r->ctx, pay_base + t->scales_offset, s_dst, s_bytes) != 0) {
@@ -250,8 +261,9 @@ static int pin_tensor_from_reader(QmxModel *model, const QmxReader *r, uint64_t 
     size_t d_bytes = (size_t)t->data_size;
 
     if (t->quant_type == QMX_QUANT_FP32) {
-        size_t off = qmx_align_up(*pool_off, QMX_CACHE_ALIGN);
-        if (!qmx_range_valid64((uint64_t)off, (uint64_t)d_bytes, (uint64_t)pool_cap)) return -1;
+        size_t off = 0u;
+        if (qmx_align_up_sz_checked(*pool_off, QMX_CACHE_ALIGN, &off) != 0 ||
+            !qmx_range_valid64((uint64_t)off, (uint64_t)d_bytes, (uint64_t)pool_cap)) return -1;
         uint8_t *dst = pool_base + off;
         if (r->read(r->ctx, pay_base + t->data_offset, dst, d_bytes) != 0) {
             return -1;
@@ -267,10 +279,11 @@ static int pin_tensor_from_reader(QmxModel *model, const QmxReader *r, uint64_t 
         uint64_t s_bytes64 = qmx_matrix_scales_bytes_ex(t->rows, t->cols, t->quant_type);
         if (s_bytes64 > (uint64_t)pool_cap) return -1;
         size_t s_bytes = (size_t)s_bytes64;
-        size_t off1 = qmx_align_up(*pool_off, QMX_CACHE_ALIGN);
-        if (!qmx_range_valid64((uint64_t)off1, (uint64_t)s_bytes, (uint64_t)pool_cap)) return -1;
-        size_t off2 = qmx_align_up(off1 + s_bytes, QMX_CACHE_ALIGN);
-        if (!qmx_range_valid64((uint64_t)off2, (uint64_t)d_bytes, (uint64_t)pool_cap)) return -1;
+        size_t off1 = 0u, off2 = 0u;
+        if (qmx_align_up_sz_checked(*pool_off, QMX_CACHE_ALIGN, &off1) != 0 ||
+            !qmx_range_valid64((uint64_t)off1, (uint64_t)s_bytes, (uint64_t)pool_cap)) return -1;
+        if (qmx_align_up_sz_checked(off1 + s_bytes, QMX_CACHE_ALIGN, &off2) != 0 ||
+            !qmx_range_valid64((uint64_t)off2, (uint64_t)d_bytes, (uint64_t)pool_cap)) return -1;
 
         float   *s_dst = (float *)(pool_base + off1);
         uint8_t *d_dst = pool_base + off2;
@@ -285,8 +298,9 @@ static int pin_tensor_from_reader(QmxModel *model, const QmxReader *r, uint64_t 
         return 0;
     }
 
-    size_t off = qmx_align_up(*pool_off, QMX_CACHE_ALIGN);
-    if (!qmx_range_valid64((uint64_t)off, (uint64_t)d_bytes, (uint64_t)pool_cap)) return -1;
+    size_t off = 0u;
+    if (qmx_align_up_sz_checked(*pool_off, QMX_CACHE_ALIGN, &off) != 0 ||
+        !qmx_range_valid64((uint64_t)off, (uint64_t)d_bytes, (uint64_t)pool_cap)) return -1;
     uint8_t *d_dst = pool_base + off;
     if (r->read(r->ctx, pay_base + t->data_offset, d_dst, d_bytes) != 0) {
         return -1;
@@ -581,10 +595,20 @@ static int validate_and_bind_recipe(QmxModel *model, uint32_t max_tensor_cols) {
                             return -1;
                         }
                     } else {
-                        uint32_t exp_stride_inter = (uint32_t)qmx_align_up(mc->expert_inter_dim, QMX_TILE_ROWS);
-                        uint32_t exp_stride_dim   = (uint32_t)qmx_align_up(dim, QMX_TILE_ROWS);
-                        uint32_t need_gu_rows     = (uint32_t)mc->num_experts * exp_stride_inter;
-                        uint32_t need_dn_rows     = (uint32_t)mc->num_experts * exp_stride_dim;
+                        uint64_t exp_stride_inter64 = 0u;
+                        uint64_t exp_stride_dim64   = 0u;
+                        uint64_t need_gu_rows64     = 0u;
+                        uint64_t need_dn_rows64     = 0u;
+                        if (qmx_align_up64_checked((uint64_t)mc->expert_inter_dim, QMX_TILE_ROWS, &exp_stride_inter64) != 0 ||
+                            qmx_align_up64_checked((uint64_t)dim, QMX_TILE_ROWS, &exp_stride_dim64) != 0 ||
+                            qmx_checked_mul_u64((uint64_t)mc->num_experts, exp_stride_inter64, &need_gu_rows64) != 0 ||
+                            qmx_checked_mul_u64((uint64_t)mc->num_experts, exp_stride_dim64, &need_dn_rows64) != 0 ||
+                            exp_stride_inter64 > 0xFFFFFFFFULL || exp_stride_dim64 > 0xFFFFFFFFULL ||
+                            need_gu_rows64 > 0xFFFFFFFFULL || need_dn_rows64 > 0xFFFFFFFFULL) {
+                            return -1;
+                        }
+                        uint32_t need_gu_rows = (uint32_t)need_gu_rows64;
+                        uint32_t need_dn_rows = (uint32_t)need_dn_rows64;
 
                         lm->router      = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_ROUTER);
                         lm->router_bias = qmx_find_tensor(model, (uint16_t)l, QMX_TID_MOE_ROUTER_BIAS);
@@ -1213,8 +1237,12 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
                 if (batch[k].pin_priority != QMX_PIN_CRITICAL) {
                     if (qmx_add_aligned_u64(&all_scales_bytes64, need_scales, QMX_CACHE_ALIGN) != 0) return -1;
                 }
-                uint64_t nt = ((uint64_t)qmx_align_up(rows, QMX_TILE_ROWS) / QMX_TILE_ROWS)
-                            * ((uint64_t)qmx_align_up(cols, QMX_TILE_COLS) / QMX_TILE_COLS);
+                uint64_t pad_r64 = 0u, pad_c64 = 0u;
+                if (qmx_align_up64_checked((uint64_t)rows, QMX_TILE_ROWS, &pad_r64) != 0 ||
+                    qmx_align_up64_checked((uint64_t)cols, QMX_TILE_COLS, &pad_c64) != 0) {
+                    return -1;
+                }
+                uint64_t nt = (pad_r64 / QMX_TILE_ROWS) * (pad_c64 / QMX_TILE_COLS);
                 if (nt > (uint64_t)max_matrix_tiles) {
                     max_matrix_tiles = (nt > 65536u) ? 65536u : (uint32_t)nt;
                 }
@@ -1229,8 +1257,13 @@ static int qmx_plan_base(const QmxSource *src, uint32_t override_max_seq, int kv
         }
     }
 
-    uint32_t max_tiles_c = (uint32_t)(qmx_align_up(max_tensor_cols, QMX_TILE_COLS) / QMX_TILE_COLS);
-    size_t pad_act_cols = qmx_align_up(max_tensor_cols, QMX_TILE_COLS);
+    uint64_t pad_act_cols64 = 0u;
+    if (qmx_align_up64_checked((uint64_t)max_tensor_cols, QMX_TILE_COLS, &pad_act_cols64) != 0 ||
+        pad_act_cols64 > (uint64_t)(~(size_t)0u)) {
+        return -1;
+    }
+    uint32_t max_tiles_c = (uint32_t)(pad_act_cols64 / QMX_TILE_COLS);
+    size_t pad_act_cols  = (size_t)pad_act_cols64;
 
     uint64_t recipe_map_bytes64 = recipe_map_entries64 * (uint64_t)sizeof(const QmxTensor *);
     uint64_t quant_cols_bytes64 = (uint64_t)h->recipe_count * (uint64_t)sizeof(uint32_t);
@@ -1351,12 +1384,16 @@ static int qmx_plan_stream(QmxLayoutPlan *plan, int want_stream, size_t max_ram_
     } else {
         pin_all_scales_in_arena = 1;
         if (max_ram_bytes >= 16u * 1024u * 1024u) {
-            size_t overhead = plan->base_arena_bytes + (size_t)plan->critical_bytes64;
-            size_t avail_b = (max_ram_bytes > overhead) ? (max_ram_bytes - overhead) : 0u;
-            size_t div_b = use_double_buf ? 16u : 8u;
+            uint64_t overhead64 = 0u;
+            uint64_t avail_b64 = 0u;
+            if (qmx_checked_add_u64((uint64_t)plan->base_arena_bytes, plan->critical_bytes64, &overhead64) == 0 &&
+                (uint64_t)max_ram_bytes > overhead64) {
+                avail_b64 = (uint64_t)max_ram_bytes - overhead64;
+            }
+            uint64_t div_b = use_double_buf ? 16ULL : 8ULL;
             uint32_t max_cap = use_double_buf ? 16384u : 32768u;
-            uint32_t dyn_cap = (uint32_t)((avail_b / div_b) / 544u);
-            if (dyn_cap > max_cap) dyn_cap = max_cap;
+            uint64_t dyn64 = (avail_b64 / div_b) / 544ULL;
+            uint32_t dyn_cap = (dyn64 > (uint64_t)max_cap) ? max_cap : (uint32_t)dyn64;
             if (dyn_cap > plan->max_matrix_tiles) dyn_cap = plan->max_matrix_tiles;
             if (dyn_cap > stream_tile_cap) stream_tile_cap = dyn_cap;
         } else if (max_ram_bytes == 0u) {
@@ -1459,6 +1496,25 @@ size_t qmx_calc_arena_size_memory(const void *cartridge_mem, size_t cartridge_si
     return plan.base_arena_bytes + QMX_CACHE_ALIGN;
 }
 
+static int alloc_kv_cache_into_arena(QmxModel *model, QmxArena *target_arena, const QmxLayoutPlan *plan) {
+    QmxRunState *s = &model->state;
+    if (model->kv_type == (int)QMX_KV_Q8) {
+        s->key_cache_q8   = (int8_t *)qmx_arena_alloc(target_arena, plan->kv_entries * sizeof(int8_t), QMX_CACHE_ALIGN);
+        s->value_cache_q8 = (int8_t *)qmx_arena_alloc(target_arena, plan->kv_entries * sizeof(int8_t), QMX_CACHE_ALIGN);
+        s->key_scales     = (float *)qmx_arena_alloc(target_arena, plan->kv_scale_entries * sizeof(float), QMX_CACHE_ALIGN);
+        s->value_scales   = (float *)qmx_arena_alloc(target_arena, plan->kv_scale_entries * sizeof(float), QMX_CACHE_ALIGN);
+        return (s->value_scales != NULL && !target_arena->failed) ? 0 : -1;
+    } else if (model->kv_type == (int)QMX_KV_FP16) {
+        s->key_cache_f16   = (uint16_t *)qmx_arena_alloc(target_arena, plan->kv_entries * sizeof(uint16_t), QMX_CACHE_ALIGN);
+        s->value_cache_f16 = (uint16_t *)qmx_arena_alloc(target_arena, plan->kv_entries * sizeof(uint16_t), QMX_CACHE_ALIGN);
+        return (s->value_cache_f16 != NULL && !target_arena->failed) ? 0 : -1;
+    } else {
+        s->key_cache   = (float *)qmx_arena_alloc(target_arena, plan->kv_entries * sizeof(float), QMX_CACHE_ALIGN);
+        s->value_cache = (float *)qmx_arena_alloc(target_arena, plan->kv_entries * sizeof(float), QMX_CACHE_ALIGN);
+        return (s->value_cache != NULL && !target_arena->failed) ? 0 : -1;
+    }
+}
+
 static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParams *params) {
     QmxLoadParams p = params ? *params : qmx_load_params_default();
     memset(model, 0, sizeof(QmxModel));
@@ -1516,6 +1572,9 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     int want_stream = 0;
 
     if (src->mem != NULL) {
+        if ((((uintptr_t)(src->mem + (size_t)plan.payload_offset_64)) & 3u) != 0u) {
+            return -1;
+        }
         model->payload_mem      = (void *)(uintptr_t)(src->mem + (size_t)plan.payload_offset_64);
         model->payload_mem_size = (size_t)plan.payload_size_64;
         model->is_xip           = 1;
@@ -1525,8 +1584,10 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
         if (p.arena_buf != NULL) {
             want_stream = 1;
         }
+        uint64_t total_ram64 = 0u;
         if (!want_stream && p.max_ram_bytes > 0u &&
-            (plan.payload_size_64 + (uint64_t)plan.base_arena_bytes > (uint64_t)p.max_ram_bytes)) {
+            (qmx_checked_add_u64(plan.payload_size_64, (uint64_t)plan.base_arena_bytes, &total_ram64) != 0 ||
+             total_ram64 > (uint64_t)p.max_ram_bytes)) {
             want_stream = 1;
         }
 #if QMX_HAS_MMAP || QMX_HAS_WIN32_MMAP || !defined(QMX_NO_MALLOC)
@@ -1560,7 +1621,8 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
                 uint64_t map_off = (abs_pay_off / gran) * gran;
                 uint64_t delta   = abs_pay_off - map_off;
                 uint64_t map_len64 = delta + plan.payload_size_64;
-                if (abs_pay_off >= src->mmap_base_offset &&
+                if ((delta & 3ULL) == 0ULL &&
+                    abs_pay_off >= src->mmap_base_offset &&
                     map_len64 >= plan.payload_size_64 &&
                     (sizeof(size_t) >= 8u || map_len64 <= 0x7FFFFFFFULL)) {
                     HANDLE hf = CreateFileA(src->mmap_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
@@ -1618,7 +1680,17 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
         src->reader.close = NULL;
     }
 
-    size_t need_arena = plan.base_arena_bytes + plan.stream_extra_bytes;
+    int defer_kv = 0;
+#if !defined(QMX_NO_PLUGINS) && !defined(QMX_NO_MALLOC)
+    if (p.arena_buf == NULL && p.accel && p.accel[0] != '\0' &&
+        strcmp(p.accel, "off") != 0 && strcmp(p.accel, "none") != 0 &&
+        qmx_plugin_find_accel(p.accel) != NULL) {
+        defer_kv = 1;
+    }
+#endif
+    size_t kv_save = (defer_kv && plan.base_arena_bytes > plan.kv_cache_bytes + 4u * QMX_CACHE_ALIGN)
+                   ? plan.kv_cache_bytes : 0u;
+    size_t need_arena = (plan.base_arena_bytes - kv_save) + plan.stream_extra_bytes;
     if (p.arena_buf != NULL) {
         if (qmx_arena_init_external(&model->arena, p.arena_buf, p.arena_size) != 0 ||
             model->arena.capacity < need_arena) {
@@ -1794,20 +1866,11 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
     s->rope_sin      = (float *)qmx_arena_alloc(&model->arena, (size_t)half_rot * sizeof(float), QMX_CACHE_ALIGN);
     s->logits        = (float *)qmx_arena_alloc(&model->arena, (size_t)vocab_sz * sizeof(float), QMX_CACHE_ALIGN);
 
-    if (model->kv_type == (int)QMX_KV_Q8) {
-        s->key_cache_q8   = (int8_t *)qmx_arena_alloc(&model->arena, plan.kv_entries * sizeof(int8_t), QMX_CACHE_ALIGN);
-        s->value_cache_q8 = (int8_t *)qmx_arena_alloc(&model->arena, plan.kv_entries * sizeof(int8_t), QMX_CACHE_ALIGN);
-        s->key_scales     = (float *)qmx_arena_alloc(&model->arena, plan.kv_scale_entries * sizeof(float), QMX_CACHE_ALIGN);
-        s->value_scales   = (float *)qmx_arena_alloc(&model->arena, plan.kv_scale_entries * sizeof(float), QMX_CACHE_ALIGN);
-        if (!s->value_scales) { qmx_free(model); return -1; }
-    } else if (model->kv_type == (int)QMX_KV_FP16) {
-        s->key_cache_f16   = (uint16_t *)qmx_arena_alloc(&model->arena, plan.kv_entries * sizeof(uint16_t), QMX_CACHE_ALIGN);
-        s->value_cache_f16 = (uint16_t *)qmx_arena_alloc(&model->arena, plan.kv_entries * sizeof(uint16_t), QMX_CACHE_ALIGN);
-        if (!s->value_cache_f16) { qmx_free(model); return -1; }
-    } else {
-        s->key_cache   = (float *)qmx_arena_alloc(&model->arena, plan.kv_entries * sizeof(float), QMX_CACHE_ALIGN);
-        s->value_cache = (float *)qmx_arena_alloc(&model->arena, plan.kv_entries * sizeof(float), QMX_CACHE_ALIGN);
-        if (!s->value_cache) { qmx_free(model); return -1; }
+    if (!defer_kv) {
+        if (alloc_kv_cache_into_arena(model, &model->arena, &plan) != 0) {
+            qmx_free(model);
+            return -1;
+        }
     }
     if (model->arena.failed) { qmx_free(model); return -1; }
 
@@ -1853,16 +1916,21 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
         }
 
 #ifndef QMX_NO_MALLOC
-        if (p.arena_buf == NULL && p.max_ram_bytes > model->arena.offset + 2048u) {
-            size_t spare_budget = p.max_ram_bytes - model->arena.offset;
+        size_t reserved_kv = defer_kv ? plan.kv_cache_bytes : 0u;
+        uint64_t used_ram64 = (uint64_t)model->arena.offset + (uint64_t)reserved_kv + 2048ULL;
+        if (p.arena_buf == NULL && (uint64_t)p.max_ram_bytes > used_ram64) {
+            size_t spare_budget = (size_t)((uint64_t)p.max_ram_bytes - (uint64_t)model->arena.offset - (uint64_t)reserved_kv);
+            if (spare_budget > (~(size_t)0u) - QMX_CACHE_ALIGN) {
+                spare_budget = (~(size_t)0u) - QMX_CACHE_ALIGN;
+            }
             uint64_t unpinned_need64 = 0u;
             for (uint32_t i = 0; i < h->tensor_count; i++) {
                 if (model->tensors[i].data == NULL) {
                     if (model->tensors[i].quant_type != QMX_QUANT_FP32 && model->tensors[i].scales == NULL) {
-                        unpinned_need64 = (uint64_t)qmx_align_up((size_t)unpinned_need64, QMX_CACHE_ALIGN)
+                        unpinned_need64 = ((unpinned_need64 + (uint64_t)(QMX_CACHE_ALIGN - 1u)) & ~(uint64_t)(QMX_CACHE_ALIGN - 1u))
                                         + qmx_matrix_scales_bytes_ex(model->tensors[i].rows, model->tensors[i].cols, model->tensors[i].quant_type);
                     }
-                    unpinned_need64 = (uint64_t)qmx_align_up((size_t)unpinned_need64, QMX_CACHE_ALIGN)
+                    unpinned_need64 = ((unpinned_need64 + (uint64_t)(QMX_CACHE_ALIGN - 1u)) & ~(uint64_t)(QMX_CACHE_ALIGN - 1u))
                                     + model->tensors[i].data_size;
                     if (unpinned_need64 > (uint64_t)spare_budget) {
                         unpinned_need64 = (uint64_t)spare_budget;
@@ -1871,7 +1939,7 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
                 }
             }
             size_t unpinned_need = (size_t)unpinned_need64;
-            if (unpinned_need > 0u && spare_budget > unpinned_need + QMX_CACHE_ALIGN) {
+            if (unpinned_need > 0u && spare_budget > QMX_CACHE_ALIGN && spare_budget - QMX_CACHE_ALIGN > unpinned_need) {
                 spare_budget = unpinned_need + QMX_CACHE_ALIGN;
             }
             model->pin_pool = (unpinned_need > 0u) ? (uint8_t *)malloc(spare_budget + QMX_CACHE_ALIGN) : NULL;
@@ -1903,7 +1971,8 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
         if (plg && plg->api.accel.vtable) {
             const QmxAccelVTable *vt = plg->api.accel.vtable;
             QmxAccelTensorView *tv = (QmxAccelTensorView *)calloc(h->tensor_count, sizeof(QmxAccelTensorView));
-            if (tv) {
+            QmxAccelLayerView  *lv = (QmxAccelLayerView *)calloc(h->num_layers, sizeof(QmxAccelLayerView));
+            if (tv && lv) {
                 for (uint32_t i = 0; i < h->tensor_count; i++) {
                     const QmxTensor *t = &model->tensors[i];
                     tv[i].layer_idx          = t->layer_idx;
@@ -1920,23 +1989,105 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
                     tv[i].data_file_offset   = model->payload_offset_64 + t->data_offset;
                     tv[i].scales_file_offset = model->payload_offset_64 + t->scales_offset;
                 }
-                QmxAccelModelView mv;
-                memset(&mv, 0, sizeof(mv));
-                mv.struct_size   = (uint32_t)sizeof(QmxAccelModelView);
-                mv.header        = &model->header;
-                mv.recipe        = model->recipe;
-                mv.recipe_count  = h->recipe_count;
-                mv.tensors       = tv;
-                mv.tensor_count  = h->tensor_count;
-                mv.max_seq_len   = h->max_seq_len;
-                mv.head_dim      = model->head_dim;
-                mv.rotary_dim    = model->rotary_dim;
-                mv.q_dim         = model->q_dim;
-                mv.kv_dim        = model->kv_dim;
-                mv.kv_type       = (QmxKvType)model->kv_type;
-                mv.rope_inv_freq = model->state.rope_inv_freq;
-                mv.rope_half_dim = model->rotary_dim / 2u;
-                mv.reader        = model->stream_mode ? &model->reader : NULL;
+
+                uint8_t def_rope_flags = ((h->flags & QMX_FLAG_ROPE_SPLIT_HALF) != 0u)
+                                       ? QMX_ROPE_PROF_SPLIT_HALF : QMX_ROPE_PROF_INTERLEAVED;
+                for (uint32_t l = 0u; l < h->num_layers; l++) {
+                    if (model->layer_cfg) {
+                        const QmxLayerCfg *lc = &model->layer_cfg[l];
+                        lv[l].recipe_id       = lc->recipe_id;
+                        lv[l].rope_profile_id = lc->rope_profile_id;
+                        lv[l].is_kv_shared    = lc->is_kv_shared;
+                        lv[l].rope_flags      = lc->rope_flags;
+                        lv[l].kv_src_layer    = lc->kv_src_layer;
+                        lv[l].head_dim        = lc->head_dim;
+                        lv[l].rotary_dim      = lc->rotary_dim;
+                        lv[l].num_kv_heads    = lc->num_kv_heads;
+                        lv[l].q_dim           = lc->q_dim;
+                        lv[l].kv_dim          = lc->kv_dim;
+                        lv[l].inter_dim       = lc->inter_dim;
+                        lv[l].swa_window      = lc->swa_window;
+                        lv[l].layer_flags     = lc->layer_flags;
+                    } else {
+                        uint32_t sw = model->sliding_window;
+                        if (sw > 0u && model->swa_pattern >= 2u && (((l + 1u) % (uint32_t)model->swa_pattern) == 0u)) {
+                            sw = 0u;
+                        }
+                        lv[l].recipe_id       = 0u;
+                        lv[l].rope_profile_id = 0u;
+                        lv[l].is_kv_shared    = 0u;
+                        lv[l].rope_flags      = def_rope_flags;
+                        lv[l].kv_src_layer    = 0xFFFFu;
+                        lv[l].head_dim        = (uint16_t)model->head_dim;
+                        lv[l].rotary_dim      = (uint16_t)model->rotary_dim;
+                        lv[l].num_kv_heads    = h->num_kv_heads;
+                        lv[l].q_dim           = model->q_dim;
+                        lv[l].kv_dim          = model->kv_dim;
+                        lv[l].inter_dim       = h->intermediate_dim;
+                        lv[l].swa_window      = sw;
+                        lv[l].layer_flags     = 0u;
+                    }
+                }
+
+                QmxAccelRecipeView rec_views[QMX_MAX_RECIPES];
+                uint32_t n_rec = model->num_recipes ? (uint32_t)model->num_recipes : 1u;
+                for (uint32_t r = 0u; r < n_rec && r < QMX_MAX_RECIPES; r++) {
+                    rec_views[r].start = model->recipes[r].start;
+                    rec_views[r].count = model->recipes[r].count;
+                }
+
+                QmxExtRopeProfile def_rp;
+                memset(&def_rp, 0, sizeof(def_rp));
+                def_rp.theta        = h->rope_theta;
+                def_rp.scale_factor = (h->version >= QMX_VERSION_1_1 && h->rope_scale_factor > 0.0f) ? h->rope_scale_factor : 1.0f;
+                def_rp.rotary_dim   = (uint16_t)model->rotary_dim;
+                def_rp.scale_type   = (h->version >= QMX_VERSION_1_1) ? h->rope_scale_type : 0u;
+                def_rp.flags        = def_rope_flags;
+                def_rp.freq_dim     = (uint16_t)model->rotary_dim;
+
+                QmxAccelModelViewV2 mv2;
+                memset(&mv2, 0, sizeof(mv2));
+                mv2.struct_size         = (uint32_t)sizeof(QmxAccelModelViewV2);
+                mv2.base.struct_size    = (uint32_t)sizeof(QmxAccelModelView);
+                mv2.base.header         = &model->header;
+                mv2.base.recipe         = model->recipe;
+                mv2.base.recipe_count   = h->recipe_count;
+                mv2.base.tensors        = tv;
+                mv2.base.tensor_count   = h->tensor_count;
+                mv2.base.max_seq_len    = h->max_seq_len;
+                mv2.base.head_dim       = model->head_dim;
+                mv2.base.rotary_dim     = model->rotary_dim;
+                mv2.base.q_dim          = model->q_dim;
+                mv2.base.kv_dim         = model->kv_dim;
+                mv2.base.kv_type        = (QmxKvType)model->kv_type;
+                mv2.base.rope_inv_freq  = model->state.rope_inv_freq;
+                mv2.base.rope_half_dim  = model->rotary_dim / 2u;
+                mv2.base.reader         = model->stream_mode ? &model->reader : NULL;
+
+                mv2.payload_base        = model->stream_mode ? NULL : model->payload_mem;
+                mv2.payload_size        = model->stream_mode ? 0u : model->payload_mem_size;
+                mv2.payload_file_offset = model->payload_offset_64;
+                mv2.max_head_dim        = model->max_head_dim;
+                mv2.max_rotary_dim      = model->max_rotary_dim;
+                mv2.max_kv_dim          = model->max_kv_dim;
+                mv2.att_buf_dim         = model->att_buf_dim;
+                mv2.rope_stride         = (model->max_rotary_dim > 0u ? model->max_rotary_dim : model->rotary_dim) / 2u;
+                mv2.num_rope_profiles   = model->has_rope_profiles ? (uint32_t)model->num_rope_profiles : 1u;
+                mv2.rope_profiles       = model->has_rope_profiles ? model->rope_profiles : &def_rp;
+                mv2.num_recipes         = n_rec;
+                mv2.recipes             = rec_views;
+                mv2.num_layers          = h->num_layers;
+                mv2.layers              = lv;
+                mv2.sliding_window      = model->sliding_window;
+                mv2.swa_pattern         = model->swa_pattern;
+                mv2.has_moe             = model->has_moe;
+                mv2.has_ple             = model->has_ple;
+                mv2.emb_scale           = model->emb_scale;
+                mv2.logit_softcap       = model->logit_softcap;
+                mv2.attn_softcap        = model->attn_softcap;
+                mv2.moe_cfg             = model->moe_cfg;
+                mv2.ple_cfg             = model->ple_cfg;
+                mv2.arch_name           = model->has_model_meta ? model->model_meta.arch_name : NULL;
 
                 QmxAccelHostOps hops;
                 hops.struct_size    = (uint32_t)sizeof(QmxAccelHostOps);
@@ -1945,13 +2096,18 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
                 QmxAccelInstance inst = NULL;
                 QmxAccelBindResult res;
                 memset(&res, 0, sizeof(res));
-                if (vt->bind_model(plg->plugin_ctx, &mv, &hops, model, p.accel_opts, &inst, &res) == 0 && inst != NULL) {
+                int v12_bind = (vt->api_version >= QMX_ACCEL_API_VERSION_1_2 && vt->bind_model_v2 != NULL);
+                int bind_rc = v12_bind
+                            ? vt->bind_model_v2(plg->plugin_ctx, &mv2, &hops, model, p.accel_opts, &inst, &res)
+                            : vt->bind_model(plg->plugin_ctx, &mv2.base, &hops, model, p.accel_opts, &inst, &res);
+                if (bind_rc == 0 && inst != NULL) {
                     if (res.struct_size == (uint32_t)sizeof(QmxAccelBindResult) &&
                         res.layer_begin <= res.layer_end && res.layer_end <= h->num_layers &&
-                        (!model->has_critical_ext || (res.owns_matmul_only && vt->exec_matmul))) {
+                        (!model->has_critical_ext || v12_bind || (res.owns_matmul_only && vt->exec_matmul))) {
                         model->accel_vtable       = vt;
                         model->accel_plugin_ctx   = plg->plugin_ctx;
                         model->accel_inst         = inst;
+                        model->accel_api_version  = vt->api_version;
                         model->accel_layer_begin  = res.layer_begin;
                         model->accel_layer_end    = res.layer_end;
                         model->accel_owns_kv      = res.owns_kv_cache ? 1u : 0u;
@@ -1966,7 +2122,25 @@ static int qmx_load_internal(QmxModel *model, QmxSource *src, const QmxLoadParam
                         vt->unbind_model(plg->plugin_ctx, inst);
                     }
                 }
-                free(tv);
+            }
+            free(lv);
+            free(tv);
+        }
+    }
+
+    if (defer_kv) {
+        int gpu_owns_all_kv = (model->accel_inst != NULL && model->accel_owns_kv &&
+                               model->accel_layer_begin == 0u && model->accel_layer_end == h->num_layers);
+        if (gpu_owns_all_kv) {
+            model->kv_cache_bytes = 0u;
+        } else {
+            uint64_t kv_cap64 = 0u;
+            if (qmx_checked_add_u64((uint64_t)plan.kv_cache_bytes, 4ULL * (uint64_t)QMX_CACHE_ALIGN, &kv_cap64) != 0 ||
+                kv_cap64 > (uint64_t)(~(size_t)0u) ||
+                qmx_arena_init(&model->kv_arena, (size_t)kv_cap64) != 0 ||
+                alloc_kv_cache_into_arena(model, &model->kv_arena, &plan) != 0) {
+                qmx_free(model);
+                return -1;
             }
         }
     }
@@ -2493,8 +2667,16 @@ void qmx_get_stats(const QmxModel *model, QmxStats *out) {
     memset(out, 0, sizeof(*out));
     if (!model) return;
     size_t kv_bytes = model->kv_cache_bytes;
-    out->arena_used        = model->arena.offset;
-    out->arena_capacity    = model->arena.capacity;
+    out->arena_used        = model->arena.offset
+#ifndef QMX_NO_MALLOC
+                           + model->kv_arena.offset
+#endif
+                           ;
+    out->arena_capacity    = model->arena.capacity
+#ifndef QMX_NO_MALLOC
+                           + model->kv_arena.capacity
+#endif
+                           ;
     out->kv_cache_bytes    = kv_bytes;
     out->pin_pool_bytes    = model->pin_pool_size;
     out->pinned_tensors    = model->pinned_tensors;
@@ -2578,6 +2760,7 @@ void qmx_free(QmxModel *model) {
 #endif
     qmx_arena_free(&model->arena);
 #ifndef QMX_NO_MALLOC
+    qmx_arena_free(&model->kv_arena);
     if (model->pin_pool) {
         free(model->pin_pool);
         model->pin_pool = NULL;

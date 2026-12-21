@@ -20,13 +20,10 @@ static QMX_ALIGNED(8) const uint64_t g_3dn_q4_mask_0f = 0x0F0F0F0F0F0F0F0FULL;
 static QMX_ALIGNED(8) const uint64_t g_3dn_q4_bias_08 = 0x0808080808080808ULL;
 
 
-#define QMX_FEMMS() \
-    __asm__ volatile ("femms" : : : "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory")
+#define QMX_3DNOW_ALWAYS_INLINE static __inline__ __attribute__((always_inline))
 
-QMX_3DNOW_TARGET
-static void threednow_femms(void) {
-    QMX_FEMMS();
-}
+#define QMX_FEMMS() \
+    __asm__ volatile ("femms" : : : "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory")
 
 QMX_3DNOW_TARGET
 static void threednow_prepare_act(const float * QMX_RESTRICT x,
@@ -61,6 +58,7 @@ static void threednow_rmsnorm(float       * QMX_RESTRICT out,
                               const float * QMX_RESTRICT weight,
                               uint32_t size,
                               float eps) {
+    if (size == 0u) return;
     float ss = 0.0f;
     uint32_t j = 0;
     uint64_t acc_f2 = 0;
@@ -84,7 +82,8 @@ static void threednow_rmsnorm(float       * QMX_RESTRICT out,
         "movd %%mm0, %[ss]\n\t"
         "femms\n\t"
         : [ss] "=r"(ss) : [acc] "m"(acc_f2)
-        : "mm0", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory"
+        : "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7",
+          "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory"
     );
     for (; j < size; j++) ss += x[j] * x[j];
     ss = ss / (float)size + eps;
@@ -147,7 +146,8 @@ static float threednow_dot_f32(const float * QMX_RESTRICT a,
     __asm__ volatile (
         "movq %[acc], %%mm0\n\tpfacc %%mm0, %%mm0\n\tmovd %%mm0, %[sum]\n\tfemms\n\t"
         : [sum] "=r"(sum) : [acc] "m"(acc_f2)
-        : "mm0", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory"
+        : "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7",
+          "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory"
     );
     for (; i < n; i++) sum += a[i] * b[i];
     return sum;
@@ -221,7 +221,7 @@ static int32_t threednow_dot_q8(const int8_t  * QMX_RESTRICT q8,
 }
 
 QMX_3DNOW_TARGET
-QMX_INLINE void threednow_lut_step_2rows(const int16_t *x_ptr,
+QMX_3DNOW_ALWAYS_INLINE void threednow_lut_step_2rows(const int16_t *x_ptr,
                                          const int16_t *l0a, const int16_t *l0b,
                                          const int16_t *l1a, const int16_t *l1b,
                                          uint64_t *acc0, uint64_t *acc1) {
@@ -269,7 +269,7 @@ static inline uint32_t threednow_fp16_to_f32_bits(uint16_t h) {
 }
 
 QMX_3DNOW_TARGET
-QMX_INLINE void threednow_scale_accum_2rows(float *acc_pair_ptr,
+QMX_3DNOW_ALWAYS_INLINE void threednow_scale_accum_2rows(float *acc_pair_ptr,
                                             const uint64_t *acc0,
                                             const uint64_t *acc1,
                                             const float *w_scale_ptr,
@@ -295,7 +295,7 @@ QMX_INLINE void threednow_scale_accum_2rows(float *acc_pair_ptr,
 }
 
 QMX_3DNOW_TARGET
-QMX_INLINE void threednow_scale_accum_2rows_pair(float *acc_pair_ptr,
+QMX_3DNOW_ALWAYS_INLINE void threednow_scale_accum_2rows_pair(float *acc_pair_ptr,
                                                  const uint64_t *acc0,
                                                  const uint64_t *acc1,
                                                  const uint32_t *w_scale_pair,
@@ -321,7 +321,7 @@ QMX_INLINE void threednow_scale_accum_2rows_pair(float *acc_pair_ptr,
 }
 
 QMX_3DNOW_TARGET
-static void threednow_accum_tile(float *tile_acc16,
+QMX_3DNOW_ALWAYS_INLINE void threednow_accum_tile(float *tile_acc16,
                                  const uint8_t *tile_ptr,
                                  const int16_t *xq16_32,
                                  uint8_t base_qtype,
@@ -426,6 +426,44 @@ static void threednow_accum_tile(float *tile_acc16,
     }
 }
 
+QMX_3DNOW_TARGET
+static void threednow_accum_row_femms(float *tile_acc16,
+                                      uint32_t *row_sc_u32,
+                                      const uint8_t *base_data,
+                                      size_t tile_bytes,
+                                      const float *scales_f32,
+                                      const uint16_t *scales_f16,
+                                      const int16_t *xq16,
+                                      const float *x_scales,
+                                      uint32_t tr,
+                                      uint32_t n_tc,
+                                      uint32_t rem,
+                                      int is_row_scaled,
+                                      uint8_t base_qtype) {
+    if (is_row_scaled) {
+        for (uint32_t lr = rem; lr < QMX_TILE_ROWS; lr++) row_sc_u32[lr] = 0u;
+        for (uint32_t tc = 0u; tc < n_tc; tc++) {
+            uint32_t tile_idx = tr * n_tc + tc;
+            const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
+            const int16_t *xq16_ptr = xq16 + (size_t)tc * QMX_TILE_COLS;
+            const uint16_t *rs = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
+            for (uint32_t lr = 0u; lr < rem; lr++) {
+                row_sc_u32[lr] = threednow_fp16_to_f32_bits(rs[lr]);
+            }
+            threednow_accum_tile(tile_acc16, tile_ptr, xq16_ptr, base_qtype, NULL, row_sc_u32, &x_scales[tc]);
+        }
+    } else {
+        for (uint32_t tc = 0u; tc < n_tc; tc++) {
+            uint32_t tile_idx = tr * n_tc + tc;
+            const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
+            const int16_t *xq16_ptr = xq16 + (size_t)tc * QMX_TILE_COLS;
+            threednow_accum_tile(tile_acc16, tile_ptr, xq16_ptr, base_qtype, &scales_f32[tile_idx], NULL, &x_scales[tc]);
+        }
+    }
+    /* Guaranteed FEMMS inside the QMX_3DNOW_TARGET function before returning */
+    QMX_FEMMS();
+}
+
 static void threednow_matmul_tiled(float         * QMX_RESTRICT out,
                                    const int8_t  * QMX_RESTRICT xq,
                                    const int16_t * QMX_RESTRICT xq16,
@@ -447,40 +485,31 @@ static void threednow_matmul_tiled(float         * QMX_RESTRICT out,
     const uint8_t *base_data = (const uint8_t *)w->data;
     const uint16_t *scales_f16 = (const uint16_t *)(const void *)w->scales;
 
-    QMX_ALIGNED(8) uint32_t tile_acc_u32[QMX_TILE_ROWS];
+    QMX_ALIGNED(8) float tile_acc[QMX_TILE_ROWS];
     QMX_ALIGNED(8) uint32_t row_sc_u32[QMX_TILE_ROWS];
-    float *tile_acc = (float *)(void *)tile_acc_u32;
-    const uint32_t *out_u32 = (const uint32_t *)(const void *)out;
-    uint32_t *out_u32_mut = (uint32_t *)(void *)out;
+    unsigned char *tile_acc_bytes = (unsigned char *)tile_acc;
+    unsigned char *out_bytes = (unsigned char *)out;
 
     for (uint32_t tr = 0; tr < n_tr; tr++) {
         uint32_t r_base = tr * QMX_TILE_ROWS;
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            tile_acc_u32[lr] = (accumulate && (r_base + lr < orig_rows)) ? out_u32[r_base + lr] : 0u;
+        uint32_t rem = (r_base < orig_rows) ? (orig_rows - r_base) : 0u;
+        if (rem > QMX_TILE_ROWS) rem = QMX_TILE_ROWS;
+        size_t copy_bytes = (accumulate && rem > 0u) ? ((size_t)rem * sizeof(float)) : 0u;
+        for (size_t i = 0; i < copy_bytes; i++) {
+            tile_acc_bytes[i] = out_bytes[(size_t)r_base * sizeof(float) + i];
+        }
+        for (size_t i = copy_bytes; i < (size_t)QMX_TILE_ROWS * sizeof(float); i++) {
+            tile_acc_bytes[i] = 0u;
         }
 
-        for (uint32_t tc = 0; tc < n_tc; tc++) {
-            uint32_t tile_idx = tr * n_tc + tc;
-            const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
-            const int16_t *xq16_ptr = xq16 + (size_t)tc * QMX_TILE_COLS;
-            if (is_row_scaled) {
-                const uint16_t *rs = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
-                for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-                    row_sc_u32[lr] = threednow_fp16_to_f32_bits(rs[lr]);
-                }
-                threednow_accum_tile(tile_acc, tile_ptr, xq16_ptr, base_qtype, NULL, row_sc_u32, &x_scales[tc]);
-            } else {
-                threednow_accum_tile(tile_acc, tile_ptr, xq16_ptr, base_qtype, &w->scales[tile_idx], NULL, &x_scales[tc]);
-            }
-        }
+        threednow_accum_row_femms(tile_acc, row_sc_u32, base_data, tile_bytes,
+                                  w->scales, scales_f16, xq16, x_scales,
+                                  tr, n_tc, rem, is_row_scaled, base_qtype);
 
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            if (r_base + lr < orig_rows) {
-                out_u32_mut[r_base + lr] = tile_acc_u32[lr];
-            }
+        for (size_t i = 0; i < (size_t)rem * sizeof(float); i++) {
+            out_bytes[(size_t)r_base * sizeof(float) + i] = tile_acc_bytes[i];
         }
     }
-    threednow_femms();
 }
 
 const QmxBackendOps qmx_ops_3dnow = {

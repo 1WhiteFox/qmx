@@ -150,6 +150,12 @@ static int http_parse_url(const char *uri, char host_out[256], char port_out[16]
     } else {
         strcpy(path_out, "/");
     }
+    for (const char *c = host_out; *c != '\0'; c++) {
+        if ((unsigned char)*c <= 0x20u || (unsigned char)*c == 0x7Fu) return -1;
+    }
+    for (const char *c = path_out; *c != '\0'; c++) {
+        if ((unsigned char)*c <= 0x20u || (unsigned char)*c == 0x7Fu) return -1;
+    }
     return 0;
 }
 
@@ -385,14 +391,24 @@ static int http_fetch_range_once(HttpReaderCtx *ctx,
         if (http_connect(ctx) != 0) return -1;
     }
 
+    char host_hdr[300];
+    int is_ipv6 = (strchr(ctx->host, ':') != NULL);
+    int default_port = (strcmp(ctx->port, "80") == 0);
+    int hlen = is_ipv6
+             ? (default_port ? snprintf(host_hdr, sizeof(host_hdr), "[%s]", ctx->host)
+                             : snprintf(host_hdr, sizeof(host_hdr), "[%s]:%s", ctx->host, ctx->port))
+             : (default_port ? snprintf(host_hdr, sizeof(host_hdr), "%s", ctx->host)
+                             : snprintf(host_hdr, sizeof(host_hdr), "%s:%s", ctx->host, ctx->port));
+    if (hlen <= 0 || (size_t)hlen >= sizeof(host_hdr)) return -1;
+
     char req[2048];
     int req_len = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\n"
-                           "Host: %s:%s\r\n"
+                           "Host: %s\r\n"
                            "User-Agent: QMX-HttpReader/1.4b\r\n"
                            "Range: bytes=%llu-%llu\r\n"
                            "Connection: keep-alive\r\n\r\n",
-                           ctx->path, ctx->host, ctx->port,
+                           ctx->path, host_hdr,
                            (unsigned long long)offset,
                            (unsigned long long)end_inclusive);
     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) return -1;
@@ -456,7 +472,7 @@ static int http_fetch_range_once(HttpReaderCtx *ctx,
     g_http_global_stats.bytes_downloaded += (uint64_t)need_body;
     *out_body_len = need_body;
 
-    if (out_hdrs->conn_close && !partial_200) {
+    if (out_hdrs->conn_close || partial_200) {
         qmx_close_sock(ctx->sock);
         ctx->sock = QMX_INVALID_SOCK;
         ctx->keep_alive = 0;
@@ -509,11 +525,15 @@ static int http_reader_read(void *vctx, uint64_t offset, void *dst, size_t size)
         size_t fetch_len = (rem < (uint64_t)ctx->cache_cap) ? (size_t)rem : ctx->cache_cap;
         HttpRespHeaders hdrs;
         size_t got = 0u;
+        ctx->cache_len = 0u;
         if (http_fetch_range(ctx, offset, offset + (uint64_t)fetch_len - 1u,
                              ctx->cache_buf, ctx->cache_cap, 0, &hdrs, &got) != 0) {
             return -1;
         }
-        if (hdrs.status_code != 206 || got < size) return -1;
+        if (hdrs.status_code != 206 || got < size ||
+            (hdrs.has_content_range && hdrs.range_start != offset)) {
+            return -1;
+        }
         ctx->cache_off = offset;
         ctx->cache_len = got;
         memcpy(out, ctx->cache_buf, size);
@@ -527,7 +547,10 @@ static int http_reader_read(void *vctx, uint64_t offset, void *dst, size_t size)
                          out, size, 0, &hdrs, &got) != 0) {
         return -1;
     }
-    if (hdrs.status_code != 206 || got != size) return -1;
+    if (hdrs.status_code != 206 || got != size ||
+        (hdrs.has_content_range && hdrs.range_start != offset)) {
+        return -1;
+    }
     return 0;
 }
 

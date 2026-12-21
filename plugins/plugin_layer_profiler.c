@@ -14,6 +14,7 @@
 #if defined(_WIN32)
     #include <windows.h>
 #elif !defined(__DJGPP__) && !defined(QMX_NO_STDIO)
+    #include <time.h>
     #include <sys/time.h>
 #endif
 
@@ -24,6 +25,7 @@ typedef struct {
     uint64_t token_count;
     uint64_t layer_calls[QMX_PROF_MAX_LAYERS];
     double   layer_ms[QMX_PROF_MAX_LAYERS];
+    double   layer_start_ms[QMX_PROF_MAX_LAYERS];
     double   cur_start_ms;
     uint32_t max_layer_seen;
 } QmxLayerProfilerState;
@@ -38,6 +40,12 @@ static double prof_now_ms(void) {
     }
     return 0.0;
 #elif !defined(__DJGPP__) && !defined(QMX_NO_STDIO)
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+    }
+#endif
     struct timeval tv;
     if (gettimeofday(&tv, NULL) == 0) {
         return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec * 0.001;
@@ -55,10 +63,13 @@ static void prof_on_event(QmxPluginEventKind ev, uint32_t layer_idx, int batch_s
     (void)token_id;
     if (!st) return;
     if (ev == QMX_HOOK_LAYER_BEGIN) {
-        st->cur_start_ms = prof_now_ms();
+        double now = prof_now_ms();
+        st->cur_start_ms = now;
+        if (layer_idx < QMX_PROF_MAX_LAYERS) st->layer_start_ms[layer_idx] = now;
     } else if (ev == QMX_HOOK_LAYER_END) {
         if (layer_idx < QMX_PROF_MAX_LAYERS) {
-            double dt = prof_now_ms() - st->cur_start_ms;
+            double t0 = st->layer_start_ms[layer_idx] > 0.0 ? st->layer_start_ms[layer_idx] : st->cur_start_ms;
+            double dt = prof_now_ms() - t0;
             if (dt > 0.0) st->layer_ms[layer_idx] += dt;
             st->layer_calls[layer_idx]++;
             if (layer_idx + 1u > st->max_layer_seen) st->max_layer_seen = layer_idx + 1u;
@@ -87,7 +98,6 @@ static QmxPluginDesc g_prof_desc = {
 };
 
 const QmxPluginDesc *qmx_plugin_profiler_desc(void) {
-    memset(&g_prof_state, 0, sizeof(g_prof_state));
     return &g_prof_desc;
 }
 

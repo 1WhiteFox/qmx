@@ -176,10 +176,11 @@ static const char *js_skip_value(const char *p, const char *end) {
         }
         return (depth == 0) ? p : NULL;
     }
+    const char *start = p;
     while (p < end && *p != ',' && *p != '}' && *p != ']' && !jg_is_ws((unsigned char)*p)) {
         p++;
     }
-    return p;
+    return (p > start) ? p : NULL;
 }
 
 static const char *js_raw_string_inner(const char *p, const char *end,
@@ -1006,7 +1007,7 @@ static const char *jg_tok_piece(const QmxTokenizer *tok, uint32_t id, char byte_
     if (!tok || !tok->string_pool || !tok->vocab_offsets || id >= tok->header.vocab_size) return "";
     const char *p = tok->string_pool + tok->vocab_offsets[id];
     if (p[0] == '<' && p[1] == '0' && (p[2] == 'x' || p[2] == 'X') &&
-        p[5] == '>' && p[6] == '\0') {
+        p[3] != '\0' && p[4] != '\0' && p[5] == '>' && p[6] == '\0') {
         int hi = jg_hex_val(p[3]);
         int lo = jg_hex_val(p[4]);
         if (hi >= 0 && lo >= 0) {
@@ -1059,7 +1060,7 @@ static int jg_classify_token(const QmxTokenizer *tok, uint32_t id, const char *r
 static void jg_filter_logits(float *logits, uint32_t vocab_size,
                              const int *recent, int recent_cnt, void *ctx) {
     QmxJsonGrammarState *st = (QmxJsonGrammarState *)ctx;
-    if (!st || !st->tok || !logits || vocab_size == 0u) return;
+    if (!st || !st->tok || !st->tok->string_pool || !st->tok->vocab_offsets || !logits || vocab_size == 0u) return;
     st->calls++;
 
     const JsonSchema *sc = st->schema.active ? &st->schema : NULL;
@@ -1258,9 +1259,11 @@ void qmx_plugin_json_grammar_set_root_mode(int mode) {
 }
 
 int qmx_plugin_json_grammar_set_schema_ex(const char *schema_json, int strict_objects) {
-    if (jg_schema_parse(&g_jg_state.schema, schema_json, strict_objects) != 0) {
+    static JsonSchema tmp_sc;
+    if (jg_schema_parse(&tmp_sc, schema_json, strict_objects) != 0) {
         return -1;
     }
+    g_jg_state.schema = tmp_sc;
     jg_fsm_reset(&g_jg_state.fsm, QMX_JSON_ROOT_ANY, &g_jg_state.schema);
     g_jg_state.started = 0;
     return 0;
@@ -1277,7 +1280,8 @@ void qmx_plugin_json_grammar_clear_schema(void) {
 }
 
 int qmx_plugin_json_grammar_advance_token(int token_id) {
-    if (!g_jg_state.tok || token_id < 0 || (uint32_t)token_id >= g_jg_state.tok->header.vocab_size) {
+    if (!g_jg_state.tok || !g_jg_state.tok->string_pool || !g_jg_state.tok->vocab_offsets ||
+        token_id < 0 || (uint32_t)token_id >= g_jg_state.tok->header.vocab_size) {
         return 0;
     }
     char bbuf[2];

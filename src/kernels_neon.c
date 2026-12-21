@@ -162,7 +162,7 @@ static inline int32x4_t neon_dot_row_vec(const uint8_t *tile_ptr, uint32_t lr, u
 
 static inline float32x4_t neon_load_row_scales4(const uint16_t *sc16, float x_sc) {
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
-    float16x4_t h4 = vld1_f16((const __fp16 *)(const void *)sc16);
+    float16x4_t h4 = vreinterpret_f16_u16(vld1_u16(sc16));
     return vmulq_n_f32(vcvt_f32_f16(h4), x_sc);
 #else
     float s[4];
@@ -336,6 +336,10 @@ static void neon_matmul_q4_q8_batch4(float * const *dst_batch,
                 const int8_t *x1p = xq_batch[1] + x_off;
                 const int8_t *x2p = xq_batch[2] + x_off;
                 const int8_t *x3p = xq_batch[3] + x_off;
+                int8x16_t x0a = vld1q_s8(x0p), x0b = vld1q_s8(x0p + 16u);
+                int8x16_t x1a = vld1q_s8(x1p), x1b = vld1q_s8(x1p + 16u);
+                int8x16_t x2a = vld1q_s8(x2p), x2b = vld1q_s8(x2p + 16u);
+                int8x16_t x3a = vld1q_s8(x3p), x3b = vld1q_s8(x3p + 16u);
 
                 QMX_ALIGNED(16) float xs_arr[4] = {
                     xscales_batch[0][tc], xscales_batch[1][tc],
@@ -360,10 +364,10 @@ static void neon_matmul_q4_q8_batch4(float * const *dst_batch,
                             w0 = vsubq_s8(vreinterpretq_s8_u8(zp.val[0]), bias8); \
                             w1 = vsubq_s8(vreinterpretq_s8_u8(zp.val[1]), bias8); \
                         } \
-                        int32x4_t d0 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x0p), vld1q_s8(x0p + 16u)); \
-                        int32x4_t d1 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x1p), vld1q_s8(x1p + 16u)); \
-                        int32x4_t d2 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x2p), vld1q_s8(x2p + 16u)); \
-                        int32x4_t d3 = neon_dot_s8x32_vec(w0, w1, vld1q_s8(x3p), vld1q_s8(x3p + 16u)); \
+                        int32x4_t d0 = neon_dot_s8x32_vec(w0, w1, x0a, x0b); \
+                        int32x4_t d1 = neon_dot_s8x32_vec(w0, w1, x1a, x1b); \
+                        int32x4_t d2 = neon_dot_s8x32_vec(w0, w1, x2a, x2b); \
+                        int32x4_t d3 = neon_dot_s8x32_vec(w0, w1, x3a, x3b); \
                         float32x4_t sc4 = vmulq_n_f32(xs4, vgetq_lane_f32(w_sc4, (R_IDX))); \
                         ACC_REG = vmlaq_f32(ACC_REG, vcvtq_f32_s32(neon_hsum4_s32(d0, d1, d2, d3)), sc4); \
                     } \
@@ -433,6 +437,7 @@ static void neon_rmsnorm(float       * QMX_RESTRICT out,
                          const float * QMX_RESTRICT weight,
                          uint32_t size,
                          float eps) {
+    if (size == 0u) return;
     float32x4_t sum4 = vdupq_n_f32(0.0f);
     uint32_t i = 0;
     for (; i + 3u < size; i += 4u) {
@@ -619,7 +624,7 @@ static float neon_dot_f32_f16(const float * QMX_RESTRICT a,
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     float32x4_t acc = vdupq_n_f32(0.0f);
     for (; i + 3u < n; i += 4u) {
-        float32x4_t vb = vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(b + i)));
+        float32x4_t vb = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(b + i)));
         acc = vmlaq_f32(acc, vld1q_f32(a + i), vb);
     }
     sum = neon_hsum_f32(acc);
@@ -636,7 +641,7 @@ static void neon_saxpy_f32_f16(float * QMX_RESTRICT y,
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     float32x4_t va = vdupq_n_f32(a);
     for (; i + 3u < n; i += 4u) {
-        float32x4_t vx = vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(x + i)));
+        float32x4_t vx = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + i)));
         vst1q_f32(y + i, vmlaq_f32(vld1q_f32(y + i), va, vx));
     }
 #endif
@@ -647,7 +652,7 @@ static void neon_f16_to_f32(float * QMX_RESTRICT dst, const uint16_t * QMX_RESTR
     uint32_t i = 0;
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     for (; i + 3u < n; i += 4u) {
-        vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16((const __fp16 *)(const void *)(src + i))));
+        vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
     }
 #endif
     for (; i < n; i++) dst[i] = qmx_fp16_to_fp32(src[i]);
@@ -657,7 +662,7 @@ static void neon_f32_to_f16(uint16_t * QMX_RESTRICT dst, const float * QMX_RESTR
     uint32_t i = 0;
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || (defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
     for (; i + 3u < n; i += 4u) {
-        vst1_f16((__fp16 *)(void *)(dst + i), vcvt_f16_f32(vld1q_f32(src + i)));
+        vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
     }
 #endif
     for (; i < n; i++) dst[i] = qmx_fp32_to_fp16(src[i]);
@@ -666,7 +671,11 @@ static void neon_f32_to_f16(uint16_t * QMX_RESTRICT dst, const float * QMX_RESTR
 #if defined(QMX_ENABLE_BACKEND_NEON_DOT) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #define QMX_HAS_NEON_DOT 1
 #if !defined(__ARM_FEATURE_DOTPROD)
-    #define QMX_NEON_DOT_TARGET __attribute__((target("+dotprod")))
+    #if defined(__clang__) && (__clang_major__ < 16)
+        #define QMX_NEON_DOT_TARGET __attribute__((target("dotprod")))
+    #else
+        #define QMX_NEON_DOT_TARGET __attribute__((target("+dotprod")))
+    #endif
 #else
     #define QMX_NEON_DOT_TARGET
 #endif
@@ -916,6 +925,10 @@ static void neon_dot_matmul_q4_q8_batch4(float * const *dst_batch,
                 const int8_t *x1p = xq_batch[1] + x_off;
                 const int8_t *x2p = xq_batch[2] + x_off;
                 const int8_t *x3p = xq_batch[3] + x_off;
+                int8x16_t x0a = vld1q_s8(x0p), x0b = vld1q_s8(x0p + 16u);
+                int8x16_t x1a = vld1q_s8(x1p), x1b = vld1q_s8(x1p + 16u);
+                int8x16_t x2a = vld1q_s8(x2p), x2b = vld1q_s8(x2p + 16u);
+                int8x16_t x3a = vld1q_s8(x3p), x3b = vld1q_s8(x3p + 16u);
 
                 QMX_ALIGNED(16) float xs_arr[4] = {
                     xscales_batch[0][tc], xscales_batch[1][tc],
@@ -940,10 +953,10 @@ static void neon_dot_matmul_q4_q8_batch4(float * const *dst_batch,
                             w0 = vsubq_s8(vreinterpretq_s8_u8(zp.val[0]), bias8); \
                             w1 = vsubq_s8(vreinterpretq_s8_u8(zp.val[1]), bias8); \
                         } \
-                        int32x4_t d0 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x0p), vld1q_s8(x0p + 16u)); \
-                        int32x4_t d1 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x1p), vld1q_s8(x1p + 16u)); \
-                        int32x4_t d2 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x2p), vld1q_s8(x2p + 16u)); \
-                        int32x4_t d3 = neon_dot_s8x32_sdot(w0, w1, vld1q_s8(x3p), vld1q_s8(x3p + 16u)); \
+                        int32x4_t d0 = neon_dot_s8x32_sdot(w0, w1, x0a, x0b); \
+                        int32x4_t d1 = neon_dot_s8x32_sdot(w0, w1, x1a, x1b); \
+                        int32x4_t d2 = neon_dot_s8x32_sdot(w0, w1, x2a, x2b); \
+                        int32x4_t d3 = neon_dot_s8x32_sdot(w0, w1, x3a, x3b); \
                         float32x4_t sc4 = vmulq_n_f32(xs4, vgetq_lane_f32(w_sc4, (R_IDX))); \
                         ACC_REG = vmlaq_f32(ACC_REG, vcvtq_f32_s32(neon_hsum4_s32(d0, d1, d2, d3)), sc4); \
                     } \

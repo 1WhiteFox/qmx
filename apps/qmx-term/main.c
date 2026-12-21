@@ -1,8 +1,11 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200112L
+#endif
 #ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 500
+#define _XOPEN_SOURCE 600
 #endif
 #if defined(_WIN32) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 0
@@ -244,17 +247,32 @@ static void tui_render_screen(TuiEngine *tui, const QmxModel *model, const QmxSe
     tui_flip(tui);
 }
 
-static int reload_model_safe(QmxModel *model, int num_threads,
+static int load_model_path_or_uri(QmxModel *model, QmxTokenizer *tokenizer, int *has_tok,
+                                  const char *path, uint64_t off, uint64_t slice,
+                                  const QmxLoadParams *lp) {
+    if (path && strstr(path, "://") != NULL) {
+        if (!tokenizer || !has_tok) return -1;
+        if (*has_tok) {
+            qmx_tokenizer_free(tokenizer);
+            *has_tok = 0;
+        }
+        return qmx_app_load_uri_model_ex(path, lp, 0, model, tokenizer, has_tok);
+    }
+    return qmx_load_ex(model, path, off, slice, lp);
+}
+
+static int reload_model_safe(QmxModel *model, QmxTokenizer *tokenizer, int *has_tok,
+                             int num_threads,
                              const char *new_path, uint64_t new_off, uint64_t new_slice,
                              const QmxLoadParams *new_p,
                              const char *fb_path, uint64_t fb_off, uint64_t fb_slice,
                              const QmxLoadParams *fb_p) {
     qmx_free(model);
-    if (qmx_load_ex(model, new_path, new_off, new_slice, new_p) == 0) {
+    if (load_model_path_or_uri(model, tokenizer, has_tok, new_path, new_off, new_slice, new_p) == 0) {
         qmx_set_num_threads(model, num_threads);
         return 0;
     }
-    if (qmx_load_ex(model, fb_path, fb_off, fb_slice, fb_p) == 0) {
+    if (load_model_path_or_uri(model, tokenizer, has_tok, fb_path, fb_off, fb_slice, fb_p) == 0) {
         qmx_set_num_threads(model, num_threads);
         return -1;
     }
@@ -312,11 +330,14 @@ static void run_tui_session(QmxModel *model, int num_threads,
                             const char *active_profile, const char *profiles_file, int plugin_count,
                             const char *accel_name, const char *accel_opts) {
     TuiEngine tui;
+    QmxQvxQuietGuard qvx_quiet_guard;
+    qmx_app_qvx_quiet_enter(&qvx_quiet_guard);
     tui_init(&tui, init_lang);
 
     QmxSession *sess = (QmxSession *)malloc(sizeof(QmxSession));
     if (!sess) {
         tui_shutdown(&tui);
+        qmx_app_qvx_quiet_leave(&qvx_quiet_guard);
         return;
     }
     qmx_session_init(sess, (tui.cols > 4) ? (tui.cols - 4) : CHAT_COLS);
@@ -336,6 +357,7 @@ static void run_tui_session(QmxModel *model, int num_threads,
     if (!prompt_tokens) {
         free(sess);
         tui_shutdown(&tui);
+        qmx_app_qvx_quiet_leave(&qvx_quiet_guard);
         return;
     }
 
@@ -367,12 +389,20 @@ static void run_tui_session(QmxModel *model, int num_threads,
 
     int running = 1;
     while (running) {
+        if (tui_was_interrupted()) {
+            running = 0;
+            break;
+        }
         if (tui_check_resize(&tui)) {
             qmx_session_set_wrap_cols(sess, (tui.cols > 4) ? (tui.cols - 4) : CHAT_COLS);
             tui_render_screen(&tui, model, sess, gen.pos, temp, top_k, top_p, rep_pen,
                               last_gen, steps, last_tps, last_ms, last_chk, 0, modal_open, modal_sel, active_profile, profiles_file, plugin_count);
         }
         int key = tui_poll_key();
+        if (tui_was_interrupted()) {
+            running = 0;
+            break;
+        }
         if (key == -1) {
 #if defined(_WIN32)
             Sleep(15);
@@ -446,6 +476,23 @@ static void run_tui_session(QmxModel *model, int num_threads,
                                QMX_PROF_F_TOP_P | QMX_PROF_F_MIN_P | QMX_PROF_F_REP_PENALTY | QMX_PROF_F_SEED |
                                QMX_PROF_F_STREAM | QMX_PROF_F_LANG_RU;
                     if (max_ram_bytes > 0u) sp.mask |= QMX_PROF_F_MAX_RAM;
+                    if (accel_name && accel_name[0] != '\0') {
+                        strncpy(sp.accel, accel_name, sizeof(sp.accel) - 1u);
+                        sp.accel[sizeof(sp.accel) - 1u] = '\0';
+                        sp.mask |= QMX_PROF_F_ACCEL;
+                    }
+                    if (accel_opts && accel_opts[0] != '\0') {
+                        strncpy(sp.accel_opts, accel_opts, sizeof(sp.accel_opts) - 1u);
+                        sp.accel_opts[sizeof(sp.accel_opts) - 1u] = '\0';
+                        sp.mask |= QMX_PROF_F_ACCEL_OPTS;
+                        qmx_app_extract_burst_opts(accel_opts, &sp.burst);
+                        if (sp.burst.mode[0] != '\0' && strcmp(sp.burst.mode, "off") != 0) {
+                            sp.mask |= QMX_PROF_F_BURST;
+                        }
+                        if (sp.burst.chunk > 0) sp.mask |= QMX_PROF_F_BURST_CHUNK;
+                        if (sp.burst.split_pct >= 1 && sp.burst.split_pct <= 99) sp.mask |= QMX_PROF_F_SPLIT_PCT;
+                        if (sp.burst.devices[0] != '\0') sp.mask |= QMX_PROF_F_DEVICES;
+                    }
                     char msg[320];
                     if (qmx_profile_save_ini(ini_dst, sec_name, &sp) == 0) {
                         snprintf(msg, sizeof(msg), "[OK] Saved [%s] to %.160s", sec_name, ini_dst);
@@ -466,7 +513,7 @@ static void run_tui_session(QmxModel *model, int num_threads,
                     lp.accel            = accel_name;
                     lp.accel_opts       = accel_opts;
 
-                    int rc = reload_model_safe(model, num_threads,
+                    int rc = reload_model_safe(model, tokenizer, has_tok, num_threads,
                                                sess->models[m_idx], 0u, 0u, &lp,
                                                active_model_path, base_offset, slice_size, &lp);
                     if (rc == 0) {
@@ -475,7 +522,9 @@ static void run_tui_session(QmxModel *model, int num_threads,
                         base_offset = 0u;
                         slice_size  = 0u;
                         qmx_get_model_info(model, &info);
-                        qmx_app_reload_tokenizer(&info, active_model_path, 0u, tok_path, tokenizer, has_tok);
+                        if (strstr(active_model_path, "://") == NULL) {
+                            qmx_app_reload_tokenizer(&info, active_model_path, 0u, tok_path, tokenizer, has_tok);
+                        }
                         qmx_gen_init(&gen, model, (*has_tok) ? tokenizer : NULL, &gp);
                         steps = calc_tui_steps_for_ctx(info.max_seq_len, steps);
                         last_gen = 0;
@@ -489,6 +538,8 @@ static void run_tui_session(QmxModel *model, int num_threads,
                         }
                         qmx_session_push_line(sess, QMX_LINE_SYSTEM, active_model_path);
                     } else if (rc == -1) {
+                        qmx_gen_set_tokenizer(&gen, (*has_tok) ? tokenizer : NULL);
+                        qmx_gen_reset(&gen);
                         qmx_session_push_line(sess, QMX_LINE_WARN, "[Error] Failed to load selected .qmx; restored previous model");
                     } else {
                         running = 0;
@@ -513,7 +564,9 @@ static void run_tui_session(QmxModel *model, int num_threads,
             qmx_session_push_line(sess, QMX_LINE_SYSTEM, tui_str(&tui, STR_HELP_INFO));
         } else if (key == TUI_KEY_F2) {
             QmxBackend next_b = qmx_app_cycle_backend(info.backend);
-            qmx_bind_backend_ops(model, next_b);
+            if (qmx_app_backend_is_supported(next_b)) {
+                qmx_bind_backend_ops(model, next_b);
+            }
         } else if (key == TUI_KEY_F3) {
             QmxLoadParams old_p = qmx_load_params_default();
             old_p.override_max_seq = info.max_seq_len;
@@ -526,10 +579,11 @@ static void run_tui_session(QmxModel *model, int num_threads,
             QmxLoadParams new_p = old_p;
             new_p.kv_type = (info.kv_type == QMX_KV_FP32) ? QMX_KV_FP16
                           : ((info.kv_type == QMX_KV_FP16) ? QMX_KV_Q8 : QMX_KV_FP32);
-            int rc = reload_model_safe(model, num_threads,
+            int rc = reload_model_safe(model, tokenizer, has_tok, num_threads,
                                        active_model_path, base_offset, slice_size, &new_p,
                                        active_model_path, base_offset, slice_size, &old_p);
             if (rc == -2) { running = 0; break; }
+            qmx_gen_set_tokenizer(&gen, (*has_tok) ? tokenizer : NULL);
             qmx_gen_reset(&gen);
         } else if (key == TUI_KEY_F4) {
             QmxLoadParams old_p = qmx_load_params_default();
@@ -542,10 +596,11 @@ static void run_tui_session(QmxModel *model, int num_threads,
             old_p.accel_opts       = accel_opts;
             QmxLoadParams new_p = old_p;
             new_p.force_stream = !info.stream_mode;
-            int rc = reload_model_safe(model, num_threads,
+            int rc = reload_model_safe(model, tokenizer, has_tok, num_threads,
                                        active_model_path, base_offset, slice_size, &new_p,
                                        active_model_path, base_offset, slice_size, &old_p);
             if (rc == -2) { running = 0; break; }
+            qmx_gen_set_tokenizer(&gen, (*has_tok) ? tokenizer : NULL);
             qmx_gen_reset(&gen);
         } else if (key == TUI_KEY_F5) {
             qmx_gen_reset(&gen);
@@ -564,12 +619,13 @@ static void run_tui_session(QmxModel *model, int num_threads,
             old_p.accel_opts       = accel_opts;
             QmxLoadParams new_p = old_p;
             new_p.override_max_seq = next_ctx;
-            int rc = reload_model_safe(model, num_threads,
+            int rc = reload_model_safe(model, tokenizer, has_tok, num_threads,
                                        active_model_path, base_offset, slice_size, &new_p,
                                        active_model_path, base_offset, slice_size, &old_p);
             if (rc == -2) { running = 0; break; }
             qmx_get_model_info(model, &info);
             steps = calc_tui_steps_for_ctx(info.max_seq_len, (int)info.max_seq_len / 2);
+            qmx_gen_set_tokenizer(&gen, (*has_tok) ? tokenizer : NULL);
             qmx_gen_reset(&gen);
         } else if (key == TUI_KEY_F7) {
             if (temp < 0.1f) temp = 0.5f;
@@ -637,6 +693,11 @@ static void run_tui_session(QmxModel *model, int num_threads,
             QmxStepResult res;
 
             while ((st = qmx_step(&gen, &res)) > 0) {
+                if (tui_was_interrupted()) {
+                    if (st == QMX_STEP_PREFILL) prefill_aborted = 1;
+                    running = 0;
+                    break;
+                }
                 if (res.kv_shifted) {
                     qmx_session_push_line(sess, QMX_LINE_WARN, tui_str(&tui, STR_CTX_SHIFTED));
                 }
@@ -648,6 +709,11 @@ static void run_tui_session(QmxModel *model, int num_threads,
                     last_chk = gen.step0_checksum;
                     tui_render_screen(&tui, model, sess, res.pos, temp, top_k, top_p, rep_pen,
                                       0, steps, last_tps, last_ms, last_chk, 1, modal_open, modal_sel, active_profile, profiles_file, plugin_count);
+                    if (tui_was_interrupted()) {
+                        prefill_aborted = 1;
+                        running = 0;
+                        break;
+                    }
                     if (tui_poll_key() == TUI_KEY_ESC) {
                         prefill_aborted = 1;
                         break;
@@ -669,6 +735,10 @@ static void run_tui_session(QmxModel *model, int num_threads,
                     last_chk = gen.step0_checksum;
                     tui_render_screen(&tui, model, sess, res.pos, temp, top_k, top_p, rep_pen,
                                       last_gen, steps, last_tps, last_ms, last_chk, 1, modal_open, modal_sel, active_profile, profiles_file, plugin_count);
+                    if (tui_was_interrupted()) {
+                        running = 0;
+                        break;
+                    }
                     if (tui_poll_key() == TUI_KEY_ESC) {
                         break;
                     }
@@ -676,6 +746,7 @@ static void run_tui_session(QmxModel *model, int num_threads,
                     break;
                 }
             }
+            if (!running) break;
             if (!prefill_aborted) {
                 (void)qmx_gen_flush(&gen);
             }
@@ -700,6 +771,7 @@ static void run_tui_session(QmxModel *model, int num_threads,
     free(prompt_tokens);
     free(sess);
     tui_shutdown(&tui);
+    qmx_app_qvx_quiet_leave(&qvx_quiet_guard);
 }
 
 static char *read_stdin_prompt(void) {
@@ -835,6 +907,23 @@ int main(int argc, char **argv) {
             strncpy(cli_p.accel_opts, argv[++i], sizeof(cli_p.accel_opts) - 1u);
             cli_p.accel_opts[sizeof(cli_p.accel_opts) - 1u] = '\0';
             cli_p.mask |= QMX_PROF_F_ACCEL_OPTS;
+        } else if (strcmp(argv[i], "--burst") == 0 && i + 1 < argc) {
+            strncpy(cli_p.burst.mode, argv[++i], sizeof(cli_p.burst.mode) - 1u);
+            cli_p.burst.mode[sizeof(cli_p.burst.mode) - 1u] = '\0';
+            cli_p.mask |= QMX_PROF_F_BURST;
+        } else if (strcmp(argv[i], "--burst-chunk") == 0 && i + 1 < argc) {
+            cli_p.burst.chunk = qmx_app_parse_i32(argv[++i], 0, 64, 0);
+            if (cli_p.burst.chunk == 0) cli_p.burst.clear_mask |= QMX_BURST_CLEAR_CHUNK;
+            cli_p.mask |= QMX_PROF_F_BURST_CHUNK;
+        } else if (strcmp(argv[i], "--split-pct") == 0 && i + 1 < argc) {
+            cli_p.burst.split_pct = qmx_app_parse_i32(argv[++i], 0, 99, 0);
+            if (cli_p.burst.split_pct == 0) cli_p.burst.clear_mask |= QMX_BURST_CLEAR_SPLIT;
+            cli_p.mask |= QMX_PROF_F_SPLIT_PCT;
+        } else if (strcmp(argv[i], "--devices") == 0 && i + 1 < argc) {
+            strncpy(cli_p.burst.devices, argv[++i], sizeof(cli_p.burst.devices) - 1u);
+            cli_p.burst.devices[sizeof(cli_p.burst.devices) - 1u] = '\0';
+            if (cli_p.burst.devices[0] == '\0') cli_p.burst.clear_mask |= QMX_BURST_CLEAR_DEVICES;
+            cli_p.mask |= QMX_PROF_F_DEVICES;
         }
     }
 
@@ -899,7 +988,7 @@ int main(int argc, char **argv) {
     }
 
     if (!model_path) {
-        fprintf(stderr, "Usage: %s [-m model.qmx] [-z tok.bin] [--profile name] [--profiles-file ini] [--ru] [-c ctx] [-n steps] [-j threads|auto] [-t temp] [--kv8 | --kv16] [--stream] [-b auto|...] [-p prompt]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-m model.qmx] [-z tok.bin] [--profile name] [--profiles-file ini] [--ru] [-c ctx] [-n steps] [-j threads|auto] [-t temp] [--kv8 | --kv16] [--stream] [-b auto|...] [--accel auto|...] [--burst off|pipe|split|auto] [--burst-chunk N] [--split-pct P] [--devices spec] [-p prompt]\n", argv[0]);
         return 1;
     }
 
@@ -992,14 +1081,28 @@ int main(int argc, char **argv) {
         }
     }
 
+    char eff_accel[64];
+    char eff_accel_opts[256];
+    eff_accel[0] = '\0';
+    eff_accel_opts[0] = '\0';
+    if ((resolved.mask & QMX_PROF_F_ACCEL) && resolved.accel[0] != '\0') {
+        strncpy(eff_accel, resolved.accel, sizeof(eff_accel) - 1u);
+        eff_accel[sizeof(eff_accel) - 1u] = '\0';
+    }
+    const char *base_aopts = ((resolved.mask & QMX_PROF_F_ACCEL_OPTS) && resolved.accel_opts[0] != '\0')
+                           ? resolved.accel_opts : NULL;
+    qmx_app_prepare_burst_accel(argv[0], &resolved.burst,
+                                eff_accel, sizeof(eff_accel),
+                                base_aopts, eff_accel_opts, sizeof(eff_accel_opts));
+
     QmxLoadParams lp = qmx_load_params_default();
     lp.override_max_seq = ctx_override;
     lp.backend          = requested_backend;
     lp.kv_type          = kv_type;
     lp.force_stream     = force_stream;
     lp.max_ram_bytes    = max_ram_bytes;
-    lp.accel            = ((resolved.mask & QMX_PROF_F_ACCEL) && resolved.accel[0] != '\0') ? resolved.accel : NULL;
-    lp.accel_opts       = ((resolved.mask & QMX_PROF_F_ACCEL_OPTS) && resolved.accel_opts[0] != '\0') ? resolved.accel_opts : NULL;
+    lp.accel            = eff_accel[0] ? eff_accel : NULL;
+    lp.accel_opts       = eff_accel_opts[0] ? eff_accel_opts : NULL;
 
     QmxModel model;
     QmxTokenizer tokenizer;

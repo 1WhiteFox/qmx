@@ -128,7 +128,7 @@ static inline __m128i sse2_dot_row_vec(const uint8_t *tile_ptr, uint32_t lr, uin
     }
 }
 
-QMX_SSE2_TARGET
+QMX_SSE2_TARGET QMX_ALIGN_STACK_ENTRY
 static void sse2_matmul_tiled(float         * QMX_RESTRICT out,
                               const int8_t  * QMX_RESTRICT xq,
                               const int16_t * QMX_RESTRICT xq16,
@@ -234,6 +234,7 @@ static void sse2_rmsnorm(float       * QMX_RESTRICT out,
                          const float * QMX_RESTRICT weight,
                          uint32_t size,
                          float eps) {
+    if (size == 0u) return;
     __m128 sum4 = _mm_setzero_ps();
     uint32_t i = 0;
     for (; i + 3u < size; i += 4u) {

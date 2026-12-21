@@ -66,6 +66,38 @@ typedef struct {
     int  carry_len;
 } QmxUtf8Printer;
 
+#define QMX_BURST_CLEAR_MODE    1u
+#define QMX_BURST_CLEAR_CHUNK   2u
+#define QMX_BURST_CLEAR_SPLIT   4u
+#define QMX_BURST_CLEAR_DEVICES 8u
+#define QMX_BURST_NO_AUTO_ACCEL 16u
+
+typedef struct {
+    char     mode[16];     /* "", "off", "none", "auto", "pipe", "split" */
+    int      chunk;        /* 0 = unset, 1..64 */
+    int      split_pct;    /* 0 = unset, 1..99 */
+    char     devices[192]; /* e.g. "vulkan:0=8+cpu_ref:0=8" */
+    unsigned clear_mask;   /* QMX_BURST_CLEAR_* / QMX_BURST_NO_AUTO_ACCEL flags */
+} QmxBurstCliOpts;
+
+int  qmx_app_compose_burst_opts(const QmxBurstCliOpts *burst, const char *base_opts,
+                                char *out_opts, size_t out_cap);
+void qmx_app_extract_burst_opts(const char *opts, QmxBurstCliOpts *out_burst);
+int  qmx_app_autoload_qvx_plugin(const char *exe_path);
+void qmx_app_prepare_burst_accel(const char *exe_path, const QmxBurstCliOpts *burst,
+                                 char *io_accel, size_t accel_cap,
+                                 const char *base_opts, char *out_opts, size_t opts_cap);
+
+typedef struct {
+    int   had_prev;
+    int   applied;
+    char  prev_val[128];
+    char *prev_heap;
+} QmxQvxQuietGuard;
+
+void qmx_app_qvx_quiet_enter(QmxQvxQuietGuard *guard);
+void qmx_app_qvx_quiet_leave(QmxQvxQuietGuard *guard);
+
 int             qmx_app_utf8_expected_len(unsigned char lead);
 void            qmx_app_utf8_printer_reset(QmxUtf8Printer *p);
 void            qmx_app_safe_print(QmxUtf8Printer *p, const char *piece);
@@ -76,6 +108,7 @@ uint32_t        qmx_app_parse_u32(const char *s, uint32_t max_v, uint32_t fallba
 uint64_t        qmx_app_parse_u64(const char *s, uint64_t max_v, uint64_t fallback);
 float           qmx_app_parse_f32(const char *s, float min_v, float max_v, float fallback);
 QmxBackend      qmx_app_parse_backend(const char *s);
+int             qmx_app_backend_is_supported(QmxBackend b);
 QmxBackend      qmx_app_cycle_backend(QmxBackend cur);
 QmxChatTemplate qmx_app_detect_chat_template(const QmxTokenizer *tok, int has_tok);
 QmxChatTemplate qmx_app_detect_chat_template_ex(const QmxModelInfo *info, const QmxTokenizer *tok, int has_tok);

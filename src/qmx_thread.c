@@ -60,14 +60,14 @@ struct QmxThreadPool {
     pthread_t       workers[QMX_MAX_THREADS];
     QmxWorkerArg    args[QMX_MAX_THREADS];
     int             num_threads;
+    QMX_ALIGNED(64) volatile uint32_t gen;
     volatile int    shutdown;
-    volatile uint32_t gen;
-    volatile int    done_count;
-    volatile int    sleeping;
     QmxJobFn        job_fn;
     void           *job_ctx;
     int             active_threads;
-    volatile int    main_waiting;
+    QMX_ALIGNED(64) volatile int done_count;
+    QMX_ALIGNED(64) volatile int sleeping;
+    QMX_ALIGNED(64) volatile int main_waiting;
     pthread_mutex_t mtx;
     pthread_cond_t  cv;
     pthread_cond_t  done_cv;
@@ -230,32 +230,44 @@ struct QmxThreadPool {
     HANDLE        wake_events[QMX_MAX_THREADS];
     HANDLE        done_event;
     volatile LONG worker_sleeping[QMX_MAX_THREADS];
-    volatile LONG main_waiting;
     QmxWorkerArg  args[QMX_MAX_THREADS];
     int           num_threads;
+    QMX_ALIGNED(64) volatile LONG gen;
     volatile LONG shutdown;
-    volatile LONG gen;
-    volatile LONG done_count;
     QmxJobFn      job_fn;
     void         *job_ctx;
     int           active_threads;
+    QMX_ALIGNED(64) volatile LONG done_count;
+    QMX_ALIGNED(64) volatile LONG main_waiting;
 };
 
-static DWORD WINAPI qmx_win32_worker(LPVOID raw) {
+static inline LONG qmx_win32_load_acq(const volatile LONG *ptr) {
+    LONG v = *ptr;
+#if !defined(_M_IX86) && !defined(_M_X64) && !defined(__i386__) && !defined(__x86_64__)
+    MemoryBarrier();
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#elif defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile ("" ::: "memory");
+#endif
+    return v;
+}
+
+static QMX_ALIGN_STACK_ENTRY DWORD WINAPI qmx_win32_worker(LPVOID raw) {
     QmxWorkerArg *wa = (QmxWorkerArg *)raw;
     QmxThreadPool *p = wa->pool;
     int tid = wa->tid;
     LONG seen_gen = 0;
 
     for (;;) {
-        LONG cur_gen = InterlockedCompareExchange(&p->gen, 0, 0);
+        LONG cur_gen = qmx_win32_load_acq(&p->gen);
         if (cur_gen == seen_gen) {
-            if (InterlockedCompareExchange(&p->shutdown, 0, 0)) break;
+            if (qmx_win32_load_acq(&p->shutdown)) break;
             int woke = 0;
             for (int s = 0; s < QMX_SPIN_ITERS; s++) {
                 qmx_cpu_relax();
-                cur_gen = InterlockedCompareExchange(&p->gen, 0, 0);
-                if (cur_gen != seen_gen || InterlockedCompareExchange(&p->shutdown, 0, 0)) {
+                cur_gen = qmx_win32_load_acq(&p->gen);
+                if (cur_gen != seen_gen || qmx_win32_load_acq(&p->shutdown)) {
                     woke = 1;
                     break;
                 }
@@ -373,7 +385,7 @@ void qmx_pool_run(QmxThreadPool *pool, int active_threads, QmxJobFn fn, void *ct
 
     LONG need = (LONG)(pool->num_threads - 1);
     int spin = 0;
-    while (InterlockedCompareExchange(&pool->done_count, 0, 0) < need) {
+    while (qmx_win32_load_acq(&pool->done_count) < need) {
         if (spin < QMX_SPIN_ITERS) {
             qmx_cpu_relax();
             spin++;

@@ -6,8 +6,11 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200112L
+#endif
 #ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 500
+#define _XOPEN_SOURCE 600
 #endif
 #if defined(_WIN32) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 0
@@ -256,14 +259,115 @@ uint64_t qmx_app_parse_u64(const char *s, uint64_t max_v, uint64_t fallback) {
     return (uint64_t)v;
 }
 
+#ifdef QMX_WIN98_COMPAT
+/* Minimal ISO C99 decimal float parser for Win98/i586: avoids pulling
+ * MinGW libmingwex.a ___strtodg (which emits i686-only fcomip/fcmove). */
+static int qmx_win98_parse_f64(const char *s, double *out) {
+    if (!s || !out) return -1;
+    const char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\v' || *p == '\f') {
+        p++;
+    }
+    int neg = 0;
+    if (*p == '-') {
+        neg = 1;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+
+    uint64_t mant = 0u;
+    int exp10 = 0;
+    int has_digit = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(unsigned char)(*p - '0');
+        has_digit = 1;
+        if (mant <= 1844674407370955160ULL) {
+            mant = mant * 10ULL + d;
+        } else if (exp10 < 1000000) {
+            exp10++;
+        }
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            uint64_t d = (uint64_t)(unsigned char)(*p - '0');
+            has_digit = 1;
+            if (mant <= 1844674407370955160ULL) {
+                mant = mant * 10ULL + d;
+                if (exp10 > -1000000) exp10--;
+            }
+            p++;
+        }
+    }
+    if (!has_digit) return -1;
+
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        int eneg = 0;
+        if (*p == '-') {
+            eneg = 1;
+            p++;
+        } else if (*p == '+') {
+            p++;
+        }
+        if (*p < '0' || *p > '9') return -1;
+        int ev = 0;
+        while (*p >= '0' && *p <= '9') {
+            int d = (int)(unsigned char)(*p - '0');
+            if (ev < 1000000) ev = ev * 10 + d;
+            p++;
+        }
+        exp10 += eneg ? -ev : ev;
+    }
+    if (*p != '\0') return -1;
+
+    if (mant == 0u) {
+        *out = neg ? -0.0 : 0.0;
+        return 0;
+    }
+    if (exp10 > 309) return -1;
+    if (exp10 < -350) {
+        *out = neg ? -0.0 : 0.0;
+        return 0;
+    }
+
+    double v = (double)mant;
+    int ae = (exp10 < 0) ? -exp10 : exp10;
+    double scale = 10.0;
+    while (ae > 0) {
+        if (ae & 1) {
+            if (exp10 < 0) v /= scale;
+            else           v *= scale;
+        }
+        ae >>= 1;
+        if (ae > 0) scale *= scale;
+    }
+    if (neg) v = -v;
+    if (!(v == v) || (v - v) != 0.0) return -1;
+    *out = v;
+    return 0;
+}
+#endif
+
 float qmx_app_parse_f32(const char *s, float min_v, float max_v, float fallback) {
     if (!s || s[0] == '\0') return fallback;
+    double v = 0.0;
+#ifdef QMX_WIN98_COMPAT
+    if (qmx_win98_parse_f64(s, &v) != 0) return fallback;
+#else
     char *end = NULL;
-    double v = strtod(s, &end);
+    v = strtod(s, &end);
     if (end == s || *end != '\0') return fallback;
+#endif
+    /* Reject NaN and +/-Inf portably without requiring -lm isfinite */
+    if (!(v == v) || (v - v) != 0.0) return fallback;
     if (v < (double)min_v) return min_v;
     if (v > (double)max_v) return max_v;
-    return (float)v;
+    float fv = (float)v;
+    if (!(fv == fv) || (fv - fv) != 0.0f) return fallback;
+    return fv;
 }
 
 const char *qmx_app_quant_label(uint16_t q) {
@@ -304,12 +408,46 @@ QmxBackend qmx_app_parse_backend(const char *s) {
     return QMX_BACKEND_AUTO;
 }
 
+int qmx_app_backend_is_supported(QmxBackend b) {
+    if (b == QMX_BACKEND_SCALAR) return 1;
+    if (qmx_get_backend_ops(b) == &qmx_ops_scalar) return 0;
+    switch (b) {
+        case QMX_BACKEND_P54C:
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+            return 1;
+#else
+            return 0;
+#endif
+        case QMX_BACKEND_MMX:        return qmx_cpu_has_mmx();
+        case QMX_BACKEND_3DNOW:      return qmx_cpu_has_3dnow();
+        case QMX_BACKEND_SSE:        return qmx_cpu_has_sse();
+        case QMX_BACKEND_SSE2:       return qmx_cpu_has_sse2();
+        case QMX_BACKEND_SSE3:       return qmx_cpu_has_sse3();
+        case QMX_BACKEND_SSSE3:      return qmx_cpu_has_ssse3();
+        case QMX_BACKEND_SSE41:      return qmx_cpu_has_sse41();
+        case QMX_BACKEND_SSE42:      return qmx_cpu_has_sse42();
+        case QMX_BACKEND_AVX:        return qmx_cpu_has_avx();
+        case QMX_BACKEND_AVX2:       return qmx_cpu_has_avx2();
+        case QMX_BACKEND_AVX512:     return qmx_cpu_has_avx512();
+        case QMX_BACKEND_NEON:       return qmx_cpu_has_neon();
+        case QMX_BACKEND_NEON_DOT:   return qmx_cpu_has_neon_dot();
+        case QMX_BACKEND_ARM_DSP:    return qmx_cpu_has_arm_dsp();
+        case QMX_BACKEND_MCU32:
+        case QMX_BACKEND_CORTEX_M0:
+        case QMX_BACKEND_CORTEX_M23:
+        case QMX_BACKEND_CORTEX_M3:
+        case QMX_BACKEND_CORTEX_M4:
+        case QMX_BACKEND_CORTEX_M33:
+        case QMX_BACKEND_CORTEX_M55: return 1;
+        default:                     return 0;
+    }
+}
+
 QmxBackend qmx_app_cycle_backend(QmxBackend cur) {
     int total = (int)QMX_BACKEND_COUNT;
     for (int step = 1; step <= total; step++) {
         QmxBackend next = (QmxBackend)(((int)cur + step) % total);
-        if (next == QMX_BACKEND_SCALAR) return next;
-        if (qmx_get_backend_ops(next) != &qmx_ops_scalar) return next;
+        if (qmx_app_backend_is_supported(next)) return next;
     }
     return QMX_BACKEND_SCALAR;
 }
@@ -637,4 +775,346 @@ int qmx_app_run_cli(QmxModel *model, const QmxTokenizer *tok, int has_tok,
     free(prompt_tokens);
     free(cli_prompt_heap);
     return 0;
+}
+
+static void burst_append_token(char *out, size_t cap, size_t *pos, const char *tok, size_t tok_len) {
+    if (!out || cap == 0u || !pos || !tok || tok_len == 0u) return;
+    if (*pos > 0u) {
+        if (*pos + 2u >= cap) return;
+        out[(*pos)++] = ',';
+    }
+    size_t avail = (cap > *pos + 1u) ? (cap - *pos - 1u) : 0u;
+    size_t n = (tok_len < avail) ? tok_len : avail;
+    if (n > 0u) {
+        memcpy(out + *pos, tok, n);
+        *pos += n;
+    }
+    out[*pos] = '\0';
+}
+
+static int burst_key_is_managed(const char *tok, size_t len,
+                                int has_mode, int has_chunk, int has_split, int has_devs) {
+    if (has_mode && len >= 6u && strncmp(tok, "burst=", 6u) == 0) return 1;
+    if (has_chunk && len >= 12u && strncmp(tok, "burst_chunk=", 12u) == 0) return 1;
+    if (has_split && len >= 10u && strncmp(tok, "split_pct=", 10u) == 0) return 1;
+    if (has_devs && len >= 8u && strncmp(tok, "devices=", 8u) == 0) return 1;
+    return 0;
+}
+
+static const char *burst_normalize_mode(const char *m) {
+    if (!m || m[0] == '\0') return "";
+    if (strcmp(m, "pipe") == 0 || strcmp(m, "1") == 0 || strcmp(m, "auto") == 0) return "pipe";
+    if (strcmp(m, "split") == 0) return "split";
+    if (strcmp(m, "off") == 0 || strcmp(m, "none") == 0 || strcmp(m, "0") == 0) return "none";
+    return "";
+}
+
+int qmx_app_compose_burst_opts(const QmxBurstCliOpts *burst, const char *base_opts,
+                               char *out_opts, size_t out_cap) {
+    if (!out_opts || out_cap == 0u) return -1;
+    out_opts[0] = '\0';
+    size_t pos = 0u;
+
+    const char *norm_mode = (burst && burst->mode[0] != '\0') ? burst_normalize_mode(burst->mode) : "";
+    unsigned cmask = burst ? burst->clear_mask : 0u;
+    int has_mode  = (norm_mode[0] != '\0');
+    int has_chunk = (burst && burst->chunk > 0);
+    int has_split = (burst && burst->split_pct >= 1 && burst->split_pct <= 99);
+    int has_devs  = (burst && burst->devices[0] != '\0');
+
+    int strip_mode  = has_mode  || ((cmask & QMX_BURST_CLEAR_MODE) != 0u);
+    int strip_chunk = has_chunk || ((cmask & QMX_BURST_CLEAR_CHUNK) != 0u);
+    int strip_split = has_split || ((cmask & QMX_BURST_CLEAR_SPLIT) != 0u);
+    int strip_devs  = has_devs  || ((cmask & QMX_BURST_CLEAR_DEVICES) != 0u);
+
+    if (base_opts && base_opts[0] != '\0') {
+        const char *p = base_opts;
+        while (*p != '\0') {
+            while (*p == ',' || *p == ';' || *p == ' ' || *p == '\t') p++;
+            if (*p == '\0') break;
+            const char *s = p;
+            while (*p != '\0' && *p != ',' && *p != ';') p++;
+            size_t len = (size_t)(p - s);
+            while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t')) len--;
+            if (len > 0u && !burst_key_is_managed(s, len, strip_mode, strip_chunk, strip_split, strip_devs)) {
+                burst_append_token(out_opts, out_cap, &pos, s, len);
+            }
+        }
+    }
+
+    char kv[224];
+    if (has_mode && !((cmask & QMX_BURST_CLEAR_MODE) != 0u && strcmp(norm_mode, "none") == 0)) {
+        int n = snprintf(kv, sizeof(kv), "burst=%s", norm_mode);
+        if (n > 0) burst_append_token(out_opts, out_cap, &pos, kv, (size_t)n);
+    }
+    if (has_chunk) {
+        int ch = burst->chunk;
+        if (ch < 1) ch = 1;
+        if (ch > 64) ch = 64;
+        int n = snprintf(kv, sizeof(kv), "burst_chunk=%d", ch);
+        if (n > 0) burst_append_token(out_opts, out_cap, &pos, kv, (size_t)n);
+    }
+    if (has_split) {
+        int n = snprintf(kv, sizeof(kv), "split_pct=%d", burst->split_pct);
+        if (n > 0) burst_append_token(out_opts, out_cap, &pos, kv, (size_t)n);
+    }
+    if (has_devs) {
+        int n = snprintf(kv, sizeof(kv), "devices=%.191s", burst->devices);
+        if (n > 0) burst_append_token(out_opts, out_cap, &pos, kv, (size_t)n);
+    }
+    return 0;
+}
+
+void qmx_app_extract_burst_opts(const char *opts, QmxBurstCliOpts *out_burst) {
+    if (!out_burst) return;
+    memset(out_burst, 0, sizeof(*out_burst));
+    strncpy(out_burst->mode, "off", sizeof(out_burst->mode) - 1u);
+    if (!opts || opts[0] == '\0') return;
+
+    const char *p = opts;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ';' || *p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char *s = p;
+        while (*p != '\0' && *p != ',' && *p != ';') p++;
+        size_t len = (size_t)(p - s);
+        while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t')) len--;
+        if (len >= 6u && strncmp(s, "burst=", 6u) == 0) {
+            char val[16];
+            size_t vn = (len - 6u < sizeof(val) - 1u) ? (len - 6u) : (sizeof(val) - 1u);
+            memcpy(val, s + 6u, vn);
+            val[vn] = '\0';
+            const char *nm = burst_normalize_mode(val);
+            if (strcmp(nm, "pipe") == 0 || strcmp(nm, "split") == 0) {
+                strncpy(out_burst->mode, nm, sizeof(out_burst->mode) - 1u);
+                out_burst->mode[sizeof(out_burst->mode) - 1u] = '\0';
+            } else {
+                strncpy(out_burst->mode, "off", sizeof(out_burst->mode) - 1u);
+                out_burst->mode[sizeof(out_burst->mode) - 1u] = '\0';
+            }
+        } else if (len >= 12u && strncmp(s, "burst_chunk=", 12u) == 0) {
+            char val[16];
+            size_t vn = (len - 12u < sizeof(val) - 1u) ? (len - 12u) : (sizeof(val) - 1u);
+            memcpy(val, s + 12u, vn);
+            val[vn] = '\0';
+            out_burst->chunk = qmx_app_parse_i32(val, 1, 64, 0);
+        } else if (len >= 10u && strncmp(s, "split_pct=", 10u) == 0) {
+            char val[16];
+            size_t vn = (len - 10u < sizeof(val) - 1u) ? (len - 10u) : (sizeof(val) - 1u);
+            memcpy(val, s + 10u, vn);
+            val[vn] = '\0';
+            out_burst->split_pct = qmx_app_parse_i32(val, 1, 99, 0);
+        } else if (len >= 8u && strncmp(s, "devices=", 8u) == 0) {
+            size_t vn = (len - 8u < sizeof(out_burst->devices) - 1u) ? (len - 8u) : (sizeof(out_burst->devices) - 1u);
+            memcpy(out_burst->devices, s + 8u, vn);
+            out_burst->devices[vn] = '\0';
+        }
+    }
+}
+
+static int app_is_qvx_quiet(void) {
+#if defined(_WIN32) && !defined(QMX_WIN98_COMPAT)
+    char buf[16];
+    DWORD n = GetEnvironmentVariableA("QVX_QUIET", buf, (DWORD)sizeof(buf));
+    return (n == 1u && buf[0] == '1') ? 1 : 0;
+#else
+    const char *q = getenv("QVX_QUIET");
+    return (q && q[0] == '1' && q[1] == '\0') ? 1 : 0;
+#endif
+}
+
+int qmx_app_autoload_qvx_plugin(const char *exe_path) {
+#if defined(QMX_ENABLE_DYNAMIC_PLUGINS) && !defined(QMX_NO_PLUGINS) && !defined(QMX_WIN98_COMPAT)
+    {
+        const char *no_auto = getenv("QMX_NO_QVX_AUTOLOAD");
+        if (no_auto && no_auto[0] == '1') return -1;
+    }
+    if (qmx_plugin_find_accel("auto") != NULL) return 0;
+
+    /* Always prefer OS-resolved executable path over untrusted CWD/argv[0] */
+    char self_exe[1024];
+    self_exe[0] = '\0';
+    const char *resolved_exe = NULL;
+#if defined(_WIN32)
+    WCHAR wself[1024];
+    DWORD wlen = GetModuleFileNameW(NULL, wself, (DWORD)(sizeof(wself) / sizeof(wself[0])));
+    if (wlen > 0u && wlen < (DWORD)(sizeof(wself) / sizeof(wself[0]))) {
+        int u8n = WideCharToMultiByte(CP_UTF8, 0, wself, -1, self_exe, (int)sizeof(self_exe), NULL, NULL);
+        if (u8n > 0) resolved_exe = self_exe;
+    }
+    if (!resolved_exe) {
+        DWORD nlen = GetModuleFileNameA(NULL, self_exe, (DWORD)(sizeof(self_exe) - 1u));
+        if (nlen > 0u && nlen < (DWORD)(sizeof(self_exe) - 1u)) {
+            self_exe[nlen] = '\0';
+            resolved_exe = self_exe;
+        }
+    }
+#elif defined(__linux__)
+    ssize_t nlen = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1u);
+    if (nlen > 0 && (size_t)nlen < sizeof(self_exe)) {
+        self_exe[nlen] = '\0';
+        resolved_exe = self_exe;
+    }
+#endif
+    if (!resolved_exe && exe_path && exe_path[0] != '\0') {
+        resolved_exe = exe_path;
+    }
+
+    if (resolved_exe && resolved_exe[0] != '\0') {
+        const char *slash = NULL;
+        for (const char *p = resolved_exe; *p != '\0'; p++) {
+            if (*p == '/' || *p == '\\') slash = p;
+        }
+        if (slash && (size_t)(slash - resolved_exe) < 768u) {
+            char dir[776];
+            size_t dlen = (size_t)(slash - resolved_exe);
+            memcpy(dir, resolved_exe, dlen);
+            dir[dlen] = '\0';
+#if defined(_WIN32) && !defined(_WIN64)
+            static const char *const k_sub[] = { "", "\\plugins", "\\build\\plugins", "\\..\\qvx\\build\\win32" };
+            static const char *const k_libs[] = { "qmx_qvx.dll", "qmx_qvx_win32.dll" };
+            static const char k_sep = '\\';
+#elif defined(_WIN32)
+            static const char *const k_sub[] = { "", "\\plugins", "\\build\\plugins", "\\..\\qvx\\build\\win64" };
+            static const char *const k_libs[] = { "qmx_qvx.dll" };
+            static const char k_sep = '\\';
+#else
+            static const char *const k_sub[] = { "", "/plugins", "/build/plugins", "/../qvx/build" };
+            static const char *const k_libs[] = { "libqmx_qvx.so" };
+            static const char k_sep = '/';
+#endif
+            for (size_t i = 0u; i < sizeof(k_sub) / sizeof(k_sub[0]); i++) {
+                for (size_t j = 0u; j < sizeof(k_libs) / sizeof(k_libs[0]); j++) {
+                    char cand[1024];
+                    int n = snprintf(cand, sizeof(cand), "%s%s%c%s", dir, k_sub[i], k_sep, k_libs[j]);
+                    if (n > 0 && (size_t)n < sizeof(cand)) {
+                        if (qmx_plugin_load_shared(cand) == 0 && qmx_plugin_find_accel("auto") != NULL) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return -1;
+#else
+    (void)exe_path;
+    return -1;
+#endif
+}
+
+void qmx_app_prepare_burst_accel(const char *exe_path, const QmxBurstCliOpts *burst,
+                                 char *io_accel, size_t accel_cap,
+                                 const char *base_opts, char *out_opts, size_t opts_cap) {
+    (void)qmx_app_compose_burst_opts(burst, base_opts, out_opts, opts_cap);
+
+    const char *nm = (burst && burst->mode[0] != '\0') ? burst_normalize_mode(burst->mode) : "";
+    int burst_active = (strcmp(nm, "pipe") == 0 || strcmp(nm, "split") == 0);
+    int has_devs = (burst && burst->devices[0] != '\0');
+    int no_auto = (burst && (burst->clear_mask & QMX_BURST_NO_AUTO_ACCEL) != 0u);
+
+    if (!no_auto && (burst_active || has_devs) && io_accel && accel_cap > 0u && io_accel[0] == '\0') {
+        strncpy(io_accel, "auto", accel_cap - 1u);
+        io_accel[accel_cap - 1u] = '\0';
+    }
+
+    int want_accel = (io_accel && io_accel[0] != '\0' &&
+                      strcmp(io_accel, "none") != 0 &&
+                      strcmp(io_accel, "off") != 0 &&
+                      strcmp(io_accel, "cpu") != 0);
+    if (want_accel) {
+        if (qmx_app_autoload_qvx_plugin(exe_path) != 0 && (burst_active || has_devs) && !app_is_qvx_quiet()) {
+            fprintf(stderr, "[QMX-Burst] Accelerator plugin unavailable -> falling back to CPU\n");
+        }
+    }
+}
+
+void qmx_app_qvx_quiet_enter(QmxQvxQuietGuard *guard) {
+    if (!guard) return;
+    memset(guard, 0, sizeof(*guard));
+#if !defined(__DJGPP__) && !defined(QMX_WIN98_COMPAT)
+#if defined(_WIN32)
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableA("QVX_QUIET", guard->prev_val, (DWORD)sizeof(guard->prev_val));
+    DWORD err = GetLastError();
+    if (n > 0u && n < (DWORD)sizeof(guard->prev_val)) {
+        guard->had_prev = 1;
+    } else if (n == 0u && err != ERROR_ENVVAR_NOT_FOUND) {
+        guard->had_prev = 1;
+        guard->prev_val[0] = '\0';
+    } else if (n >= (DWORD)sizeof(guard->prev_val)) {
+        guard->prev_heap = (char *)malloc((size_t)n + 1u);
+        if (guard->prev_heap) {
+            DWORD n2 = GetEnvironmentVariableA("QVX_QUIET", guard->prev_heap, n + 1u);
+            if (n2 > 0u && n2 <= n) {
+                guard->had_prev = 1;
+            } else {
+                free(guard->prev_heap);
+                guard->prev_heap = NULL;
+            }
+        }
+    }
+    (void)_putenv("QVX_QUIET=1");
+    (void)SetEnvironmentVariableA("QVX_QUIET", "1");
+    guard->applied = 1;
+#else
+    const char *prev = getenv("QVX_QUIET");
+    if (prev != NULL) {
+        size_t len = strlen(prev);
+        if (len < sizeof(guard->prev_val)) {
+            memcpy(guard->prev_val, prev, len + 1u);
+            guard->had_prev = 1;
+        } else {
+            guard->prev_heap = (char *)malloc(len + 1u);
+            if (guard->prev_heap) {
+                memcpy(guard->prev_heap, prev, len + 1u);
+                guard->had_prev = 1;
+            }
+        }
+    }
+    if (setenv("QVX_QUIET", "1", 1) == 0) {
+        guard->applied = 1;
+    }
+#endif
+#endif
+}
+
+void qmx_app_qvx_quiet_leave(QmxQvxQuietGuard *guard) {
+    if (!guard) return;
+#if !defined(__DJGPP__) && !defined(QMX_WIN98_COMPAT)
+    if (guard->applied) {
+#if defined(_WIN32)
+        if (guard->had_prev) {
+            const char *val = guard->prev_heap ? guard->prev_heap : guard->prev_val;
+            if (val[0] != '\0') {
+                size_t vlen = strlen(val);
+                char *kv = (char *)malloc(10u + vlen + 1u);
+                if (kv) {
+                    memcpy(kv, "QVX_QUIET=", 10u);
+                    memcpy(kv + 10u, val, vlen + 1u);
+                    (void)_putenv(kv);
+                    free(kv);
+                }
+            } else {
+                (void)_putenv("QVX_QUIET=");
+            }
+            (void)SetEnvironmentVariableA("QVX_QUIET", val);
+        } else {
+            (void)_putenv("QVX_QUIET=");
+            (void)SetEnvironmentVariableA("QVX_QUIET", NULL);
+        }
+#else
+        if (guard->had_prev) {
+            const char *val = guard->prev_heap ? guard->prev_heap : guard->prev_val;
+            (void)setenv("QVX_QUIET", val, 1);
+        } else {
+            (void)unsetenv("QVX_QUIET");
+        }
+#endif
+        guard->applied = 0;
+    }
+#endif
+    free(guard->prev_heap);
+    guard->prev_heap = NULL;
+    guard->had_prev = 0;
 }

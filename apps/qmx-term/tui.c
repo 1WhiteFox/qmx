@@ -19,6 +19,26 @@
     static HANDLE g_hStdin  = INVALID_HANDLE_VALUE;
     static UINT   g_orig_out_cp = 0;
     static UINT   g_orig_in_cp  = 0;
+    static volatile LONG g_tui_interrupted = 0;
+    static BOOL WINAPI tui_win_ctrl_handler(DWORD ctrl_type) {
+        if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+            InterlockedExchange(&g_tui_interrupted, 1);
+            return TRUE;
+        }
+        if (ctrl_type == CTRL_CLOSE_EVENT) {
+            InterlockedExchange(&g_tui_interrupted, 1);
+            if (g_orig_out_cp != 0) SetConsoleOutputCP(g_orig_out_cp);
+            if (g_orig_in_cp != 0)  SetConsoleCP(g_orig_in_cp);
+            if (g_hStdout != INVALID_HANDLE_VALUE) {
+                CONSOLE_CURSOR_INFO cci;
+                cci.dwSize = 25;
+                cci.bVisible = TRUE;
+                SetConsoleCursorInfo(g_hStdout, &cci);
+            }
+            return FALSE;
+        }
+        return FALSE;
+    }
 #elif defined(__DJGPP__)
     #include <conio.h>
     #include <dos.h>
@@ -32,12 +52,32 @@
     #include <sys/ioctl.h>
     #include <signal.h>
     static struct termios g_orig_termios;
-    static int g_termios_saved = 0;
+    static volatile sig_atomic_t g_termios_saved = 0;
     static int g_is_utf8 = 0;
     static volatile sig_atomic_t g_tui_resized = 0;
+    static volatile sig_atomic_t g_tui_interrupted = 0;
+    static struct sigaction g_orig_sigwinch;
+    static struct sigaction g_orig_sigint;
+    static struct sigaction g_orig_sigterm;
+    static int g_signals_installed = 0;
     static void tui_sigwinch_handler(int sig) {
         (void)sig;
         g_tui_resized = 1;
+    }
+    static void tui_sigterm_handler(int sig) {
+        if (g_tui_interrupted) {
+            /* Repeated signal: restore terminal immediately using async-signal-safe calls */
+            if (g_termios_saved) {
+                (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+            }
+            {
+                static const char k_reset[] = "\033[0m\033[?1049l\033[?25h";
+                ssize_t wr = write(STDOUT_FILENO, k_reset, sizeof(k_reset) - 1u);
+                (void)wr;
+            }
+            _exit(128 + (sig & 0x7F));
+        }
+        g_tui_interrupted = 1;
     }
 #endif
 
@@ -294,6 +334,8 @@ void tui_init(TuiEngine *tui, TuiLang default_lang) {
     g_hStdin  = GetStdHandle(STD_INPUT_HANDLE);
     g_orig_out_cp = GetConsoleOutputCP();
     g_orig_in_cp  = GetConsoleCP();
+    InterlockedExchange(&g_tui_interrupted, 0);
+    (void)SetConsoleCtrlHandler(tui_win_ctrl_handler, TRUE);
 #if TUI_RETRO_FIXED
     SetConsoleOutputCP(866);
     SetConsoleCP(866);
@@ -310,12 +352,15 @@ void tui_init(TuiEngine *tui, TuiLang default_lang) {
     _setcursortype(_NOCURSOR);
 #else
     if (!g_termios_saved) {
-        tcgetattr(STDIN_FILENO, &g_orig_termios);
-        g_termios_saved = 1;
+        if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
+            g_termios_saved = 1;
+        }
     }
-    struct termios raw = g_orig_termios;
-    raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON);
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    if (g_termios_saved) {
+        struct termios raw = g_orig_termios;
+        raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON);
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    }
     const char *lang = getenv("LC_ALL");
     if (!lang) lang = getenv("LC_CTYPE");
     if (!lang) lang = getenv("LANG");
@@ -325,7 +370,22 @@ void tui_init(TuiEngine *tui, TuiLang default_lang) {
         g_is_utf8 = 0;
     }
     g_tui_resized = 0;
-    signal(SIGWINCH, tui_sigwinch_handler);
+    g_tui_interrupted = 0;
+    if (!g_signals_installed) {
+        struct sigaction sa_winch;
+        memset(&sa_winch, 0, sizeof(sa_winch));
+        sa_winch.sa_handler = tui_sigwinch_handler;
+        sigemptyset(&sa_winch.sa_mask);
+        (void)sigaction(SIGWINCH, &sa_winch, &g_orig_sigwinch);
+
+        struct sigaction sa_term;
+        memset(&sa_term, 0, sizeof(sa_term));
+        sa_term.sa_handler = tui_sigterm_handler;
+        sigemptyset(&sa_term.sa_mask);
+        (void)sigaction(SIGINT, &sa_term, &g_orig_sigint);
+        (void)sigaction(SIGTERM, &sa_term, &g_orig_sigterm);
+        g_signals_installed = 1;
+    }
     fputs("\033[?1049h\033[?25l\033[2J", stdout);
     fflush(stdout);
 #endif
@@ -350,6 +410,7 @@ void tui_shutdown(TuiEngine *tui) {
     (void)tui;
 #endif
 #if defined(_WIN32)
+    (void)SetConsoleCtrlHandler(tui_win_ctrl_handler, FALSE);
     if (g_orig_out_cp != 0) SetConsoleOutputCP(g_orig_out_cp);
     if (g_orig_in_cp != 0)  SetConsoleCP(g_orig_in_cp);
     if (g_hStdout != INVALID_HANDLE_VALUE) {
@@ -361,13 +422,28 @@ void tui_shutdown(TuiEngine *tui) {
 #elif defined(__DJGPP__)
     _setcursortype(_NORMALCURSOR);
 #else
-    signal(SIGWINCH, SIG_DFL);
+    if (g_signals_installed) {
+        (void)sigaction(SIGWINCH, &g_orig_sigwinch, NULL);
+        (void)sigaction(SIGINT, &g_orig_sigint, NULL);
+        (void)sigaction(SIGTERM, &g_orig_sigterm, NULL);
+        g_signals_installed = 0;
+    }
     if (g_termios_saved) {
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
         g_termios_saved = 0;
     }
     fputs("\033[0m\033[?1049l\033[?25h", stdout);
     fflush(stdout);
+#endif
+}
+
+int tui_was_interrupted(void) {
+#if defined(_WIN32)
+    return (InterlockedCompareExchange(&g_tui_interrupted, 0, 0) != 0) ? 1 : 0;
+#elif defined(__DJGPP__)
+    return 0;
+#else
+    return g_tui_interrupted ? 1 : 0;
 #endif
 }
 

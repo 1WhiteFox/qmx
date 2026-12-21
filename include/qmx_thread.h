@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define QMX_MAX_THREADS 16
+#define QMX_MAX_THREADS 64
 
 typedef struct QmxThreadPool QmxThreadPool;
 typedef void (*QmxJobFn)(void *ctx, int tid, int n_threads);

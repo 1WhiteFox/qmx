@@ -130,6 +130,23 @@ int main(int argc, char **argv) {
             strncpy(cli_p.accel_opts, argv[++i], sizeof(cli_p.accel_opts) - 1u);
             cli_p.accel_opts[sizeof(cli_p.accel_opts) - 1u] = '\0';
             cli_p.mask |= QMX_PROF_F_ACCEL_OPTS;
+        } else if (strcmp(argv[i], "--burst") == 0 && i + 1 < argc) {
+            strncpy(cli_p.burst.mode, argv[++i], sizeof(cli_p.burst.mode) - 1u);
+            cli_p.burst.mode[sizeof(cli_p.burst.mode) - 1u] = '\0';
+            cli_p.mask |= QMX_PROF_F_BURST;
+        } else if (strcmp(argv[i], "--burst-chunk") == 0 && i + 1 < argc) {
+            cli_p.burst.chunk = qmx_app_parse_i32(argv[++i], 0, 64, 0);
+            if (cli_p.burst.chunk == 0) cli_p.burst.clear_mask |= QMX_BURST_CLEAR_CHUNK;
+            cli_p.mask |= QMX_PROF_F_BURST_CHUNK;
+        } else if (strcmp(argv[i], "--split-pct") == 0 && i + 1 < argc) {
+            cli_p.burst.split_pct = qmx_app_parse_i32(argv[++i], 0, 99, 0);
+            if (cli_p.burst.split_pct == 0) cli_p.burst.clear_mask |= QMX_BURST_CLEAR_SPLIT;
+            cli_p.mask |= QMX_PROF_F_SPLIT_PCT;
+        } else if (strcmp(argv[i], "--devices") == 0 && i + 1 < argc) {
+            strncpy(cli_p.burst.devices, argv[++i], sizeof(cli_p.burst.devices) - 1u);
+            cli_p.burst.devices[sizeof(cli_p.burst.devices) - 1u] = '\0';
+            if (cli_p.burst.devices[0] == '\0') cli_p.burst.clear_mask |= QMX_BURST_CLEAR_DEVICES;
+            cli_p.mask |= QMX_PROF_F_DEVICES;
         }
     }
 
@@ -151,7 +168,7 @@ int main(int argc, char **argv) {
 
     const char *model_path = ((resolved.mask & QMX_PROF_F_MODEL) && resolved.model[0] != '\0') ? resolved.model : NULL;
     if (!model_path || (!text_file && !text_inline)) {
-        fprintf(stderr, "Usage: %s -m model.qmx (-f corpus.txt | -p \"text\") [-c ctx] [--stride S] [--chunks N] [-j threads|auto] [-b auto|...] [--kv8|--kv16] [--stream]\n", argv[0]);
+        fprintf(stderr, "Usage: %s -m model.qmx (-f corpus.txt | -p \"text\") [-c ctx] [--stride S] [--chunks N] [-j threads|auto] [-b auto|...] [--kv8|--kv16] [--stream] [--accel auto|...] [--burst off|pipe|split|auto] [--burst-chunk N] [--split-pct P] [--devices spec]\n", argv[0]);
         return 1;
     }
 
@@ -192,6 +209,20 @@ int main(int argc, char **argv) {
         corpus = text_heap;
     }
 
+    char eff_accel[64];
+    char eff_accel_opts[256];
+    eff_accel[0] = '\0';
+    eff_accel_opts[0] = '\0';
+    if ((resolved.mask & QMX_PROF_F_ACCEL) && resolved.accel[0] != '\0') {
+        strncpy(eff_accel, resolved.accel, sizeof(eff_accel) - 1u);
+        eff_accel[sizeof(eff_accel) - 1u] = '\0';
+    }
+    const char *base_aopts = ((resolved.mask & QMX_PROF_F_ACCEL_OPTS) && resolved.accel_opts[0] != '\0')
+                           ? resolved.accel_opts : NULL;
+    qmx_app_prepare_burst_accel(argv[0], &resolved.burst,
+                                eff_accel, sizeof(eff_accel),
+                                base_aopts, eff_accel_opts, sizeof(eff_accel_opts));
+
     uint32_t ctx_override = (resolved.ctx > 0u) ? resolved.ctx : 512u;
     QmxLoadParams lp = qmx_load_params_default();
     lp.override_max_seq = ctx_override;
@@ -199,8 +230,8 @@ int main(int argc, char **argv) {
     lp.kv_type          = resolved.kv_type;
     lp.force_stream     = resolved.force_stream;
     lp.max_ram_bytes    = resolved.max_ram_bytes;
-    lp.accel            = ((resolved.mask & QMX_PROF_F_ACCEL) && resolved.accel[0] != '\0') ? resolved.accel : NULL;
-    lp.accel_opts       = ((resolved.mask & QMX_PROF_F_ACCEL_OPTS) && resolved.accel_opts[0] != '\0') ? resolved.accel_opts : NULL;
+    lp.accel            = eff_accel[0] ? eff_accel : NULL;
+    lp.accel_opts       = eff_accel_opts[0] ? eff_accel_opts : NULL;
 
     QmxModel model;
     QmxTokenizer tok;

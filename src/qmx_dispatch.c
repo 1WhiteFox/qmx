@@ -354,13 +354,14 @@ int qmx_cpu_has_avx512(void) {
 #if QMX_HAS_X86_CPUID
     uint32_t ecx1 = 0, edx1 = 0;
     if (!x86_leaf1_features(&ecx1, &edx1)) return 0;
-    if ((ecx1 & ((1u << 12) | (1u << 27) | (1u << 29))) != ((1u << 12) | (1u << 27) | (1u << 29))) return 0;
+    uint32_t need_ecx1 = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29);
+    if ((ecx1 & need_ecx1) != need_ecx1) return 0;
     if ((x86_xgetbv0() & 0xE6u) != 0xE6u) return 0;
     uint32_t eax, ebx, ecx, edx;
     x86_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
     if (eax < 7u) return 0;
     x86_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
-    uint32_t need_ebx = (1u << 16) | (1u << 30) | (1u << 31);
+    uint32_t need_ebx = (1u << 5) | (1u << 16) | (1u << 30) | (1u << 31);
     uint32_t need_ecx = (1u << 11);
     return (((ebx & need_ebx) == need_ebx) && ((ecx & need_ecx) == need_ecx)) ? 1 : 0;
 #else
@@ -435,7 +436,7 @@ int qmx_cpu_has_arm_dsp(void) {
 void qmx_register_backend(QmxBackend backend, const QmxBackendOps *ops) {
 #ifndef QMX_NO_CUSTOM_BACKENDS
     uint32_t idx = (uint32_t)backend;
-    if (idx < (uint32_t)QMX_BACKEND_COUNT && ops != NULL) {
+    if (idx < (uint32_t)QMX_BACKEND_COUNT) {
         g_custom_ops[idx] = ops;
     }
 #else
@@ -578,7 +579,17 @@ int qmx_backend_needs_xq16(QmxBackend backend) {
 }
 
 int qmx_backend_needs_xq_eo(QmxBackend backend) {
-    return (backend == QMX_BACKEND_AVX2 || backend == QMX_BACKEND_AVX512) ? 1 : 0;
+    switch (backend) {
+        case QMX_BACKEND_SSSE3:
+        case QMX_BACKEND_SSE41:
+        case QMX_BACKEND_SSE42:
+        case QMX_BACKEND_AVX:
+        case QMX_BACKEND_AVX2:
+        case QMX_BACKEND_AVX512:
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 void qmx_bind_backend_ops(QmxModel *model, QmxBackend requested) {
@@ -588,6 +599,9 @@ void qmx_bind_backend_ops(QmxModel *model, QmxBackend requested) {
         chosen = qmx_detect_backend();
     }
     if (model->state.slots[0] != NULL && model->state.xq16 == NULL && qmx_backend_needs_xq16(chosen)) {
+        chosen = QMX_BACKEND_SCALAR;
+    }
+    if (model->state.slots[0] != NULL && model->state.xq_eo == NULL && qmx_backend_needs_xq_eo(chosen)) {
         chosen = QMX_BACKEND_SCALAR;
     }
     model->backend = chosen;

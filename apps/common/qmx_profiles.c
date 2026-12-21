@@ -1,3 +1,9 @@
+#if !defined(_WIN32) && !defined(__DJGPP__)
+    #ifndef _POSIX_C_SOURCE
+        #define _POSIX_C_SOURCE 200809L
+    #endif
+#endif
+
 #if defined(_WIN32) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 0
 #endif
@@ -6,6 +12,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+#elif !defined(__DJGPP__)
+    #include <unistd.h>
+#endif
 
 static char prof_tolower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
@@ -58,14 +72,23 @@ static char *prof_trim(char *s) {
 }
 
 static void prof_strip_inline_comment(char *val) {
-    int in_quotes = 0;
+    char quote = '\0';
     for (size_t i = 0; val[i] != '\0'; i++) {
-        if (val[i] == '"') {
-            in_quotes = !in_quotes;
-        } else if (!in_quotes && (val[i] == '#' || val[i] == ';')) {
-            if (i == 0u || val[i - 1u] == ' ' || val[i - 1u] == '\t') {
-                val[i] = '\0';
-                break;
+        char c = val[i];
+        if (quote != '\0') {
+            if (quote == '"' && c == '\\' && val[i + 1u] != '\0') {
+                i++;
+                continue;
+            }
+            if (c == quote) quote = '\0';
+        } else {
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '#' || c == ';') {
+                if (i == 0u || val[i - 1u] == ' ' || val[i - 1u] == '\t') {
+                    val[i] = '\0';
+                    break;
+                }
             }
         }
     }
@@ -74,12 +97,66 @@ static void prof_strip_inline_comment(char *val) {
 static char *prof_unquote(char *s) {
     s = prof_trim(s);
     size_t len = strlen(s);
-    if (len >= 2u && ((s[0] == '"' && s[len - 1u] == '"') ||
-                      (s[0] == '\'' && s[len - 1u] == '\''))) {
+    if (len >= 2u && s[0] == '"' && s[len - 1u] == '"') {
+        s[len - 1u] = '\0';
+        char *inner = s + 1;
+        size_t w = 0u;
+        for (size_t r = 0u; inner[r] != '\0'; r++) {
+            if (inner[r] == '\\' && (inner[r + 1u] == '"' || inner[r + 1u] == '\\')) {
+                r++;
+            }
+            inner[w++] = inner[r];
+        }
+        inner[w] = '\0';
+        return inner;
+    }
+    if (len >= 2u && s[0] == '\'' && s[len - 1u] == '\'') {
         s[len - 1u] = '\0';
         return s + 1;
     }
     return s;
+}
+
+static void prof_drain_long_line(FILE *fp, const char *buf) {
+    if (!fp || !buf) return;
+    if (strchr(buf, '\n') != NULL) return;
+    int ch;
+    while ((ch = fgetc(fp)) != EOF && ch != '\n') {}
+}
+
+static int prof_is_burst_off(const char *m) {
+    if (!m || m[0] == '\0') return 0;
+    return (prof_strcasecmp(m, "off") == 0 || prof_strcasecmp(m, "none") == 0 || strcmp(m, "0") == 0);
+}
+
+static int prof_valid_section_name(const char *sec) {
+    if (!sec || sec[0] == '\0') return 0;
+    for (const char *p = sec; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u || c == 0x7Fu || c == '[' || c == ']') return 0;
+    }
+    return 1;
+}
+
+static void prof_write_quoted(FILE *fp, const char *key, const char *val) {
+    fprintf(fp, "%s = \"", key);
+    for (const char *p = val; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || c < 0x20u || c == 0x7Fu) continue;
+        if (c == '\\' || c == '"') fputc('\\', fp);
+        fputc((int)c, fp);
+    }
+    fputs("\"\n", fp);
+}
+
+static void prof_write_token(FILE *fp, const char *key, const char *val) {
+    fprintf(fp, "%s = ", key);
+    for (const char *p = val; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20u || c == 0x7Fu || c == '#' || c == ';' || c == '[' || c == ']') continue;
+        fputc((int)c, fp);
+    }
+    fputc('\n', fp);
 }
 
 static int prof_parse_bool(const char *s, int fallback) {
@@ -140,6 +217,44 @@ void qmx_profile_merge(QmxProfile *dst, const QmxProfile *src) {
     if (m & QMX_PROF_F_PLUGIN_DIR)    prof_copy_str(dst->plugin_dir, sizeof(dst->plugin_dir), src->plugin_dir);
     if (m & QMX_PROF_F_ACCEL)         prof_copy_str(dst->accel, sizeof(dst->accel), src->accel);
     if (m & QMX_PROF_F_ACCEL_OPTS)    prof_copy_str(dst->accel_opts, sizeof(dst->accel_opts), src->accel_opts);
+    if (m & QMX_PROF_F_BURST) {
+        prof_copy_str(dst->burst.mode, sizeof(dst->burst.mode), src->burst.mode);
+        if (prof_is_burst_off(src->burst.mode)) {
+            dst->burst.clear_mask |= QMX_BURST_CLEAR_MODE;
+            if (!(m & QMX_PROF_F_DEVICES)) {
+                dst->burst.devices[0] = '\0';
+                dst->burst.clear_mask |= QMX_BURST_CLEAR_DEVICES;
+            }
+            if (!(m & QMX_PROF_F_BURST_CHUNK)) {
+                dst->burst.chunk = 0;
+                dst->burst.clear_mask |= QMX_BURST_CLEAR_CHUNK;
+            }
+            if (!(m & QMX_PROF_F_SPLIT_PCT)) {
+                dst->burst.split_pct = 0;
+                dst->burst.clear_mask |= QMX_BURST_CLEAR_SPLIT;
+            }
+        } else if (src->burst.mode[0] != '\0') {
+            if (dst->burst.clear_mask & QMX_BURST_CLEAR_MODE) {
+                dst->burst.clear_mask &= ~(QMX_BURST_CLEAR_MODE | QMX_BURST_CLEAR_DEVICES |
+                                           QMX_BURST_CLEAR_CHUNK | QMX_BURST_CLEAR_SPLIT);
+            } else {
+                dst->burst.clear_mask &= ~QMX_BURST_CLEAR_MODE;
+            }
+        }
+    }
+    if (m & QMX_PROF_F_BURST_CHUNK) {
+        dst->burst.chunk = src->burst.chunk;
+        if (src->burst.chunk > 0) dst->burst.clear_mask &= ~QMX_BURST_CLEAR_CHUNK;
+    }
+    if (m & QMX_PROF_F_SPLIT_PCT) {
+        dst->burst.split_pct = src->burst.split_pct;
+        if (src->burst.split_pct > 0) dst->burst.clear_mask &= ~QMX_BURST_CLEAR_SPLIT;
+    }
+    if (m & QMX_PROF_F_DEVICES) {
+        prof_copy_str(dst->burst.devices, sizeof(dst->burst.devices), src->burst.devices);
+        if (src->burst.devices[0] != '\0') dst->burst.clear_mask &= ~QMX_BURST_CLEAR_DEVICES;
+    }
+    dst->burst.clear_mask |= src->burst.clear_mask;
     dst->mask |= m;
 }
 
@@ -257,6 +372,22 @@ static void prof_apply_kv(QmxProfile *p, const char *key, const char *val) {
     } else if (prof_strcasecmp(key, "accel_opts") == 0) {
         prof_copy_str(p->accel_opts, sizeof(p->accel_opts), val);
         p->mask |= QMX_PROF_F_ACCEL_OPTS;
+    } else if (prof_strcasecmp(key, "burst") == 0) {
+        prof_copy_str(p->burst.mode, sizeof(p->burst.mode), val);
+        if (prof_is_burst_off(val)) p->burst.clear_mask |= QMX_BURST_CLEAR_MODE;
+        p->mask |= QMX_PROF_F_BURST;
+    } else if (prof_strcasecmp(key, "burst_chunk") == 0) {
+        p->burst.chunk = qmx_app_parse_i32(val, 0, 64, 0);
+        if (p->burst.chunk == 0) p->burst.clear_mask |= QMX_BURST_CLEAR_CHUNK;
+        p->mask |= QMX_PROF_F_BURST_CHUNK;
+    } else if (prof_strcasecmp(key, "split_pct") == 0) {
+        p->burst.split_pct = qmx_app_parse_i32(val, 0, 99, 0);
+        if (p->burst.split_pct == 0) p->burst.clear_mask |= QMX_BURST_CLEAR_SPLIT;
+        p->mask |= QMX_PROF_F_SPLIT_PCT;
+    } else if (prof_strcasecmp(key, "devices") == 0) {
+        prof_copy_str(p->burst.devices, sizeof(p->burst.devices), val);
+        if (val[0] == '\0') p->burst.clear_mask |= QMX_BURST_CLEAR_DEVICES;
+        p->mask |= QMX_PROF_F_DEVICES;
     }
 }
 
@@ -280,8 +411,9 @@ int qmx_profile_load_ini(const char *ini_path, const char *profile_name,
     QmxProfile *cur = NULL;
     int found_profile = 0;
 
-    char line[512];
+    char line[2048];
     while (fgets(line, sizeof(line), fp) != NULL) {
+        prof_drain_long_line(fp, line);
         char *s = prof_trim(line);
         if (s[0] == '\0' || s[0] == '#' || s[0] == ';') continue;
 
@@ -370,6 +502,7 @@ int qmx_profile_save_ini(const char *ini_path, const char *section_name,
                          const QmxProfile *prof) {
     if (!ini_path || ini_path[0] == '\0' || !prof) return -1;
     const char *sec = (section_name && section_name[0] != '\0') ? section_name : "default";
+    if (!prof_valid_section_name(sec)) return -1;
 
     char *kept = NULL;
     size_t kept_len = 0u;
@@ -378,22 +511,27 @@ int qmx_profile_save_ini(const char *ini_path, const char *section_name,
     FILE *rfp = fopen(ini_path, "rb");
     if (rfp) {
         int skipping = 0;
-        char line[512];
+        int at_bol = 1;
+        char line[2048];
         while (fgets(line, sizeof(line), rfp) != NULL) {
-            char probe[512];
-            strncpy(probe, line, sizeof(probe) - 1u);
-            probe[sizeof(probe) - 1u] = '\0';
-            char *s = prof_trim(probe);
-            if (s[0] == '[') {
-                char *rb = strchr(s + 1, ']');
-                if (rb) {
-                    *rb = '\0';
-                    char *cur_sec = prof_trim(s + 1);
-                    skipping = (prof_strcasecmp(cur_sec, sec) == 0);
-                } else {
-                    skipping = 0;
+            int ends_nl = (strchr(line, '\n') != NULL);
+            if (at_bol) {
+                char probe[2048];
+                strncpy(probe, line, sizeof(probe) - 1u);
+                probe[sizeof(probe) - 1u] = '\0';
+                char *s = prof_trim(probe);
+                if (s[0] == '[') {
+                    char *rb = strchr(s + 1, ']');
+                    if (rb) {
+                        *rb = '\0';
+                        char *cur_sec = prof_trim(s + 1);
+                        skipping = (prof_strcasecmp(cur_sec, sec) == 0);
+                    } else {
+                        skipping = 0;
+                    }
                 }
             }
+            at_bol = ends_nl;
             if (skipping) continue;
             size_t llen = strlen(line);
             if (kept_len + llen + 2u > kept_cap) {
@@ -412,7 +550,20 @@ int qmx_profile_save_ini(const char *ini_path, const char *section_name,
         fclose(rfp);
     }
 
-    FILE *wfp = fopen(ini_path, "wb");
+    char tmp_path[640];
+#if defined(__DJGPP__)
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "QMXPROF.TMP");
+#elif defined(_WIN32)
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu", ini_path, (unsigned long)GetCurrentProcessId());
+#else
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", ini_path, (long)getpid());
+#endif
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        free(kept);
+        return -1;
+    }
+
+    FILE *wfp = fopen(tmp_path, "wb");
     if (!wfp) {
         free(kept);
         return -1;
@@ -432,10 +583,10 @@ int qmx_profile_save_ini(const char *ini_path, const char *section_name,
     uint32_t m = prof->mask;
     fprintf(wfp, "[%s]\n", sec);
     if ((m & QMX_PROF_F_MODEL) && prof->model[0] != '\0') {
-        fprintf(wfp, "model = \"%s\"\n", prof->model);
+        prof_write_quoted(wfp, "model", prof->model);
     }
     if ((m & QMX_PROF_F_TOKENIZER) && prof->tokenizer[0] != '\0') {
-        fprintf(wfp, "tokenizer = \"%s\"\n", prof->tokenizer);
+        prof_write_quoted(wfp, "tokenizer", prof->tokenizer);
     }
     if (m & QMX_PROF_F_BACKEND) {
         fprintf(wfp, "backend = %s\n", prof_backend_key(prof->backend));
@@ -492,20 +643,60 @@ int qmx_profile_save_ini(const char *ini_path, const char *section_name,
         fprintf(wfp, "lang = %s\n", prof->lang_ru ? "ru" : "en");
     }
     if ((m & QMX_PROF_F_PLUGIN) && prof->plugin[0] != '\0') {
-        fprintf(wfp, "plugin = \"%s\"\n", prof->plugin);
+        prof_write_quoted(wfp, "plugin", prof->plugin);
     }
     if ((m & QMX_PROF_F_PLUGIN_DIR) && prof->plugin_dir[0] != '\0') {
-        fprintf(wfp, "plugin_dir = \"%s\"\n", prof->plugin_dir);
+        prof_write_quoted(wfp, "plugin_dir", prof->plugin_dir);
     }
     if ((m & QMX_PROF_F_ACCEL) && prof->accel[0] != '\0') {
-        fprintf(wfp, "accel = \"%s\"\n", prof->accel);
+        prof_write_quoted(wfp, "accel", prof->accel);
     }
     if ((m & QMX_PROF_F_ACCEL_OPTS) && prof->accel_opts[0] != '\0') {
-        fprintf(wfp, "accel_opts = \"%s\"\n", prof->accel_opts);
+        prof_write_quoted(wfp, "accel_opts", prof->accel_opts);
+    }
+    if ((m & QMX_PROF_F_BURST) && prof->burst.mode[0] != '\0') {
+        prof_write_token(wfp, "burst", prof->burst.mode);
+    }
+    if ((m & QMX_PROF_F_BURST_CHUNK) && prof->burst.chunk > 0) {
+        fprintf(wfp, "burst_chunk = %d\n", prof->burst.chunk);
+    }
+    if ((m & QMX_PROF_F_SPLIT_PCT) && prof->burst.split_pct >= 1 && prof->burst.split_pct <= 99) {
+        fprintf(wfp, "split_pct = %d\n", prof->burst.split_pct);
+    }
+    if ((m & QMX_PROF_F_DEVICES) && prof->burst.devices[0] != '\0') {
+        prof_write_quoted(wfp, "devices", prof->burst.devices);
     }
 
     int err = ferror(wfp);
-    fclose(wfp);
-    return err ? -1 : 0;
+    if (fflush(wfp) != 0) err = 1;
+#if !defined(_WIN32) && !defined(__DJGPP__)
+    if (!err) {
+        int fd = fileno(wfp);
+        if (fd >= 0 && fsync(fd) != 0) err = 1;
+    }
+#endif
+    if (fclose(wfp) != 0) err = 1;
+    if (err) {
+        (void)remove(tmp_path);
+        return -1;
+    }
+#if defined(_WIN32) && !defined(QMX_WIN98_COMPAT)
+    if (!MoveFileExA(tmp_path, ini_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)remove(tmp_path);
+        return -1;
+    }
+#elif defined(_WIN32) || defined(__DJGPP__)
+    (void)remove(ini_path);
+    if (rename(tmp_path, ini_path) != 0) {
+        (void)remove(tmp_path);
+        return -1;
+    }
+#else
+    if (rename(tmp_path, ini_path) != 0) {
+        (void)remove(tmp_path);
+        return -1;
+    }
+#endif
+    return 0;
 }
 

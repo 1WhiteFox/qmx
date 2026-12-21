@@ -27,16 +27,29 @@ INV_JCC = {
 
 
 def parse_pe_text_section(data: bytes):
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise RuntimeError("Invalid PE binary: missing MZ header")
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"Invalid PE binary: bad PE signature or offset ({hex(pe_off)})")
     num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
     opt_hdr_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    if opt_hdr_size < 32 or pe_off + 24 + opt_hdr_size > len(data):
+        raise RuntimeError(f"Invalid PE32 optional header size ({opt_hdr_size})")
+    opt_magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    if opt_magic != 0x010B:
+        raise RuntimeError(f"Expected PE32 optional header magic 0x010B, got 0x{opt_magic:04X}")
     image_base = struct.unpack_from("<I", data, pe_off + 24 + 28)[0]
     sec_table = pe_off + 24 + opt_hdr_size
+    if sec_table + num_sections * 40 > len(data):
+        raise RuntimeError("Invalid PE section table bounds")
     for i in range(num_sections):
         off = sec_table + i * 40
         name = data[off : off + 8].rstrip(b"\x00").decode("ascii", errors="ignore")
         vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<4I", data, off + 8)
         if name == ".text":
+            if raw_ptr + raw_size > len(data):
+                raise RuntimeError(".text raw section bounds exceed file size")
             return image_base, vaddr, vsize, raw_ptr, raw_size, off
     raise RuntimeError("Could not find .text section in PE binary")
 
@@ -78,13 +91,21 @@ def relocate_instruction(va: int, b_list: list, cave_cur_va: int) -> bytes:
         new_rel32 = target_va - (cave_cur_va + 6)
         return bytes([0x0F, b_list[1]]) + struct.pack("<i", new_rel32)
 
+    if 0xE0 <= op0 <= 0xE3:
+        raise RuntimeError(f"Cannot relocate short loop/jecxz opcode 0x{op0:02X} at {hex(va)}")
+
     return bytes(b_list)
+
+
+CMOV_RE = re.compile(r"\bcmov")
+CTRL_FLOW_RE = re.compile(r"\b(?:call|ret|jmp|loop|loope|loopne|loopz|loopnz|jecxz)\b")
+FORBIDDEN_I586_RE = re.compile(r"\b(?:cmov|fcomi|fucomi|fcmov|xmm|ymm)")
 
 
 def disassemble_all(exe_path: str, objdump_cmd: str):
     out = subprocess.check_output([objdump_cmd, "-d", "-w", exe_path], text=True)
     insn_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(.*)$")
-    target_re = re.compile(r"\b(?:j[a-z]+|call)\s+([0-9a-fA-F]+)\b")
+    target_re = re.compile(r"\b(?:j[a-z]+|call|loop|loope|loopne|loopz|loopnz|jecxz)\s+([0-9a-fA-F]+)\b")
     insns = []
     branch_targets = set()
     for line in out.splitlines():
@@ -103,6 +124,19 @@ def disassemble_all(exe_path: str, objdump_cmd: str):
     return insns, branch_targets
 
 
+def verify_no_forbidden_i586_insns(insns: list, exe_path: str):
+    bad = [
+        f"{hex(va)}: {asm}"
+        for va, _, asm in insns
+        if FORBIDDEN_I586_RE.search(asm)
+    ]
+    if bad:
+        preview = "\n  ".join(bad[:20])
+        raise RuntimeError(
+            f"Forbidden i686+/SSE instructions in {exe_path} ({len(bad)} total):\n  {preview}"
+        )
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit("Usage: sanitize_i586_pe.py <binary.exe> [objdump_cmd]")
@@ -110,10 +144,11 @@ def main():
     objdump_cmd = sys.argv[2] if len(sys.argv) > 2 else "i686-w64-mingw32-objdump"
     insns, branch_targets = disassemble_all(exe_path, objdump_cmd)
     cmov_indices = [
-        i for i, (_, _, asm_str) in enumerate(insns) if asm_str.startswith("cmov")
+        i for i, (_, _, asm_str) in enumerate(insns) if CMOV_RE.search(asm_str)
     ]
     if not cmov_indices:
-        print(f"[OK] {exe_path}: 0 CMOV instructions found (100% pure Socket 7 i586!)")
+        verify_no_forbidden_i586_insns(insns, exe_path)
+        print(f"[OK] {exe_path}: 0 CMOV/fcomi/fucomi/fcmov/xmm/ymm instructions found (100% pure Socket 7 i586!)")
         return
 
     with open(exe_path, "rb") as f:
@@ -122,7 +157,19 @@ def main():
     image_base, vaddr, vsize, raw_ptr, raw_size, sec_hdr_off = parse_pe_text_section(data)
     text_start_va = image_base + vaddr
     text_slice = data[raw_ptr : raw_ptr + raw_size]
-    nop_cave_idx = text_slice.find(b"\x90" * 512)
+    search_pos = 0
+    nop_cave_idx = -1
+    while True:
+        pos = text_slice.find(b"\x90" * 512, search_pos)
+        if pos == -1:
+            break
+        c_start_va = text_start_va + pos
+        c_end_va = c_start_va + 512
+        if not any(c_start_va <= bt < c_end_va for bt in branch_targets):
+            nop_cave_idx = pos
+            break
+        search_pos = pos + 1
+
     if nop_cave_idx != -1:
         cave_file_off = raw_ptr + nop_cave_idx + 16
         cave_va = text_start_va + nop_cave_idx + 16
@@ -131,6 +178,10 @@ def main():
         cave_file_off = raw_ptr + vsize
         cave_va = text_start_va + vsize
         cave_limit_off = raw_ptr + raw_size
+    if cave_file_off > cave_limit_off:
+        raise RuntimeError(
+            f"No usable trampoline cave in .text (cave_file_off={hex(cave_file_off)} > cave_limit_off={hex(cave_limit_off)})"
+        )
 
     patched_ranges = set()
     patched_count = 0
@@ -142,10 +193,14 @@ def main():
         total_len = len(insns[k][1])
         while total_len < 5 and end_idx + 1 < len(insns):
             cur_va, cur_b, cur_asm = insns[end_idx]
-            if cur_asm.startswith("ret") or cur_asm.startswith("jmp"):
+            if CTRL_FLOW_RE.search(cur_asm):
                 break
-            nxt_va, nxt_b, _ = insns[end_idx + 1]
+            if (end_idx + 1) in patched_ranges:
+                break
+            nxt_va, nxt_b, nxt_asm = insns[end_idx + 1]
             if nxt_va != cur_va + len(cur_b) or nxt_va in branch_targets:
+                break
+            if CTRL_FLOW_RE.search(nxt_asm):
                 break
             end_idx += 1
             total_len += len(nxt_b)
@@ -153,10 +208,12 @@ def main():
             cur_va, _, _ = insns[start_idx]
             if cur_va in branch_targets:
                 break
+            if (start_idx - 1) in patched_ranges:
+                break
             prev_va, prev_b, prev_asm = insns[start_idx - 1]
             if prev_va + len(prev_b) != cur_va:
                 break
-            if prev_asm.startswith("ret") or prev_asm.startswith("jmp") or prev_asm.startswith("call"):
+            if CTRL_FLOW_RE.search(prev_asm):
                 break
             start_idx -= 1
             total_len += len(prev_b)
@@ -196,10 +253,8 @@ def main():
         f.write(data)
 
     post_insns, _ = disassemble_all(exe_path, objdump_cmd)
-    rem_cmov = [asm for _, _, asm in post_insns if asm.startswith("cmov")]
-    if rem_cmov:
-        raise RuntimeError(f"Remaining CMOV instructions after patch: {rem_cmov}")
-    print(f"[OK] {exe_path}: detour-patched {patched_count} CRT CMOV site(s) -> verified 0 CMOV remaining!")
+    verify_no_forbidden_i586_insns(post_insns, exe_path)
+    print(f"[OK] {exe_path}: detour-patched {patched_count} CRT CMOV site(s) -> verified 0 CMOV/fcomi/fucomi/fcmov/xmm/ymm remaining!")
 
 
 if __name__ == "__main__":

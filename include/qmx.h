@@ -31,7 +31,7 @@ extern "C" {
 #define QMX_VERSION_1_1         0x0101u
 #define QMX_VERSION_1_2         0x0102u
 #define QMX_VERSION             QMX_VERSION_1_2
-#define QMX_RUNTIME_VERSION_STR "1.5.1"
+#define QMX_RUNTIME_VERSION_STR "1.6.0"
 
 #define QMX_CACHE_ALIGN         64u
 #define QMX_SECTOR_ALIGN        512u

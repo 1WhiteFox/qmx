@@ -13,6 +13,7 @@
 #endif
 
 #include "../include/qmx_runtime.h"
+#include "../include/qmx_kernels.h"
 #include <limits.h>
 #ifndef QMX_NO_MALLOC
 #include <stdlib.h>
@@ -132,23 +133,22 @@ uint64_t qmx_matrix_data_bytes(uint32_t rows, uint32_t cols, uint8_t quant_type)
     if (quant_type == QMX_QUANT_FP32) {
         return (uint64_t)rows * (uint64_t)cols * (uint64_t)sizeof(float);
     }
-    uint64_t pad_r = (uint64_t)qmx_align_up(rows, QMX_TILE_ROWS);
-    uint64_t pad_c = (uint64_t)qmx_align_up(cols, QMX_TILE_COLS);
+    uint64_t pad_r = ((uint64_t)rows + (uint64_t)(QMX_TILE_ROWS - 1u)) & ~(uint64_t)(QMX_TILE_ROWS - 1u);
+    uint64_t pad_c = ((uint64_t)cols + (uint64_t)(QMX_TILE_COLS - 1u)) & ~(uint64_t)(QMX_TILE_COLS - 1u);
     uint64_t num_tiles = (pad_r / QMX_TILE_ROWS) * (pad_c / QMX_TILE_COLS);
     return num_tiles * (uint64_t)qmx_tile_data_bytes(quant_type);
 }
 
 size_t qmx_matrix_scales_bytes(uint32_t rows, uint32_t cols) {
-    size_t pad_r = qmx_align_up(rows, QMX_TILE_ROWS);
-    size_t pad_c = qmx_align_up(cols, QMX_TILE_COLS);
-    size_t num_tiles = (pad_r / QMX_TILE_ROWS) * (pad_c / QMX_TILE_COLS);
-    return num_tiles * sizeof(float);
+    uint64_t bytes = qmx_matrix_scales_bytes_ex(rows, cols, QMX_QUANT_Q4_SYM);
+    if (bytes > (uint64_t)(~(size_t)0u)) return ~(size_t)0u;
+    return (size_t)bytes;
 }
 
 uint64_t qmx_matrix_scales_bytes_ex(uint32_t rows, uint32_t cols, uint8_t quant_type) {
     if (quant_type == QMX_QUANT_FP32) return 0u;
-    uint64_t pad_r = (uint64_t)qmx_align_up(rows, QMX_TILE_ROWS);
-    uint64_t pad_c = (uint64_t)qmx_align_up(cols, QMX_TILE_COLS);
+    uint64_t pad_r = ((uint64_t)rows + (uint64_t)(QMX_TILE_ROWS - 1u)) & ~(uint64_t)(QMX_TILE_ROWS - 1u);
+    uint64_t pad_c = ((uint64_t)cols + (uint64_t)(QMX_TILE_COLS - 1u)) & ~(uint64_t)(QMX_TILE_COLS - 1u);
     uint64_t num_tiles = (pad_r / QMX_TILE_ROWS) * (pad_c / QMX_TILE_COLS);
     if (quant_type == QMX_QUANT_Q4_ROW32 || quant_type == QMX_QUANT_Q8_ROW32) {
         return num_tiles * (uint64_t)QMX_TILE_ROWS * (uint64_t)sizeof(uint16_t);
@@ -226,6 +226,7 @@ void qmx_arena_free(QmxArena *arena) {
 
 void qmx_rmsnorm_scalar(float * QMX_RESTRICT out, const float * QMX_RESTRICT x,
                         const float * QMX_RESTRICT weight, uint32_t size, float eps) {
+    if (size == 0u) return;
     float ss = 0.0f;
     for (uint32_t j = 0; j < size; j++) {
         ss += x[j] * x[j];
@@ -238,6 +239,7 @@ void qmx_rmsnorm_scalar(float * QMX_RESTRICT out, const float * QMX_RESTRICT x,
 
 void qmx_subnorm_scalar(float * QMX_RESTRICT out, const float * QMX_RESTRICT x,
                         const float * QMX_RESTRICT weight, uint32_t size, float eps) {
+    if (size == 0u) return;
     float ss = 0.0f;
     for (uint32_t j = 0; j < size; j++) {
         ss += x[j] * x[j];
@@ -405,25 +407,26 @@ void qmx_quantize_activations_q8(const float * QMX_RESTRICT x,
     uint32_t num_groups = pad_cols / QMX_TILE_COLS;
     for (uint32_t g = 0; g < num_groups; g++) {
         uint32_t base = g * QMX_TILE_COLS;
+        uint32_t n_valid = (base + QMX_TILE_COLS <= cols) ? QMX_TILE_COLS : (cols - base);
+        const float *xg = x + base;
         int8_t *qg = xq + base;
         float max_abs = 0.0f;
-        for (uint32_t i = 0; i < QMX_TILE_COLS; i++) {
-            float v = (base + i < cols) ? x[base + i] : 0.0f;
+        for (uint32_t i = 0; i < n_valid; i++) {
+            float v = xg[i];
             float av = (v < 0.0f) ? -v : v;
             if (av > max_abs) max_abs = av;
         }
         float scale = max_abs / 127.0f;
         float inv_scale = (max_abs == 0.0f) ? 0.0f : (127.0f / max_abs);
         x_scales[g] = scale;
-        for (uint32_t i = 0; i < QMX_TILE_COLS; i++) {
-            if (base + i < cols) {
-                int32_t iv = qmx_round_nearest_i32(x[base + i] * inv_scale);
-                if (iv > 127) iv = 127;
-                if (iv < -127) iv = -127;
-                qg[i] = (int8_t)iv;
-            } else {
-                qg[i] = 0;
-            }
+        for (uint32_t i = 0; i < n_valid; i++) {
+            int32_t iv = qmx_round_nearest_i32(xg[i] * inv_scale);
+            if (iv > 127) iv = 127;
+            if (iv < -127) iv = -127;
+            qg[i] = (int8_t)iv;
+        }
+        for (uint32_t i = n_valid; i < QMX_TILE_COLS; i++) {
+            qg[i] = 0;
         }
     }
 }
@@ -435,6 +438,7 @@ void qmx_rmsnorm_quant_scalar(const float * QMX_RESTRICT x,
                               float       * QMX_RESTRICT x_scales,
                               uint32_t size,
                               float eps) {
+    if (size == 0u) return;
     float ss = 0.0f;
     for (uint32_t j = 0; j < size; j++) {
         ss += x[j] * x[j];
@@ -447,28 +451,31 @@ void qmx_rmsnorm_quant_scalar(const float * QMX_RESTRICT x,
 
     for (uint32_t g = 0; g < num_groups; g++) {
         uint32_t base = g * QMX_TILE_COLS;
+        uint32_t n_valid = (base + QMX_TILE_COLS <= size) ? QMX_TILE_COLS : (size - base);
+        const float *xg = x + base;
+        const float *wg = weight + base;
         int8_t *qg = xq + base;
         int16_t *qg16 = xq16 ? (xq16 + base) : NULL;
         float max_abs = 0.0f;
-        for (uint32_t i = 0; i < QMX_TILE_COLS; i++) {
-            uint32_t idx = base + i;
-            float v = (idx < size) ? (weight[idx] * (inv_rms * x[idx])) : 0.0f;
+        for (uint32_t i = 0; i < n_valid; i++) {
+            float v = wg[i] * (inv_rms * xg[i]);
             tmp[i] = v;
             float av = (v < 0.0f) ? -v : v;
             if (av > max_abs) max_abs = av;
         }
         x_scales[g] = max_abs / 127.0f;
         float inv_scale = (max_abs == 0.0f) ? 0.0f : (127.0f / max_abs);
-        for (uint32_t i = 0; i < QMX_TILE_COLS; i++) {
-            int8_t qv = 0;
-            if (base + i < size) {
-                int32_t iv = qmx_round_nearest_i32(tmp[i] * inv_scale);
-                if (iv > 127) iv = 127;
-                if (iv < -127) iv = -127;
-                qv = (int8_t)iv;
-            }
+        for (uint32_t i = 0; i < n_valid; i++) {
+            int32_t iv = qmx_round_nearest_i32(tmp[i] * inv_scale);
+            if (iv > 127) iv = 127;
+            if (iv < -127) iv = -127;
+            int8_t qv = (int8_t)iv;
             qg[i] = qv;
             if (qg16) qg16[i] = (int16_t)qv;
+        }
+        for (uint32_t i = n_valid; i < QMX_TILE_COLS; i++) {
+            qg[i] = 0;
+            if (qg16) qg16[i] = 0;
         }
     }
 }
@@ -485,32 +492,32 @@ void qmx_swiglu_quant_scalar(const float * QMX_RESTRICT gate,
 
     for (uint32_t g = 0; g < num_groups; g++) {
         uint32_t base = g * QMX_TILE_COLS;
+        uint32_t n_valid = (base + QMX_TILE_COLS <= size) ? QMX_TILE_COLS : (size - base);
+        const float *gg = gate + base;
+        const float *ug = up + base;
         int8_t *qg = xq + base;
         int16_t *qg16 = xq16 ? (xq16 + base) : NULL;
         float max_abs = 0.0f;
-        for (uint32_t i = 0; i < QMX_TILE_COLS; i++) {
-            uint32_t idx = base + i;
-            float v = 0.0f;
-            if (idx < size) {
-                float gv = gate[idx];
-                v = gv * (1.0f / (1.0f + qmx_expf(-gv))) * up[idx];
-            }
+        for (uint32_t i = 0; i < n_valid; i++) {
+            float gv = gg[i];
+            float v = gv * (1.0f / (1.0f + qmx_expf(-gv))) * ug[i];
             tmp[i] = v;
             float av = (v < 0.0f) ? -v : v;
             if (av > max_abs) max_abs = av;
         }
         x_scales[g] = max_abs / 127.0f;
         float inv_scale = (max_abs == 0.0f) ? 0.0f : (127.0f / max_abs);
-        for (uint32_t i = 0; i < QMX_TILE_COLS; i++) {
-            int8_t qv = 0;
-            if (base + i < size) {
-                int32_t iv = qmx_round_nearest_i32(tmp[i] * inv_scale);
-                if (iv > 127) iv = 127;
-                if (iv < -127) iv = -127;
-                qv = (int8_t)iv;
-            }
+        for (uint32_t i = 0; i < n_valid; i++) {
+            int32_t iv = qmx_round_nearest_i32(tmp[i] * inv_scale);
+            if (iv > 127) iv = 127;
+            if (iv < -127) iv = -127;
+            int8_t qv = (int8_t)iv;
             qg[i] = qv;
             if (qg16) qg16[i] = (int16_t)qv;
+        }
+        for (uint32_t i = n_valid; i < QMX_TILE_COLS; i++) {
+            qg[i] = 0;
+            if (qg16) qg16[i] = 0;
         }
     }
 }
@@ -717,7 +724,7 @@ void qmx_matmul_tiled_scalar(float * QMX_RESTRICT out,
     }
 }
 
-#if QMX_HAS_QUANT(QMX_QID_TERNARY_158) || defined(QMX_ENABLE_BACKEND_P54C) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32)
+#if QMX_HAS_QUANT(QMX_QID_TERNARY_158) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32) || defined(QMX_ENABLE_BACKEND_CORTEX_M)
 QMX_ALIGNED(32) const int8_t qmx_lut_ternary_s8[256][4] = {
     { 0, 0, 0, 0 },
     { 1, 0, 0, 0 },
@@ -979,7 +986,7 @@ QMX_ALIGNED(32) const int8_t qmx_lut_ternary_s8[256][4] = {
 
 #endif
 
-#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT) || defined(QMX_ENABLE_BACKEND_P54C) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32)
+#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32) || defined(QMX_ENABLE_BACKEND_CORTEX_M)
 QMX_ALIGNED(32) const int8_t qmx_lut_binary_s8[16][4] = {
     { -1, -1, -1, -1 },
     { 1, -1, -1, -1 },
@@ -1001,7 +1008,7 @@ QMX_ALIGNED(32) const int8_t qmx_lut_binary_s8[16][4] = {
 
 #endif
 
-#if QMX_HAS_QUANT(QMX_QID_TERNARY_158) || defined(QMX_ENABLE_BACKEND_P54C) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32)
+#if (defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_CORTEX_M) || defined(__ARM_FEATURE_DSP)) && QMX_HAS_QUANT(QMX_QID_TERNARY_158)
 QMX_ALIGNED(32) const uint32_t qmx_lut_ternary_u32[256][2] = {
     { 0x00000000u, 0x00000000u },
     { 0x00000001u, 0x00000000u },
@@ -1263,7 +1270,7 @@ QMX_ALIGNED(32) const uint32_t qmx_lut_ternary_u32[256][2] = {
 
 #endif
 
-#if QMX_HAS_QUANT(QMX_QID_BINARY_1BIT) || defined(QMX_ENABLE_BACKEND_P54C) || defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_AVX2) || defined(QMX_ENABLE_BACKEND_X86_EXT) || defined(QMX_ENABLE_BACKEND_NEON) || defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_MCU32)
+#if (defined(QMX_ENABLE_BACKEND_ARM_DSP) || defined(QMX_ENABLE_BACKEND_CORTEX_M) || defined(__ARM_FEATURE_DSP)) && QMX_HAS_QUANT(QMX_QID_BINARY_1BIT)
 QMX_ALIGNED(32) const uint32_t qmx_lut_binary_u32[16][2] = {
     { 0xFFFFFFFFu, 0xFFFFFFFFu },
     { 0xFFFF0001u, 0xFFFFFFFFu },
@@ -1285,7 +1292,9 @@ QMX_ALIGNED(32) const uint32_t qmx_lut_binary_u32[16][2] = {
 
 #endif
 
-#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+#if (defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)) && \
+    (defined(QMX_ENABLE_BACKEND_MMX) || defined(QMX_ENABLE_BACKEND_3DNOW) || \
+     defined(QMX_ENABLE_BACKEND_SSE2) || defined(QMX_ENABLE_BACKEND_X86_EXT))
 QMX_ALIGNED(64) const int16_t qmx_lut_ternary_i16[256][4] = {
     { 0, 0, 0, 0 },
     { 1, 0, 0, 0 },

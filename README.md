@@ -4,7 +4,7 @@
 
 One pure-C99 inference engine with zero external dependencies that runs an LLM on a $2 2007 STM32 microcontroller (64 KB Flash, 20 KB SRAM, no FPU — hitting 47–59 tok/s with live hardware GPIO/ADC function calling), on 1990s Pentium / Win98 / MS-DOS retro machines, AND on modern AVX-512 / ARM64 laptops (running Qwen3-4B and Phi-3-mini faster than AVX2 llama.cpp on decode — complete with a built-in offline Web UI in a single binary).
 
-Born as the ideological successor to Tunguzka-LLM (a retro Socket 7 inference experiment), qmx has grown into a unified C99 virtual machine, embeddable SDK, hardware-aligned .qmx v1.1 binary format, and lightweight OpenAI-compatible local studio.
+Born as the ideological successor to Tunguzka-LLM (a retro Socket 7 inference experiment), qmx has grown into a unified C99 virtual machine, embeddable SDK, hardware-aligned .qmx v1.2 binary format, and lightweight OpenAI-compatible local studio.
 
 ## Why another LLM runtime?
 
@@ -12,7 +12,7 @@ Local LLM runtimes usually split into two extremes: massive multi-dependency fra
 
 What is inside:
 
-* **The .qmx v1.1 Cartridge Format** — 64-bit payload and tokenizer offsets (addressing up to 256 TB), end-to-end IEEE CRC32 verification, hardware-aligned Tile-Major 16x32 layout (mapping cleanly to AVX-512/AVX2/NEON, 32-bit Cortex-M loops, and GPU warps), 6 quantization profiles (from 1-bit Binary and 1.58-bit BitNet up to Q4_ROW32 / Q8_ROW32), an embedded O(N log N) BPE tokenizer, and a compact Layer Recipe VM bytecode (17 opcodes with automatic peephole fusion).
+* **The .qmx v1.2 Cartridge Format** — 64-bit payload and tokenizer offsets (addressing up to 256 TB), extensible TLV extensions (MoE, heterogeneous layers, dual RoPE, Gemma 4 PLE), end-to-end IEEE CRC32 verification, hardware-aligned Tile-Major 16x32 layout (mapping cleanly to AVX-512/AVX2/NEON, 32-bit Cortex-M loops, and GPU warps), 6 quantization profiles (from 1-bit Binary and 1.58-bit BitNet up to Q4_ROW32 / Q8_ROW32), an embedded O(N log N) BPE tokenizer, and a compact Layer Recipe VM bytecode (17 opcodes with automatic peephole fusion).
 
 * **Three Memory Modes in One Codebase:**
 
@@ -26,7 +26,7 @@ What is inside:
 
 * **Four Ready-to-Use Apps + Embedded Offline Web UI:**
 
-  * **qmx-server** — zero-dependency OpenAI-compatible HTTP server (/v1/chat/completions, SSE streaming, Prefix KV-Cache Reuse for 100x+ TTFT speedup, strict JSON mode) with an embedded offline Web UI: streaming chat with collapsible `<think>` reasoning blocks, Markdown/code rendering, live telemetry badges, and a 1-click Hardware Diagnostics tab.
+  * **qmx-server** — zero-dependency OpenAI-compatible HTTP server (/v1/chat/completions, SSE streaming, Prefix KV-Cache Reuse for 100x+ TTFT speedup, strict JSON mode) with an embedded offline Web UI (`apps/qmx-server/webui.html` -> `qmx_webui.h`): streaming chat with collapsible `<think>` reasoning blocks, GFM Markdown tables/code rendering, QVX Burst controls with graceful CPU fallback, live telemetry badges, and a 1-click Hardware Diagnostics tab.
 
   * **qmx** — fast CLI runner with auto-tuned threads and INI profiles.
 
@@ -34,7 +34,7 @@ What is inside:
 
   * **qmx-ppl** — batched perplexity evaluator for WikiText-2 and custom corpora.
 
-* **Modular Plugin System (Plugin ABI v1.1):** supports both dynamic .so/.dll loading and zero-malloc static linking. Ships with an RFC 8259 JSON grammar sampler with a 256-bit first-byte prefilter (json_grammar), a zero-dep HTTP/1.1 Range streaming reader (http_reader), a layer profiler, a token ban filter, and the hardware-agnostic Accelerator Plugin ABI v1.1 (include/qmx_accel.h) ready for external GPU/NPU backends.
+* **Modular Plugin System (Plugin ABI v1.2):** supports both dynamic .so/.dll loading and zero-malloc static linking. Ships with an RFC 8259 JSON grammar sampler with a 256-bit first-byte prefilter (json_grammar), a zero-dep HTTP/1.1 Range streaming reader (http_reader), a layer profiler, a token ban filter, and the hardware-agnostic Accelerator Plugin ABI v1.2 (include/qmx_accel.h) powering the companion **QVX** GPU engine (`../qvx/`) with zero graphics dependencies in the QMX core.
 
 * **Pure-NumPy Packer (No PyTorch Required):** tools/qmx_pack.py converts HuggingFace SafeTensors (F32/F16/BF16), GGUF v2/v3, and llama2.c checkpoints directly into .qmx, supporting --imatrix importance calibration and independent --lm-head-quant. tools/qmx_forge.py can also glue a runtime binary and a .qmx cartridge into a single-click standalone executable.
 
@@ -78,7 +78,7 @@ Measured on an AMD Ryzen 7 H 255 (Windows 10 x64, 8 threads, FP16 KV-cache) and 
 No sprawling build systems — just a straightforward Makefile and pure C99:
 
 ```bash
-# Build all 4 apps (qmx, qmx-term, qmx-ppl, qmx-server), shared plugins, and run 15 test suites
+# Build all 4 apps (qmx, qmx-term, qmx-ppl, qmx-server), shared plugins, and run 19 test suites + WebUI Markdown tests
 make host plugins
 make test
 
@@ -127,8 +127,8 @@ Run from the terminal:
 # Batched perplexity evaluation
 ./qmx-ppl -m qwen25_05b_q4_r32.qmx -f wikitext2.txt -c 512 --kv16
 
-# Attach an external accelerator plugin (Plugin ABI v1.1)
-./qmx -m test_q4.qmx -p "Hello" --plugin build/plugins/libqmx_mock_accel.so --accel mock --accel-opts "mode=full,layers=all"
+# Attach the QVX GPU accelerator plugin (Plugin ABI v1.2) or run multi-device Burst mode (auto CPU fallback if absent)
+./qmx -m test_q4.qmx -p "Hello" --burst pipe --burst-chunk 2 --devices "vulkan:0=1+cpu_ref:0=1"
 ```
 
 ## Embedding the C99 SDK
@@ -141,7 +141,7 @@ Link libqmx.a or drop the amalgamated dist/qmx.h + dist/qmx.c pair (generated vi
 
 ## What's Next
 
-v1.5.0 Stable is out with the extensible `.qmx v1.2` TLV cartridge format, sparse MoE (`Mixtral`, `Qwen2/3-MoE`, `OLMoE`), full **Gemma 4** support (`E2B` / `E4B` / `12B` / `31B`: proportional `p-RoPE`, `k_eq_v`, `v_norm`, Shared KV, Double-Wide MLP, row-streamed Per-Layer Embeddings, and `<|turn>` chat template), plus chunked streaming GGUF packing. The next major milestone is the companion repository **GPA (Graphics Parent Accelerator)** — a universal GPU/NPU engine plugged into QMX via Plugin ABI v1.1, scaling from legacy non-unified shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) all the way to Vulkan, ROCm, CUDA, and embedded ARM64 NPUs without adding a single graphics dependency to the QMX core.
+v1.6.0 is out in the unified **QMX + QVX** monorepo with the extensible `.qmx v1.2` TLV cartridge format, sparse MoE (`Mixtral`, `Qwen2/3-MoE`, `OLMoE`), full **Gemma 4** support (`E2B` / `E4B` / `12B` / `31B`: proportional `p-RoPE`, `k_eq_v`, `v_norm`, Shared KV, Double-Wide MLP, row-streamed Per-Layer Embeddings, and `<|turn>` chat template), streaming GFM Markdown tables in the Web UI, and the companion **QVX** GPU/Burst compute engine (`../qvx/`: Vulkan 1.0–1.3 DP4A/subgroups, Direct3D 11 `cs_5_0`, OpenCL 1.1/1.2, and multi-device Pipe/Split Burst orchestration) plugged in via Plugin ABI v1.2 without adding a single graphics dependency to the QMX core. Next up: expanding QVX into legacy fragment-shader GPUs (OpenGL 2.1 / GLES 2.0 / D3D9) and mobile/embedded ARM GPUs.
 
 ## Disclaimer & AI Disclosure
 

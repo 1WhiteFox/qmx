@@ -203,8 +203,23 @@ int main(int argc, char **argv) {
     {
         int phys_cores = qmx_detect_physical_cores();
         EXPECT(phys_cores >= 1 && phys_cores <= QMX_MAX_THREADS, "qmx_detect_physical_cores in valid range");
+        EXPECT(QMX_MAX_THREADS == 64, "QMX_MAX_THREADS raised to 64");
         QmxBackend tuned = qmx_autotune_backend(1024u, 2048u);
         EXPECT(tuned < QMX_BACKEND_COUNT, "qmx_autotune_backend returned valid backend");
+
+        /* Verify explicit high thread count (e.g. -j 28) is not clamped to 16 */
+        QmxModel m_th;
+        QmxLoadParams lp = qmx_load_params_default();
+        if (qmx_load_ex(&m_th, path, 0u, 0u, &lp) == 0) {
+            qmx_set_num_threads(&m_th, 28);
+            QmxModelInfo inf;
+            qmx_get_model_info(&m_th, &inf);
+            EXPECT(inf.num_threads == 28, "qmx_set_num_threads(28) is not clamped to 16");
+            qmx_set_num_threads(&m_th, 1);
+            qmx_free(&m_th);
+        } else {
+            EXPECT(0, "load model for thread count test");
+        }
     }
 
     if (g_failures == 0) {

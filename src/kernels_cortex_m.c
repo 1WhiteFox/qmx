@@ -45,8 +45,9 @@ static void cm_prepare_act_q8_q16(const float * QMX_RESTRICT x,
 
 static int32_t cm0_dot_row32(const uint8_t * QMX_RESTRICT rp,
                              const int8_t  * QMX_RESTRICT xp,
-                             uint8_t qtype) {
-    (void)rp; (void)xp; (void)qtype;
+                             uint8_t qtype,
+                             int32_t q4_bias) {
+    (void)rp; (void)xp; (void)qtype; (void)q4_bias;
     int32_t acc = 0;
     if (0) { (void)0; }
 #if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
@@ -65,11 +66,12 @@ static int32_t cm0_dot_row32(const uint8_t * QMX_RESTRICT rp,
         for (uint32_t b = 0; b < 16u; b += 2u) {
             uint32_t p0 = rp[b + 0u];
             uint32_t p1 = rp[b + 1u];
-            acc += ((int32_t)(p0 & 0x0Fu) - 8) * (int32_t)xp[b * 2u + 0u]
-                 + ((int32_t)(p0 >> 4u)   - 8) * (int32_t)xp[b * 2u + 1u]
-                 + ((int32_t)(p1 & 0x0Fu) - 8) * (int32_t)xp[b * 2u + 2u]
-                 + ((int32_t)(p1 >> 4u)   - 8) * (int32_t)xp[b * 2u + 3u];
+            acc += (int32_t)(p0 & 0x0Fu) * (int32_t)xp[b * 2u + 0u]
+                 + (int32_t)(p0 >> 4u)   * (int32_t)xp[b * 2u + 1u]
+                 + (int32_t)(p1 & 0x0Fu) * (int32_t)xp[b * 2u + 2u]
+                 + (int32_t)(p1 >> 4u)   * (int32_t)xp[b * 2u + 3u];
         }
+        acc -= q4_bias;
     }
 #endif
 #if QMX_HAS_QUANT(QMX_QID_TERNARY_158)
@@ -122,27 +124,43 @@ static void cm0_matmul_tiled(float         * QMX_RESTRICT out,
     const uint16_t *scales_f16 = (const uint16_t *)(const void *)w->scales;
     float tile_acc[QMX_TILE_ROWS];
 
-    for (uint32_t tr = 0; tr < n_tr; tr++) {
+    for (uint32_t tr = 0u; tr < n_tr; tr++) {
         uint32_t r_base = tr * QMX_TILE_ROWS;
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            tile_acc[lr] = (accumulate && (r_base + lr < orig_rows)) ? out[r_base + lr] : 0.0f;
+        uint32_t rem_rows = (orig_rows - r_base < QMX_TILE_ROWS) ? (orig_rows - r_base) : QMX_TILE_ROWS;
+        if (accumulate) {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = out[r_base + lr];
+        } else {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = 0.0f;
         }
-        for (uint32_t tc = 0; tc < n_tc; tc++) {
+        for (uint32_t tc = 0u; tc < n_tc; tc++) {
             uint32_t tile_idx = tr * n_tc + tc;
             float x_sc = x_scales[tc];
-            float tile_comb_scale = is_row_scaled ? 0.0f : (w->scales[tile_idx] * x_sc);
-            const uint16_t *row_sc = is_row_scaled ? (scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS) : NULL;
             const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
             const int8_t *xq_ptr = xq + (size_t)tc * QMX_TILE_COLS;
-            for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-                if (r_base + lr >= orig_rows) break;
-                int32_t dot = cm0_dot_row32(tile_ptr + (size_t)lr * row_bytes, xq_ptr, base_qtype);
-                float comb_scale = is_row_scaled ? (qmx_fp16_to_fp32(row_sc[lr]) * x_sc) : tile_comb_scale;
-                tile_acc[lr] += (float)dot * comb_scale;
+            int32_t q4_bias = 0;
+#if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
+            if (base_qtype == QMX_QUANT_Q4_SYM) {
+                int32_t sum_x = 0;
+                for (uint32_t k = 0u; k < 32u; k++) sum_x += (int32_t)xq_ptr[k];
+                q4_bias = 8 * sum_x;
+            }
+#endif
+            if (is_row_scaled) {
+                const uint16_t *row_sc = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
+                for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+                    int32_t dot = cm0_dot_row32(tile_ptr + (size_t)lr * row_bytes, xq_ptr, base_qtype, q4_bias);
+                    tile_acc[lr] += (float)dot * (qmx_fp16_to_fp32(row_sc[lr]) * x_sc);
+                }
+            } else {
+                float tile_comb_scale = w->scales[tile_idx] * x_sc;
+                for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+                    int32_t dot = cm0_dot_row32(tile_ptr + (size_t)lr * row_bytes, xq_ptr, base_qtype, q4_bias);
+                    tile_acc[lr] += (float)dot * tile_comb_scale;
+                }
             }
         }
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            if (r_base + lr < orig_rows) out[r_base + lr] = tile_acc[lr];
+        for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+            out[r_base + lr] = tile_acc[lr];
         }
     }
 }
@@ -182,9 +200,10 @@ static void cm3_dot_2rows_32(const uint8_t * QMX_RESTRICT r0,
                              const uint8_t * QMX_RESTRICT r1,
                              const int8_t  * QMX_RESTRICT xp,
                              uint8_t qtype,
+                             int32_t q4_bias,
                              int32_t * QMX_RESTRICT out0,
                              int32_t * QMX_RESTRICT out1) {
-    (void)r0; (void)r1; (void)xp; (void)qtype;
+    (void)r0; (void)r1; (void)xp; (void)qtype; (void)q4_bias;
     int32_t a0 = 0, a1 = 0;
     if (0) { (void)0; }
 #if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
@@ -203,28 +222,29 @@ static void cm3_dot_2rows_32(const uint8_t * QMX_RESTRICT r0,
 #if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
     else if (qtype == QMX_QUANT_Q4_SYM) {
         for (uint32_t b = 0; b < 16u; b += 4u) {
-            uint32_t w0_32 = 0, w1_32 = 0;
-            memcpy(&w0_32, r0 + b, 4);
-            memcpy(&w1_32, r1 + b, 4);
+            uint32_t w0_32 = qmx_load_u32_le(r0 + b);
+            uint32_t w1_32 = qmx_load_u32_le(r1 + b);
             const int8_t *x = xp + b * 2u;
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32,  0) - 8, x[0]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32,  4) - 8, x[1]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32,  8) - 8, x[2]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 12) - 8, x[3]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 16) - 8, x[4]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 20) - 8, x[5]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 24) - 8, x[6]);
-            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 28) - 8, x[7]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32,  0), x[0]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32,  4), x[1]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32,  8), x[2]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 12), x[3]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 16), x[4]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 20), x[5]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 24), x[6]);
+            a0 = cm3_mla(a0, (int32_t)cm3_ubfx4(w0_32, 28), x[7]);
 
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32,  0) - 8, x[0]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32,  4) - 8, x[1]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32,  8) - 8, x[2]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 12) - 8, x[3]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 16) - 8, x[4]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 20) - 8, x[5]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 24) - 8, x[6]);
-            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 28) - 8, x[7]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32,  0), x[0]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32,  4), x[1]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32,  8), x[2]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 12), x[3]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 16), x[4]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 20), x[5]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 24), x[6]);
+            a1 = cm3_mla(a1, (int32_t)cm3_ubfx4(w1_32, 28), x[7]);
         }
+        a0 -= q4_bias;
+        a1 -= q4_bias;
     }
 #endif
 #if QMX_HAS_QUANT(QMX_QID_TERNARY_158)
@@ -283,33 +303,53 @@ static void cm3_matmul_tiled(float         * QMX_RESTRICT out,
     const uint16_t *scales_f16 = (const uint16_t *)(const void *)w->scales;
     float tile_acc[QMX_TILE_ROWS];
 
-    for (uint32_t tr = 0; tr < n_tr; tr++) {
+    for (uint32_t tr = 0u; tr < n_tr; tr++) {
         uint32_t r_base = tr * QMX_TILE_ROWS;
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            tile_acc[lr] = (accumulate && (r_base + lr < orig_rows)) ? out[r_base + lr] : 0.0f;
+        uint32_t rem_rows = (orig_rows - r_base < QMX_TILE_ROWS) ? (orig_rows - r_base) : QMX_TILE_ROWS;
+        if (accumulate) {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = out[r_base + lr];
+        } else {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = 0.0f;
         }
-        for (uint32_t tc = 0; tc < n_tc; tc++) {
+        for (uint32_t tc = 0u; tc < n_tc; tc++) {
             uint32_t tile_idx = tr * n_tc + tc;
             float x_sc = x_scales[tc];
-            float tile_comb_scale = is_row_scaled ? 0.0f : (w->scales[tile_idx] * x_sc);
-            const uint16_t *row_sc = is_row_scaled ? (scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS) : NULL;
             const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
             const int8_t *xq_ptr = xq + (size_t)tc * QMX_TILE_COLS;
-            for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr += 2u) {
-                if (r_base + lr >= orig_rows) break;
-                int32_t d0 = 0, d1 = 0;
-                const uint8_t *rp0 = tile_ptr + (size_t)lr * row_bytes;
-                cm3_dot_2rows_32(rp0, rp0 + row_bytes, xq_ptr, base_qtype, &d0, &d1);
-                float cs0 = is_row_scaled ? (qmx_fp16_to_fp32(row_sc[lr]) * x_sc) : tile_comb_scale;
-                tile_acc[lr] += (float)d0 * cs0;
-                if (r_base + lr + 1u < orig_rows) {
-                    float cs1 = is_row_scaled ? (qmx_fp16_to_fp32(row_sc[lr + 1u]) * x_sc) : tile_comb_scale;
-                    tile_acc[lr + 1u] += (float)d1 * cs1;
+            int32_t q4_bias = 0;
+#if QMX_HAS_QUANT(QMX_QID_Q4_SYM) || QMX_HAS_QUANT(QMX_QID_Q4_ROW32)
+            if (base_qtype == QMX_QUANT_Q4_SYM) {
+                int32_t sx = 0;
+                for (uint32_t i = 0u; i < QMX_TILE_COLS; i++) sx += (int32_t)xq_ptr[i];
+                q4_bias = sx * 8;
+            }
+#endif
+            if (is_row_scaled) {
+                const uint16_t *row_sc = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
+                for (uint32_t lr = 0u; lr < rem_rows; lr += 2u) {
+                    int32_t d0 = 0, d1 = 0;
+                    const uint8_t *rp0 = tile_ptr + (size_t)lr * row_bytes;
+                    cm3_dot_2rows_32(rp0, rp0 + row_bytes, xq_ptr, base_qtype, q4_bias, &d0, &d1);
+                    tile_acc[lr] += (float)d0 * (qmx_fp16_to_fp32(row_sc[lr]) * x_sc);
+                    if (lr + 1u < rem_rows) {
+                        tile_acc[lr + 1u] += (float)d1 * (qmx_fp16_to_fp32(row_sc[lr + 1u]) * x_sc);
+                    }
+                }
+            } else {
+                float tile_comb_scale = w->scales[tile_idx] * x_sc;
+                for (uint32_t lr = 0u; lr < rem_rows; lr += 2u) {
+                    int32_t d0 = 0, d1 = 0;
+                    const uint8_t *rp0 = tile_ptr + (size_t)lr * row_bytes;
+                    cm3_dot_2rows_32(rp0, rp0 + row_bytes, xq_ptr, base_qtype, q4_bias, &d0, &d1);
+                    tile_acc[lr] += (float)d0 * tile_comb_scale;
+                    if (lr + 1u < rem_rows) {
+                        tile_acc[lr + 1u] += (float)d1 * tile_comb_scale;
+                    }
                 }
             }
         }
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            if (r_base + lr < orig_rows) out[r_base + lr] = tile_acc[lr];
+        for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+            out[r_base + lr] = tile_acc[lr];
         }
     }
 }
@@ -353,8 +393,7 @@ static int32_t cm4_dot_row32(const uint8_t  * QMX_RESTRICT rp,
 #if QMX_HAS_QUANT(QMX_QID_Q8_SYM) || QMX_HAS_QUANT(QMX_QID_Q8_ROW32)
     else if (qtype == QMX_QUANT_Q8_SYM) {
         for (uint32_t i = 0; i < 8u; i++) {
-            uint32_t w4 = 0;
-            memcpy(&w4, rp + i * 4u, 4);
+            uint32_t w4 = qmx_load_u32_le(rp + i * 4u);
             /* bytes [0, 2] and [1, 3] via sxtb16 -> repack or pair extract */
             uint32_t p02 = cm4_sxtb16(w4);
             uint32_t p13 = cm4_sxtb16(w4 >> 8u);
@@ -424,27 +463,38 @@ static void cm4_matmul_tiled(float         * QMX_RESTRICT out,
     float tile_acc[QMX_TILE_ROWS];
     uint32_t xp_pairs[16];
 
-    for (uint32_t tr = 0; tr < n_tr; tr++) {
+    for (uint32_t tr = 0u; tr < n_tr; tr++) {
         uint32_t r_base = tr * QMX_TILE_ROWS;
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            tile_acc[lr] = (accumulate && (r_base + lr < orig_rows)) ? out[r_base + lr] : 0.0f;
+        uint32_t rem_rows = (orig_rows - r_base < QMX_TILE_ROWS) ? (orig_rows - r_base) : QMX_TILE_ROWS;
+        if (accumulate) {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = out[r_base + lr];
+        } else {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = 0.0f;
         }
-        for (uint32_t tc = 0; tc < n_tc; tc++) {
+        for (uint32_t tc = 0u; tc < n_tc; tc++) {
             uint32_t tile_idx = tr * n_tc + tc;
             float x_sc = x_scales[tc];
-            float tile_comb_scale = is_row_scaled ? 0.0f : (w->scales[tile_idx] * x_sc);
-            const uint16_t *row_sc = is_row_scaled ? (scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS) : NULL;
             const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
-            memcpy(xp_pairs, xq16 + (size_t)tc * QMX_TILE_COLS, sizeof(xp_pairs));
-            for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-                if (r_base + lr >= orig_rows) break;
-                int32_t dot = cm4_dot_row32(tile_ptr + (size_t)lr * row_bytes, xp_pairs, base_qtype);
-                float comb_scale = is_row_scaled ? (qmx_fp16_to_fp32(row_sc[lr]) * x_sc) : tile_comb_scale;
-                tile_acc[lr] += (float)dot * comb_scale;
+            const uint8_t *xq_bytes = (const uint8_t *)(xq16 + (size_t)tc * QMX_TILE_COLS);
+            for (uint32_t k = 0u; k < 16u; k++) {
+                xp_pairs[k] = qmx_load_u32_le(xq_bytes + k * 4u);
+            }
+            if (is_row_scaled) {
+                const uint16_t *row_sc = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
+                for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+                    int32_t dot = cm4_dot_row32(tile_ptr + (size_t)lr * row_bytes, xp_pairs, base_qtype);
+                    tile_acc[lr] += (float)dot * (qmx_fp16_to_fp32(row_sc[lr]) * x_sc);
+                }
+            } else {
+                float tile_comb_scale = w->scales[tile_idx] * x_sc;
+                for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+                    int32_t dot = cm4_dot_row32(tile_ptr + (size_t)lr * row_bytes, xp_pairs, base_qtype);
+                    tile_acc[lr] += (float)dot * tile_comb_scale;
+                }
             }
         }
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            if (r_base + lr < orig_rows) out[r_base + lr] = tile_acc[lr];
+        for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+            out[r_base + lr] = tile_acc[lr];
         }
     }
 }
@@ -457,9 +507,8 @@ static int32_t cm4_dot_q8(const int8_t  * QMX_RESTRICT q8,
     int32_t acc = 0;
     uint32_t i = 0;
     for (; i + 3u < n; i += 4u) {
-        uint32_t q_p0, q_p1;
-        memcpy(&q_p0, q16 + i, 4);
-        memcpy(&q_p1, q16 + i + 2u, 4);
+        uint32_t q_p0 = qmx_load_u32_le((const uint8_t *)(q16 + i));
+        uint32_t q_p1 = qmx_load_u32_le((const uint8_t *)(q16 + i + 2u));
         uint32_t k_p0 = cm_pack_i16_pair((int16_t)k8[i], (int16_t)k8[i + 1u]);
         uint32_t k_p1 = cm_pack_i16_pair((int16_t)k8[i + 2u], (int16_t)k8[i + 3u]);
         acc = cm4_smlad(acc, k_p0, q_p0);
@@ -553,7 +602,7 @@ static void cm55_matmul_tiled(float         * QMX_RESTRICT out,
                 }
 #endif
                 else {
-                    dot = cm0_dot_row32(rp, xp, base_qtype);
+                    dot = cm0_dot_row32(rp, xp, base_qtype, 0);
                 }
                 float comb_scale = is_row_scaled ? (qmx_fp16_to_fp32(row_sc[lr]) * x_sc) : tile_comb_scale;
                 tile_acc[lr] += (float)dot * comb_scale;

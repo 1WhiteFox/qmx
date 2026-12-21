@@ -101,12 +101,14 @@ int qmx_gen_flush(QmxGenState *gen) {
     }
 
     int tok = gen->pending_token;
-    gen->last_logits = qmx_forward(gen->model, tok, gen->pos);
+    float *logits = qmx_forward(gen->model, tok, gen->pos);
+    gen->last_logits = logits;
+    gen->pending_token = -1;
+    if (!logits) return -1;
     gen->pos++;
     gen->decode_tokens++;
     qmx_push_recent_token(gen->recent_tokens, &gen->recent_cnt, QMX_GEN_RECENT_CAP, tok);
-    gen->prev_token    = tok;
-    gen->pending_token = -1;
+    gen->prev_token = tok;
     return gen->pos;
 }
 

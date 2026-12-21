@@ -25,7 +25,7 @@ QMX_VERSION_1_0 = 0x0100
 QMX_VERSION_1_1 = 0x0101
 QMX_VERSION_1_2 = 0x0102
 QMX_VERSION = QMX_VERSION_1_2
-QMX_PACKER_VER = "1.5.1"
+QMX_PACKER_VER = "1.6.0"
 
 QMX_EXT_FLAG_CRITICAL = 1 << 0
 QMX_TAG_END           = 0x0000
@@ -3732,7 +3732,7 @@ def inspect_qmx(path: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="QMX Forge v1.5.0: Package & Inspect .qmx v1.2 Cartridges")
+    parser = argparse.ArgumentParser(description="QMX Forge v1.6.0: Package & Inspect .qmx v1.2 Cartridges")
     parser.add_argument("--info", type=str, help="Inspect an existing .qmx cartridge")
     parser.add_argument("--hf", type=str, help="HuggingFace repo ID or local model directory")
     parser.add_argument("--gguf", type=str, help="Direct import from GGUF v2/v3 file (F32/F16/BF16/Q8_0/Q4_0/Q4_1)")

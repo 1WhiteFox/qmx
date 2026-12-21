@@ -18,8 +18,10 @@ static QMX_ALIGNED(8) const uint64_t g_mmx_q4_mask_0f = 0x0F0F0F0F0F0F0F0FULL;
 static QMX_ALIGNED(8) const uint64_t g_mmx_q4_bias_08 = 0x0808080808080808ULL;
 
 
+#define QMX_MMX_ALWAYS_INLINE static __inline__ __attribute__((always_inline))
+
 #define QMX_EMMS() \
-    __asm__ volatile ("emms" : : : "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory")
+    __asm__ volatile ("emms" : : : "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)", "memory")
 
 QMX_MMX_TARGET
 static void mmx_prepare_act(const float * QMX_RESTRICT x,
@@ -49,7 +51,7 @@ static void mmx_prepare_act(const float * QMX_RESTRICT x,
 }
 
 QMX_MMX_TARGET
-QMX_INLINE void mmx_lut_step_2rows(const int16_t *x_ptr,
+QMX_MMX_ALWAYS_INLINE void mmx_lut_step_2rows(const int16_t *x_ptr,
                                    const int16_t *l0a, const int16_t *l0b,
                                    const int16_t *l1a, const int16_t *l1b,
                                    uint64_t *acc0, uint64_t *acc1) {
@@ -77,7 +79,7 @@ QMX_INLINE void mmx_lut_step_2rows(const int16_t *x_ptr,
 }
 
 QMX_MMX_TARGET
-QMX_INLINE void mmx_reduce_2rows(const uint64_t *acc0, const uint64_t *acc1,
+QMX_MMX_ALWAYS_INLINE void mmx_reduce_2rows(const uint64_t *acc0, const uint64_t *acc1,
                                  int32_t *s0, int32_t *s1) {
     __asm__ volatile (
         "movq %[a0], %%mm6\n\t"
@@ -153,7 +155,9 @@ QMX_INLINE void mmx_reduce_2rows(const uint64_t *acc0, const uint64_t *acc1,
     "paddd %%mm1, %%mm7\n\t"
 
 QMX_MMX_TARGET
-static void mmx_dot_tile_16x32(const uint8_t *tile_ptr,
+/* Computes 16x32 tile dot products in MMX state; always inlined into
+ * mmx_dot_block4_emms() which executes QMX_EMMS() before returning. */
+QMX_MMX_ALWAYS_INLINE void mmx_dot_tile_16x32_noemms(const uint8_t *tile_ptr,
                                const int16_t *xq16_32,
                                uint8_t qtype,
                                int32_t *dots16) {
@@ -231,7 +235,28 @@ static void mmx_dot_tile_16x32(const uint8_t *tile_ptr,
             dots16[lr] = s0;
             dots16[lr + 1u] = s1;
         }
+    } else {
+        for (uint32_t lr = 0; lr < 16u; lr++) dots16[lr] = 0;
     }
+}
+
+QMX_MMX_TARGET
+static void mmx_dot_block4_emms(const uint8_t *base_data,
+                                size_t tile_bytes,
+                                const int16_t *xq16,
+                                uint32_t tr,
+                                uint32_t n_tc,
+                                uint32_t tc,
+                                uint32_t k_cnt,
+                                uint8_t base_qtype,
+                                int32_t dots_blk[4][QMX_TILE_ROWS]) {
+    for (uint32_t k = 0u; k < k_cnt; k++) {
+        uint32_t tile_idx = tr * n_tc + (tc + k);
+        const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
+        const int16_t *xq16_ptr = xq16 + (size_t)(tc + k) * QMX_TILE_COLS;
+        mmx_dot_tile_16x32_noemms(tile_ptr, xq16_ptr, base_qtype, dots_blk[k]);
+    }
+    /* Guaranteed EMMS inside the QMX_MMX_TARGET function before returning to x87 caller */
     QMX_EMMS();
 }
 
@@ -257,39 +282,45 @@ static void mmx_matmul_tiled(float         * QMX_RESTRICT out,
     const uint16_t *scales_f16 = (const uint16_t *)(const void *)w->scales;
 
     float tile_acc[QMX_TILE_ROWS];
-    int32_t dots16[QMX_TILE_ROWS];
+    int32_t dots_blk[4][QMX_TILE_ROWS];
 
-    for (uint32_t tr = 0; tr < n_tr; tr++) {
+    for (uint32_t tr = 0u; tr < n_tr; tr++) {
         uint32_t r_base = tr * QMX_TILE_ROWS;
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            tile_acc[lr] = (accumulate && (r_base + lr < orig_rows)) ? out[r_base + lr] : 0.0f;
+        uint32_t rem_rows = (orig_rows - r_base < QMX_TILE_ROWS) ? (orig_rows - r_base) : QMX_TILE_ROWS;
+        if (accumulate) {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = out[r_base + lr];
+        } else {
+            for (uint32_t lr = 0u; lr < rem_rows; lr++) tile_acc[lr] = 0.0f;
         }
 
-        for (uint32_t tc = 0; tc < n_tc; tc++) {
-            uint32_t tile_idx = tr * n_tc + tc;
-            float x_sc = x_scales[tc];
-            const uint8_t *tile_ptr = base_data + (size_t)tile_idx * tile_bytes;
-            const int16_t *xq16_ptr = xq16 + (size_t)tc * QMX_TILE_COLS;
-
-            mmx_dot_tile_16x32(tile_ptr, xq16_ptr, base_qtype, dots16);
+        for (uint32_t tc = 0u; tc < n_tc; tc += 4u) {
+            uint32_t k_cnt = (n_tc - tc < 4u) ? (n_tc - tc) : 4u;
+            mmx_dot_block4_emms(base_data, tile_bytes, xq16, tr, n_tc, tc, k_cnt, base_qtype, dots_blk);
 
             if (is_row_scaled) {
-                const uint16_t *row_sc = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
-                for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-                    tile_acc[lr] += (float)dots16[lr] * (qmx_fp16_to_fp32(row_sc[lr]) * x_sc);
+                for (uint32_t k = 0u; k < k_cnt; k++) {
+                    uint32_t tile_idx = tr * n_tc + (tc + k);
+                    float x_sc = x_scales[tc + k];
+                    const uint16_t *row_sc = scales_f16 + (size_t)tile_idx * QMX_TILE_ROWS;
+                    const int32_t *d = dots_blk[k];
+                    for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+                        tile_acc[lr] += (float)d[lr] * (qmx_fp16_to_fp32(row_sc[lr]) * x_sc);
+                    }
                 }
             } else {
-                float comb_scale = w->scales[tile_idx] * x_sc;
-                for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-                    tile_acc[lr] += (float)dots16[lr] * comb_scale;
+                for (uint32_t k = 0u; k < k_cnt; k++) {
+                    uint32_t tile_idx = tr * n_tc + (tc + k);
+                    float comb_scale = w->scales[tile_idx] * x_scales[tc + k];
+                    const int32_t *d = dots_blk[k];
+                    for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+                        tile_acc[lr] += (float)d[lr] * comb_scale;
+                    }
                 }
             }
         }
 
-        for (uint32_t lr = 0; lr < QMX_TILE_ROWS; lr++) {
-            if (r_base + lr < orig_rows) {
-                out[r_base + lr] = tile_acc[lr];
-            }
+        for (uint32_t lr = 0u; lr < rem_rows; lr++) {
+            out[r_base + lr] = tile_acc[lr];
         }
     }
 }
@@ -297,16 +328,29 @@ static void mmx_matmul_tiled(float         * QMX_RESTRICT out,
 static float mmx_dot_f32(const float * QMX_RESTRICT a,
                          const float * QMX_RESTRICT b,
                          uint32_t n) {
-    float sum = 0.0f;
-    for (uint32_t i = 0; i < n; i++) sum += a[i] * b[i];
-    return sum;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    uint32_t i = 0u;
+    for (; i + 3u < n; i += 4u) {
+        s0 += a[i] * b[i] + a[i + 1u] * b[i + 1u];
+        s1 += a[i + 2u] * b[i + 2u] + a[i + 3u] * b[i + 3u];
+    }
+    for (; i < n; i++) s0 += a[i] * b[i];
+    return s0 + s1;
 }
 
 static void mmx_saxpy_f32(float       * QMX_RESTRICT y,
                           float a,
                           const float * QMX_RESTRICT x,
                           uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) y[i] += a * x[i];
+    uint32_t i = 0u;
+    for (; i + 3u < n; i += 4u) {
+        y[i]      += a * x[i];
+        y[i + 1u] += a * x[i + 1u];
+        y[i + 2u] += a * x[i + 2u];
+        y[i + 3u] += a * x[i + 3u];
+    }
+    for (; i < n; i++) y[i] += a * x[i];
 }
 
 QMX_MMX_TARGET
